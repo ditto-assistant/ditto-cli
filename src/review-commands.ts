@@ -249,13 +249,81 @@ function printVerdict(v: LocalVerdict): void {
   else process.stdout.write(`\nVerdict: no verdict (${v.reason === "scope_unverified" ? "the linked issue's requirements could not be checked" : "the review is incomplete"})\n`);
 }
 
+function errorDetail(error: unknown): string {
+  if (!(error instanceof Error)) return String(error);
+  const cause = (error as { cause?: unknown }).cause;
+  if (cause instanceof Error) {
+    const code = (cause as { code?: unknown }).code;
+    const detail = [
+      typeof code === "string" && code ? code : undefined,
+      cause.message && cause.message !== error.message ? cause.message : undefined,
+    ]
+      .filter((v): v is string => Boolean(v))
+      .join(": ");
+    if (detail) return `${error.message} (${detail})`;
+  }
+  return error.message;
+}
+
+function isTransientReadError(error: unknown): boolean {
+  return error instanceof TypeError || (error instanceof ApiError && (error.status >= 500 || [408, 429].includes(error.status)));
+}
+
+/**
+ * Local review POST admission is strictly idempotent by (repository_id, request_id)
+ * and request_digest on the server. Only transport errors and gateway/availability
+ * status codes (408/502/503/504) are safe to replay automatically with the exact
+ * same request ID and snapshot payload; HTTP 500 and client 4xx errors are never retried.
+ */
+function isTransientAdmissionError(error: unknown): boolean {
+  return error instanceof TypeError || (error instanceof ApiError && [408, 502, 503, 504].includes(error.status));
+}
+
+async function retryTransientRead<T>(fn: () => Promise<T>, label: string): Promise<T> {
+  for (let attempt = 0; ; attempt++) {
+    try { return await fn(); }
+    catch (error) {
+      if (!isTransientReadError(error) || attempt >= 2) throw error;
+      process.stderr.write(`Review ${label} temporarily unavailable (${errorDetail(error)}); retrying.\n`);
+      await delay(500 * (attempt + 1));
+    }
+  }
+}
+
+async function admitLocalRun(
+  route: string,
+  body: Record<string, unknown>,
+  signal: AbortSignal,
+): Promise<{ run: LocalRun; attempts: number }> {
+  const maxRetries = 2;
+  for (let attempt = 1; ; attempt++) {
+    try {
+      // Complete an in-flight admission response even on Ctrl-C so a returned
+      // run can be cancelled.
+      const run = await apiFetch<LocalRun>(route, { method: "POST", body, signal: AbortSignal.timeout(90000) });
+      return { run, attempts: attempt };
+    } catch (error) {
+      if (!isTransientAdmissionError(error) || signal.aborted || attempt > maxRetries) {
+        if (error instanceof Error) (error as Error & { admitAttempts?: number }).admitAttempts = attempt;
+        throw error;
+      }
+      process.stderr.write(`Review admission temporarily unavailable (${errorDetail(error)}); retrying idempotently with the same request ID (${attempt}/${maxRetries}).\n`);
+      try {
+        await delay(1000 * attempt, undefined, { signal });
+      } catch {
+        if (error instanceof Error) (error as Error & { admitAttempts?: number }).admitAttempts = attempt;
+        throw error;
+      }
+    }
+  }
+}
+
 async function pollLocalRun(route: string, signal: AbortSignal): Promise<LocalRun> {
   for (let attempt = 0; ; attempt++) {
     try { return await apiFetch<LocalRun>(route, { signal }); }
     catch (error) {
-      const transient = error instanceof TypeError || (error instanceof ApiError && (error.status >= 500 || [408, 429].includes(error.status)));
-      if (!transient || signal.aborted || attempt === 5) throw error;
-      process.stderr.write("Review status is temporarily unavailable; retrying the read.\n");
+      if (!isTransientReadError(error) || signal.aborted || attempt === 8) throw error;
+      process.stderr.write(`Review status is temporarily unavailable (${errorDetail(error)}); retrying the read.\n`);
       await delay(Math.min(5000, 500 * 2 ** attempt), undefined, { signal });
     }
   }
@@ -283,8 +351,8 @@ export async function cmdReviewLocal(options: LocalOptions): Promise<void> {
   const trace: AgentTrace | undefined = options.trace ? await readAgentTrace(options.trace) : undefined;
   const linked = { ...(issueKey ? { issueKey } : {}), ...(trace ? { trace } : {}) };
   // Preview deliberately has no auth or network dependency.
-  const company = options.preview ? undefined : await resolveScope(options);
-  const repos = options.preview ? [] : await listReviewRepositories(company);
+  const company = options.preview ? undefined : await retryTransientRead(() => resolveScope(options), "workspace lookup");
+  const repos = options.preview ? [] : await retryTransientRead(() => listReviewRepositories(company), "repository list");
   const controller = new AbortController();
   let interrupted = 0, timedOut = false, runId: string | undefined, posted = false, capturedRoot: string | undefined;
   const interrupt = (signal: NodeJS.Signals) => { interrupted = signal === "SIGTERM" ? 143 : 130; controller.abort(); };
@@ -343,16 +411,18 @@ export async function cmdReviewLocal(options: LocalOptions): Promise<void> {
     process.stderr.write(`Uploading ${snapshot.changedPaths.length} changed paths with ${snapshot.headFiles.length} context files (${preview.payloadBytes} bytes) for ${profile} review; omitted context: ${snapshot.omittedContext.length}.\nRequest: ${requestId}\n`);
     if (controller.signal.aborted) throw controller.signal.reason;
     posted = true;
-    // Complete the admission response even on Ctrl-C so a returned run can be
-    // cancelled. An uncertain POST is never retried automatically.
-    let run = await apiFetch<LocalRun>(`/api/v5/review/repositories/${encodeURIComponent(repo.id)}/local${scopeQuery(company)}`, {
-      method: "POST", body: { requestId, snapshot, profile, ...(context ? { context } : {}), ...linked }, signal: AbortSignal.timeout(90000),
-    });
+    const admitted = await admitLocalRun(
+      `/api/v5/review/repositories/${encodeURIComponent(repo.id)}/local${scopeQuery(company)}`,
+      { requestId, snapshot, profile, ...(context ? { context } : {}), ...linked },
+      controller.signal,
+    );
+    let run = admitted.run;
     try { runPath(run?.runId); } catch { throw new Error("Review API returned no valid run ID"); }
     runId = run.runId;
     process.stderr.write(`Local review run: ${runId}\n`);
     const route = `/api/v5/review/local/runs/${encodeURIComponent(runId)}`;
     let prior = "";
+    let polls = 0;
     for (;;) {
       if (controller.signal.aborted) throw controller.signal.reason;
       if (!run || typeof run !== "object" || typeof run.status !== "string") throw new Error("Review API returned a malformed run (no status); no recommendation was produced");
@@ -378,7 +448,8 @@ export async function cmdReviewLocal(options: LocalOptions): Promise<void> {
         return;
       }
       if (!ACTIVE_REVIEW_STATUSES.has(run.status)) throw new Error(`unknown local review status: ${run.status}`);
-      await delay(500, undefined, { signal: controller.signal });
+      await delay(polls < 4 ? 500 : 2000, undefined, { signal: controller.signal });
+      polls++;
       run = await pollLocalRun(`${route}${scopeQuery(company)}`, controller.signal);
     }
   } catch (error) {
@@ -388,9 +459,13 @@ export async function cmdReviewLocal(options: LocalOptions): Promise<void> {
         process.stderr.write(`Cancellation requested for ${runId}.\n`);
       } catch { process.stderr.write(`Could not confirm cancellation of ${runId}; use heyditto review local-status ${runId}${options.org ? ` --org ${options.org}` : ""} to inspect it.\n`); }
     }
+    const admitAttempts = error instanceof Error ? ((error as Error & { admitAttempts?: number }).admitAttempts ?? 1) : 1;
+    const retryNote = admitAttempts > 1
+      ? `Changed source, profile or context is refused; ${admitAttempts - 1} idempotent ${admitAttempts - 1 === 1 ? "retry" : "retries"} with the same request ID also failed.`
+      : "Changed source, profile or context is refused; no automatic retry was made.";
     if (interrupted || timedOut) {
       process.stderr.write(`${timedOut ? "Local review timed out" : "Local review interrupted"}${runId ? ` (run ${runId})` : posted ? `; admission outcome is unknown (request ${requestId})` : ""}.\n`);
-      if (posted && !runId) process.stderr.write(`Recover the same admission: ${await recovery()}\nChanged source, profile or context is refused; no automatic retry was made.\n`);
+      if (posted && !runId) process.stderr.write(`Recover the same admission: ${await recovery()}\n${retryNote}\n`);
       if (isJSON(options)) {
         const status = timedOut ? "timed_out" : "interrupted";
         writeJSON({ status, requestId, ...(runId ? { runId } : {}), recommendation: { verdict: "none", approved: false, reasons: [timedOut ? "local review timed out; a timed-out run is never approval" : "local review interrupted; an interrupted run is never approval"], blocking: 0, nits: 0 } satisfies Recommendation });
@@ -398,11 +473,11 @@ export async function cmdReviewLocal(options: LocalOptions): Promise<void> {
       process.exitCode = interrupted || 124;
       return;
     }
-    if (posted && !runId && error instanceof ApiError && error.status >= 400 && error.status < 500) {
+    if (posted && !runId && error instanceof ApiError && error.status >= 400 && error.status < 500 && error.status !== 408) {
       if (error.status === 404) throw new Error("The local review endpoint is unavailable on this Ditto backend; no local review was admitted.");
       throw new Error(`Ditto refused the local review request (HTTP ${error.status}${refusalDetail(error.body)}). No review was admitted and nothing was approved.`);
     }
-    if (posted && !runId) throw new Error(`${error instanceof Error ? error.message : String(error)}\nAdmission outcome is unknown; request ${requestId}.\nRecover the same admission: ${await recovery()}\nChanged source, profile or context is refused; no automatic retry was made.`);
+    if (posted && !runId) throw new Error(`${errorDetail(error)}\nAdmission outcome is unknown; request ${requestId}.\nRecover the same admission: ${await recovery()}\n${retryNote}`);
     throw error;
   } finally {
     clearTimeout(timer); process.removeListener("SIGINT", onInt); process.removeListener("SIGTERM", onTerm);

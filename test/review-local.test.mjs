@@ -269,20 +269,28 @@ test("an active empty-name filter is disabled without changing native snapshot b
   assert.deepEqual(await readFile(path.join(root, ".git", "index")), index);
 });
 
-async function stub(t, { partial = false, forever = false, loseAdmission = false, transientPoll = false, invalidRun = false, terminalStatus, noResult = false } = {}) {
-  const calls = []; let digest, profile, lost = false, pollFailed = false;
+async function stub(t, { partial = false, forever = false, loseAdmission = 0, admissionStatus = 503, dropAdmissionSocket = false, transientPreflight = false, transientPoll = false, invalidRun = false, terminalStatus, noResult = false } = {}) {
+  const calls = []; let digest, profile, lostCount = 0, preflightFailed = false, pollFailed = false;
+  const maxLosses = loseAdmission === true ? 1 : Number(loseAdmission || 0);
   const server = http.createServer((req, res) => {
     let body = ""; req.on("data", c => body += c);
     req.on("end", () => {
       const parsed = body ? JSON.parse(body) : undefined;
       calls.push({ method: req.method, url: req.url, body: parsed });
       const json = (status, data) => { res.writeHead(status, { "content-type": "application/json" }); res.end(JSON.stringify(data)); };
-      if (req.url === "/api/v5/review") return json(200, { repositories: [REPO] });
+      if (req.url === "/api/v5/review") {
+        if (transientPreflight && !preflightFailed) { preflightFailed = true; return json(503, { message: "preflight rollout blip" }); }
+        return json(200, { repositories: [REPO] });
+      }
       if (req.url === `/api/v5/review/repositories/${REPO.id}/local`) {
         digest = parsed.snapshot.digest; profile = parsed.profile;
         assert.match(parsed.requestId, /^[0-9a-f-]{36}$/);
         assert.equal(digest, snapshotDigest(parsed.snapshot));
-        if (loseAdmission && !lost) { lost = true; return json(503, { message: "fixture admission response lost" }); }
+        if (lostCount < maxLosses) {
+          lostCount++;
+          if (dropAdmissionSocket) { req.socket.destroy(); return; }
+          return json(admissionStatus, { message: "fixture admission response lost" });
+        }
         return json(202, { runId: invalidRun ? "-".repeat(36) : RUN, status: "queued", profile, snapshotDigest: digest, budgetCents: 25, maxSeconds: 90 });
       }
       if (req.url === `/api/v5/review/local/runs/${RUN}/cancel`) return json(200, { runId: RUN, status: "cancelled" });
@@ -343,20 +351,56 @@ test("partial coverage exits nonzero and says reviewed scope; timeout cancels th
   assert.ok(ongoing.calls.some(c => c.url.endsWith("/cancel") && c.method === "POST"));
 });
 
-test("uncertain admissions are recoverable with the same request ID and never automatically retried", async t => {
+test("transient admission 503/socket drops and preflight 503 retry idempotently with the same request ID", async t => {
   const root = await repository(t); await writeFile(path.join(root, "app.ts"), "bug\n");
-  const service = await stub(t, { loseAdmission: true });
-  const requestId = "88888888-8888-8888-8888-888888888888";
-  const first = await command(root, service.base, ["local", "--request-id", requestId, "--output", "json"]).result;
-  assert.equal(first.code, 1); assert.match(first.stderr, /Admission outcome is unknown/); assert.match(first.stderr, /Recover the same admission: heyditto review local --request-id 88888888/);
-  assert.equal(service.calls.filter(c => c.method === "POST").length, 1);
-  const second = await command(root, service.base, ["local", "--request-id", requestId, "--output", "json"]).result;
+  for (const mode of ["503", "socket-drop"]) {
+    const service = await stub(t, { loseAdmission: 1, dropAdmissionSocket: mode === "socket-drop", transientPreflight: mode === "503" });
+    const requestId = mode === "503" ? "77777777-7777-7777-7777-777777777777" : "77777777-7777-7777-7777-777777777778";
+    const out = await command(root, service.base, ["local", "--request-id", requestId, "--output", "json"]).result;
+    assert.equal(out.code, 0, `${mode}: ${out.stderr}`);
+    assert.equal(JSON.parse(out.stdout).status, "completed");
+    const posts = service.calls.filter(c => c.method === "POST");
+    assert.equal(posts.length, 2, `${mode}: expected 1 retry with identical requestId`);
+    assert.equal(posts[0].body.requestId, requestId);
+    assert.equal(posts[1].body.requestId, requestId);
+    assert.equal(posts[0].body.snapshot.digest, posts[1].body.snapshot.digest);
+    if (mode === "503") {
+      assert.equal(service.calls.filter(c => c.url === "/api/v5/review").length, 2);
+    }
+  }
+});
+
+test("uncertain HTTP 500 admissions are never auto-retried and persistent 503 admissions remain recoverable with --request-id", async t => {
+  const root = await repository(t); await writeFile(path.join(root, "app.ts"), "bug\n");
+  // HTTP 500 is never auto-retried, and stays manually recoverable with the same request ID.
+  const service500 = await stub(t, { loseAdmission: 1, admissionStatus: 500 });
+  const requestId500 = "88888888-8888-8888-8888-888888888888";
+  const first = await command(root, service500.base, ["local", "--request-id", requestId500, "--output", "json"]).result;
+  assert.equal(first.code, 1);
+  assert.match(first.stderr, /Admission outcome is unknown/);
+  assert.match(first.stderr, /Recover the same admission: heyditto review local --request-id 88888888/);
+  assert.match(first.stderr, /no automatic retry was made/);
+  assert.equal(service500.calls.filter(c => c.method === "POST").length, 1);
+  const second = await command(root, service500.base, ["local", "--request-id", requestId500, "--output", "json"]).result;
   assert.equal(second.code, 0, second.stderr);
-  const posts = service.calls.filter(c => c.method === "POST");
-  assert.equal(posts.length, 2); assert.equal(posts[0].body.requestId, posts[1].body.requestId); assert.equal(posts[0].body.snapshot.digest, posts[1].body.snapshot.digest);
-  const callsBefore = service.calls.length;
-  const invalid = await command(root, service.base, ["local", "--request-id", "not-a-uuid"]).result;
-  assert.equal(invalid.code, 1); assert.match(invalid.stderr, /--request-id must be a UUID/); assert.equal(service.calls.length, callsBefore);
+  const posts500 = service500.calls.filter(c => c.method === "POST");
+  assert.equal(posts500.length, 2); assert.equal(posts500[0].body.requestId, posts500[1].body.requestId); assert.equal(posts500[0].body.snapshot.digest, posts500[1].body.snapshot.digest);
+
+  // Persistent 503 exhausts bounded idempotent retries and still emits the exact recovery command.
+  const service503 = await stub(t, { loseAdmission: 3, admissionStatus: 503 });
+  const requestId503 = "88888888-8888-8888-8888-888888888889";
+  const exhausted = await command(root, service503.base, ["local", "--request-id", requestId503, "--output", "json"]).result;
+  assert.equal(exhausted.code, 1);
+  assert.match(exhausted.stderr, /Admission outcome is unknown/);
+  assert.match(exhausted.stderr, /Recover the same admission: heyditto review local --request-id 88888888-8888-8888-8888-888888888889/);
+  assert.match(exhausted.stderr, /2 idempotent retries with the same request ID also failed/);
+  assert.equal(service503.calls.filter(c => c.method === "POST").length, 3);
+  const recovered = await command(root, service503.base, ["local", "--request-id", requestId503, "--output", "json"]).result;
+  assert.equal(recovered.code, 0, recovered.stderr);
+
+  const callsBefore = service500.calls.length;
+  const invalid = await command(root, service500.base, ["local", "--request-id", "not-a-uuid"]).result;
+  assert.equal(invalid.code, 1); assert.match(invalid.stderr, /--request-id must be a UUID/); assert.equal(service500.calls.length, callsBefore);
 });
 
 test("a transient polling read retries without cancelling or admitting another review", async t => {
