@@ -42,6 +42,9 @@
   "bugs": "https://github.com/ditto-assistant/ditto-app/issues/1212",
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.29.0",
+    "@polkadot/keyring": "14.0.3",
+    "@polkadot/util": "14.0.3",
+    "@polkadot/util-crypto": "14.0.3",
     "commander": "^15.0.0",
     "semver": "^7.8.5",
     "smol-toml": "^1.8.0",

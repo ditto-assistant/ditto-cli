@@ -1360,12 +1360,114 @@ mirror by default; pass `--no-mirror` to keep it out of mirror policies.
 `teleport pull` and `teleport --cloud` need a committed generation: a capsule that
 was created but whose push failed reports `has no generations yet`.
 
+## Bittensor hotkey (gamma)
+
+`heyditto gamma …` uses Ditto Router's paid inference with **only a Bittensor
+hotkey** that has spent SN118 gamma. You do not need a Ditto login, an API key or
+a linked account. This is the client side of the Gamma Integration Standard V1.3
+(§4 and §4a). The hotkey is the account. Your first credited `spend_gamma` at
+Ditto's publisher hotkey creates the account and credits it in USD
+(1 gamma = 1 USD). After that, requests signed with `btauth/1` by that hotkey
+are the only credential the API needs. These commands never read or send
+`DITTO_API_KEY` or the saved login.
+
+```bash
+# 1. A hotkey (btcli's default wallet file is the shared source; see below).
+btcli wallet new-hotkey --hotkey ditto_pay
+
+# 2. See your hotkey, Ditto's publisher hotkey and the exact btcli commands.
+heyditto gamma info --hotkey ditto_pay
+
+# 3. Mint gamma into the hotkey's deposit, then spend it at Ditto's publisher hotkey.
+btcli gamma mint  --netuid 118 --hotkey ditto_pay --amount-tao 0.01
+btcli gamma spend --netuid 118 --service-hotkey <publisher hotkey from gamma info> --amount-gamma 1 -H ditto_pay
+
+# 4. About 10 finalized blocks later, the credit appears and you can use it.
+heyditto gamma balance --hotkey ditto_pay
+heyditto gamma models  --hotkey ditto_pay
+heyditto gamma chat "Explain btauth/1 in two sentences" --hotkey ditto_pay
+heyditto gamma memories search "btauth" --hotkey ditto_pay
+```
+
+| Command | What it does |
+| --- | --- |
+| `gamma info` | Prints the hotkey SS58 and scheme, the publisher hotkey you sign for, the API base, the balance, OpenAPI, pricing and services URLs, and the btcli mint, spend and show commands. It makes no chain calls. |
+| `gamma balance` | Calls `GET <balance>?hotkey=<ss58>` and prints `credited_usd`, `used_usd` and `remaining_usd`. The call is public. `--hotkey` also accepts a bare SS58. |
+| `gamma models` | Sends `GET /v1/models`, signed. |
+| `gamma chat "<prompt>"` | Sends `POST /v1/chat/completions`, signed, and streams by default (`--no-stream` waits for the whole answer). `--model` defaults to the pricing document's `default_model`. Each turn sends `X-Ditto-Session-Id` (default `heyditto-gamma-cli`, or set `--session <id>` / `--new-session`), so all your turns land in one thread of the hotkey account. A streamed answer is cancelled after 15 minutes in total, or after 2 minutes with no data. Change these limits with `--stream-timeout` and `--idle-timeout` (in seconds), or with `DITTO_GAMMA_STREAM_TIMEOUT_MS` and `DITTO_GAMMA_STREAM_IDLE_MS`. |
+| `gamma memories search "<q>"` | Searches the hotkey account's memories through the Router's native MCP surface (`/v1/mcp/ditto`). It runs the full MCP lifecycle: `initialize`, then `notifications/initialized`, then `tools/list` and `tools/call`. It carries any `Mcp-Session-Id` the server assigns and signs every message. If the server does not offer memory search for hotkey accounts yet, the command says so. |
+
+**Which hotkey.** By default the commands read btcli's wallet hotkey file
+`~/.bittensor/wallets/<wallet>/hotkeys/<hotkey>`. Select it with `--wallet`,
+`--hotkey` and `--wallet-path`, or with `BT_WALLET_NAME`, `BT_WALLET_HOTKEY` and
+`BT_WALLET_PATH`. Each defaults to `default`. btcli writes this file
+unencrypted by default (`secretPhrase`, `secretSeed`, `privateKey`, `cryptoType`).
+An encrypted file is refused. Ditto Desktop can use the same btcli hotkey file,
+so the CLI and Desktop share one account. The SS58 that `gamma info` prints is
+the one Desktop should show.
+
+Other key sources:
+
+- `--hotkey-file <path>`: any btcli hotkey file.
+- `DITTO_HOTKEY_MNEMONIC` or `DITTO_HOTKEY_SEED` (0x plus a 32-byte hex seed).
+- `--hotkey-uri //Alice`: dev keys only, because command-line arguments are
+  visible to other local processes.
+
+`--crypto ed25519` selects ed25519 for these three sources. Hotkey files carry
+their own `cryptoType`. Hashed hotkeys are not supported. Secret material is used
+only in memory to sign requests. It is never printed, logged or written to disk.
+
+**Discovery.** The commands start from the services document named by Ditto's
+SN118 `set_service`:
+`https://api.heyditto.ai/api/v5/chain-gamma/public/services.json`. To check it,
+run `btcli query services --netuid 118`. To use a different document, pass
+`--services <url>` or set `DITTO_GAMMA_SERVICES_URL`. The CLI has no chain RPC
+client, so it does not read the URL from chain itself.
+
+From that document the CLI takes:
+
+- the publisher hotkeys for `--netuid` (default 118);
+- the gamma payment entry, which must say `"signature": "btauth/1"`, and its
+  balance URL;
+- the OpenAPI spec, whose `servers` give the API base;
+- the pricing document.
+
+Requests are signed for the first listed publisher. To sign for another, pass
+`--receiver <ss58>` or set `DITTO_GAMMA_RECEIVER`. A receiver that the document
+does not list is refused before anything is signed. Every discovered URL must be
+`https`.
+
+**Trusted origins.** Requests are signed only for `https://heyditto.ai` and its
+`*.heyditto.ai` subdomains. This applies to the API base from the OpenAPI
+`servers` (which covers the paid routes and `/v1/mcp`) and to the balance URL.
+A services document that points anywhere else is refused before anything is
+signed, because a signed request sent to another host could be replayed to Ditto
+within its 10-second window and charged to your balance. To sign for a host
+you run yourself, such as a local test server, pass `--allow-untrusted-origin`
+or set `DITTO_GAMMA_ALLOW_UNTRUSTED_ORIGIN=1`. The CLI then prints a warning
+that names the host.
+
+**Signing.** Each request carries `X-Bittensor-Version: 1`,
+`X-Bittensor-Hotkey`, `X-Bittensor-Receiver`, `X-Bittensor-Nonce` (unix
+nanoseconds), and `X-Bittensor-Signature`. An ed25519 key also sends
+`X-Bittensor-Crypto: ed25519`. The signature covers eight lines: `btauth/1`,
+the scheme, the method, the percent-encoded path and query exactly as sent,
+the sha256 of the body bytes, the nonce, the sender and the receiver. sr25519
+signs with the `substrate` context and ed25519 is plain RFC 8032. Every attempt
+gets a fresh nonce.
+
+**Empty balance.** A paid call from a hotkey with no credit, including one Ditto
+has never seen, gets HTTP 402 `insufficient_balance`. The CLI then prints the
+btcli mint and spend commands for Ditto's publisher hotkey and exits with
+status **3**. Other errors exit with status 1.
+
 ## Environment
 
 - `DITTO_API_KEY` (optional) — MCP API key override. Agents can instead run `heyditto init --json` for no-human setup.
 - `DITTO_API_BASE` (optional) — API base URL. Defaults to `https://api.heyditto.ai`. Useful for local dev (`http://localhost:3400`).
 - `DITTO_SESSION_ID` (optional) — pin an explicit MCP session id for this shell (see `session`).
 - `DITTO_PROFILE` (optional) — endpoint profile for this shell, overriding the active one (see `profile`).
+- `DITTO_HOTKEY_MNEMONIC`, `DITTO_HOTKEY_SEED`, `DITTO_GAMMA_SERVICES_URL`, `DITTO_GAMMA_RECEIVER`, `DITTO_GAMMA_ALLOW_UNTRUSTED_ORIGIN`, `BT_WALLET_NAME`, `BT_WALLET_HOTKEY`, `BT_WALLET_PATH` (optional) — hotkey and discovery settings for `heyditto gamma` (see [Bittensor hotkey (gamma)](#bittensor-hotkey-gamma)).
 - `DITTO_CONFIG_DIR` (optional) — config directory for the saved key, endpoint profiles and session records. Defaults to `$XDG_CONFIG_HOME/heyditto/cli` or `~/.config/heyditto/cli`.
 
 ## Output
