@@ -36,6 +36,8 @@ export interface Discovery {
   balanceUrl: string;
   pricingUrl?: string;
   paths: string[];
+  /** The user passed --allow-untrusted-origin: hosts outside heyditto.ai may be signed for. */
+  allowUntrustedOrigin: boolean;
 }
 
 export class GammaHTTPError extends Error {
@@ -86,6 +88,35 @@ export interface DiscoverOptions {
   netuid?: number;
   /** A specific publisher hotkey to sign for; it must be listed. */
   receiver?: string;
+  /** Allow signing for (and reading balances from) hosts outside heyditto.ai. */
+  allowUntrustedOrigin?: boolean;
+}
+
+/** Env var equivalent of --allow-untrusted-origin. */
+export const ALLOW_UNTRUSTED_ORIGIN_ENV = "DITTO_GAMMA_ALLOW_UNTRUSTED_ORIGIN";
+
+/** The only origins requests are signed for by default: https heyditto.ai and its subdomains. */
+export function isTrustedOrigin(url: URL | string): boolean {
+  let u: URL;
+  try { u = typeof url === "string" ? new URL(url) : url; } catch { return false; }
+  if (u.protocol !== "https:" || u.username || u.password) return false;
+  if (u.port !== "" && u.port !== "443") return false;
+  const host = u.hostname.toLowerCase().replace(/\.$/, "");
+  return host === "heyditto.ai" || host.endsWith(".heyditto.ai");
+}
+
+function envFlag(v: string | undefined): boolean {
+  return v !== undefined && /^(1|true|yes|on)$/i.test(v.trim());
+}
+
+export class UntrustedOriginError extends Error {}
+
+function untrusted(what: string, url: URL): UntrustedOriginError {
+  return new UntrustedOriginError(
+    `refusing to use the ${what} ${url.origin}: btauth/1 requests are signed only for https://heyditto.ai and *.heyditto.ai. ` +
+    `A signed request sent elsewhere could be replayed to Ditto against your balance. ` +
+    `Pass --allow-untrusted-origin (or ${ALLOW_UNTRUSTED_ORIGIN_ENV}=1) only for a host you run yourself.`,
+  );
 }
 
 /** Fetches and validates the services document and the OpenAPI spec it links. */
@@ -120,6 +151,17 @@ export async function discover(o: DiscoverOptions = {}, env: NodeJS.ProcessEnv =
   const pricingUrl = doc.pricing === undefined ? undefined : checkedURL(doc.pricing, "pricing URL", servicesUrl.href).href;
   const spec = await getJSON(openapiUrl, "OpenAPI document") as { servers?: Array<{ url?: unknown }>; paths?: Record<string, unknown> };
   const apiBase = checkedURL(spec?.servers?.[0]?.url, "OpenAPI server URL", openapiUrl.href);
+  const allowUntrustedOrigin = Boolean(o.allowUntrustedOrigin) || envFlag(env[ALLOW_UNTRUSTED_ORIGIN_ENV]);
+  const foreign = [["API base (OpenAPI servers)", apiBase], ["balance URL", balanceUrl]] as const;
+  const warned = new Set<string>();
+  for (const [what, url] of foreign) {
+    if (isTrustedOrigin(url)) continue;
+    if (!allowUntrustedOrigin) throw untrusted(what, url);
+    if (!warned.has(url.host)) {
+      warned.add(url.host);
+      process.stderr.write(`warning: --allow-untrusted-origin: using ${url.host} (${what}), which is not heyditto.ai; requests signed by your hotkey will be sent there\n`);
+    }
+  }
   return {
     servicesUrl: servicesUrl.href,
     netuid,
@@ -131,6 +173,7 @@ export async function discover(o: DiscoverOptions = {}, env: NodeJS.ProcessEnv =
     balanceUrl: balanceUrl.href,
     pricingUrl,
     paths: Object.keys(spec?.paths ?? {}),
+    allowUntrustedOrigin,
   };
 }
 
@@ -139,6 +182,7 @@ export interface Balance { hotkey: string; credited_usd: string; used_usd: strin
 /** GET <balance>?hotkey=<ss58>. Public; an unknown hotkey answers zeros. */
 export async function fetchBalance(d: Discovery, hotkey: string): Promise<Balance> {
   const url = new URL(d.balanceUrl);
+  if (!isTrustedOrigin(url) && !d.allowUntrustedOrigin) throw untrusted("balance URL", url);
   url.searchParams.set("hotkey", hotkey);
   const body = await getJSON(url, "balance endpoint") as Partial<Balance>;
   const str = (v: unknown) => (typeof v === "string" ? v : v === undefined || v === null ? "" : String(v));
@@ -167,6 +211,9 @@ export interface SignedResponse { status: number; headers: Headers; text: string
  * a caller that retries calls this again, so every attempt is re-signed.
  */
 export async function signedFetch(c: SignedClient, method: string, url: URL, body?: unknown, extra: Record<string, string> = {}, stream = false): Promise<SignedResponse> {
+  // Checked again at the signing point (the MCP URL and every paid route), so
+  // no signature is computed for a foreign host whatever built the URL.
+  if (!isTrustedOrigin(url) && !c.discovery.allowUntrustedOrigin) throw untrusted("request URL", url);
   const bytes = body === undefined ? undefined : Buffer.from(JSON.stringify(body), "utf8");
   const headers: Record<string, string> = {
     accept: extra.accept ?? "application/json",

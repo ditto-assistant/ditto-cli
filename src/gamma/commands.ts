@@ -14,6 +14,7 @@ interface GammaOptions extends HotkeyOptions {
   services?: string;
   netuid?: string;
   receiver?: string;
+  allowUntrustedOrigin?: boolean;
   output?: string;
 }
 
@@ -31,6 +32,7 @@ function addGammaOptions(cmd: Command): Command {
     .option("--services <url>", "services document URL (default: DITTO_GAMMA_SERVICES_URL or the SN118 set_service URL)")
     .option("--netuid <n>", "subnet of the publisher hotkey", "118")
     .option("--receiver <ss58>", "sign for this publisher hotkey (must be listed in the services document)")
+    .option("--allow-untrusted-origin", "sign requests for an API host outside heyditto.ai (also DITTO_GAMMA_ALLOW_UNTRUSTED_ORIGIN=1); only for a host you run")
     .addOption(new Option("--output <format>", "output format").choices(["text", "json"]).default("text"));
 }
 
@@ -42,7 +44,7 @@ function netuidOf(raw: string | undefined): number {
 
 async function discovery(o: GammaOptions): Promise<Discovery> {
   const { discover } = await import("./client.js");
-  return discover({ servicesUrl: o.services, netuid: netuidOf(o.netuid), receiver: o.receiver });
+  return discover({ servicesUrl: o.services, netuid: netuidOf(o.netuid), receiver: o.receiver, allowUntrustedOrigin: o.allowUntrustedOrigin });
 }
 
 function hotkeyName(key: LoadedHotkey | undefined): string {

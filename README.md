@@ -1437,6 +1437,16 @@ Requests are signed for the first listed publisher. To sign for another, pass
 does not list is refused before anything is signed. Every discovered URL must be
 `https`.
 
+**Trusted origins.** Requests are signed only for `https://heyditto.ai` and its
+`*.heyditto.ai` subdomains. This applies to the API base from the OpenAPI
+`servers` (which covers the paid routes and `/v1/mcp`) and to the balance URL.
+A services document that points anywhere else is refused before anything is
+signed, because a signed request sent to another host could be replayed to Ditto
+within its 10-second window and charged to your balance. To sign for a host
+you run yourself, such as a local test server, pass `--allow-untrusted-origin`
+or set `DITTO_GAMMA_ALLOW_UNTRUSTED_ORIGIN=1`. The CLI then prints a warning
+that names the host.
+
 **Signing.** Each request carries `X-Bittensor-Version: 1`,
 `X-Bittensor-Hotkey`, `X-Bittensor-Receiver`, `X-Bittensor-Nonce` (unix
 nanoseconds), and `X-Bittensor-Signature`. An ed25519 key also sends
@@ -1457,7 +1467,7 @@ status **3**. Other errors exit with status 1.
 - `DITTO_API_BASE` (optional) — API base URL. Defaults to `https://api.heyditto.ai`. Useful for local dev (`http://localhost:3400`).
 - `DITTO_SESSION_ID` (optional) — pin an explicit MCP session id for this shell (see `session`).
 - `DITTO_PROFILE` (optional) — endpoint profile for this shell, overriding the active one (see `profile`).
-- `DITTO_HOTKEY_MNEMONIC`, `DITTO_HOTKEY_SEED`, `DITTO_GAMMA_SERVICES_URL`, `DITTO_GAMMA_RECEIVER`, `BT_WALLET_NAME`, `BT_WALLET_HOTKEY`, `BT_WALLET_PATH` (optional) — hotkey and discovery settings for `heyditto gamma` (see [Bittensor hotkey (gamma)](#bittensor-hotkey-gamma)).
+- `DITTO_HOTKEY_MNEMONIC`, `DITTO_HOTKEY_SEED`, `DITTO_GAMMA_SERVICES_URL`, `DITTO_GAMMA_RECEIVER`, `DITTO_GAMMA_ALLOW_UNTRUSTED_ORIGIN`, `BT_WALLET_NAME`, `BT_WALLET_HOTKEY`, `BT_WALLET_PATH` (optional) — hotkey and discovery settings for `heyditto gamma` (see [Bittensor hotkey (gamma)](#bittensor-hotkey-gamma)).
 - `DITTO_CONFIG_DIR` (optional) — config directory for the saved key, endpoint profiles and session records. Defaults to `$XDG_CONFIG_HOME/heyditto/cli` or `~/.config/heyditto/cli`.
 
 ## Output

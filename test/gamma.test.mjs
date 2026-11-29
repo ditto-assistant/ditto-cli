@@ -16,6 +16,7 @@ import {
   BtauthRefusal, bodyHash, buildPayload, requestTarget, signRequest, verifyRequest, verifySignature,
 } from "../dist/gamma/btauth.js";
 import { loadHotkey } from "../dist/gamma/hotkey.js";
+import { UntrustedOriginError, discover, isTrustedOrigin, signedFetch } from "../dist/gamma/client.js";
 
 const cliPath = fileURLToPath(new URL("../dist/cli.js", import.meta.url));
 
@@ -255,7 +256,9 @@ function run(args, extraEnv = {}) {
       env: {
         ...process.env, HOME: home, DITTO_CONFIG_DIR: path.join(home, "cfg"), DITTO_API_KEY: API_KEY_CANARY,
         DITTO_HOTKEY_MNEMONIC: "", DITTO_HOTKEY_SEED: "", BT_WALLET_PATH: "", BT_WALLET_NAME: "", BT_WALLET_HOTKEY: "",
-        DITTO_GAMMA_SERVICES_URL: "", DITTO_GAMMA_RECEIVER: "", NO_COLOR: "1", ...extraEnv,
+        DITTO_GAMMA_SERVICES_URL: "", DITTO_GAMMA_RECEIVER: "", NO_COLOR: "1",
+        // The mock runs on loopback, outside heyditto.ai; the pinning tests unset this.
+        DITTO_GAMMA_ALLOW_UNTRUSTED_ORIGIN: "1", ...extraEnv,
       },
       stdio: ["ignore", "pipe", "pipe"],
     });
@@ -386,4 +389,97 @@ test("gamma --help works without any key or network", async () => {
   assert.equal(r.status, 0);
   for (const cmd of ["info", "balance", "models", "chat", "memories"]) assert.match(r.stdout, new RegExp(`\\b${cmd}\\b`));
   assert.match(r.stdout, /Exit status: 0 ok, 3/);
+});
+
+// ---------------------------------------------------------------------------
+// Origin pinning: requests are signed only for https heyditto.ai hosts.
+
+test("trusted origins are https heyditto.ai and its subdomains only", () => {
+  for (const ok of ["https://heyditto.ai/x", "https://api.heyditto.ai/v1", "https://router.heyditto.ai", "https://pr-12-api.heyditto.ai/v1/models?x=1", "https://API.HeyDitto.ai:443/"]) {
+    assert.equal(isTrustedOrigin(ok), true, ok);
+  }
+  for (const bad of ["http://api.heyditto.ai", "https://heyditto.ai.evil.example", "https://evilheyditto.ai", "https://api.heyditto.ai:8443",
+    "https://user:pw@api.heyditto.ai", "http://127.0.0.1:3400", "https://heyditto.com", "not a url"]) {
+    assert.equal(isTrustedOrigin(bad), false, bad);
+  }
+});
+
+function stubFetch(t, docs) {
+  const original = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (input, init = {}) => {
+    const url = String(input);
+    calls.push({ url, headers: init.headers ?? {} });
+    const key = url.split("?")[0];
+    if (!(key in docs)) return new Response(JSON.stringify({ error: { message: "no route" } }), { status: 404 });
+    return new Response(JSON.stringify(docs[key]), { status: 200, headers: { "content-type": "application/json" } });
+  };
+  t.after(() => { globalThis.fetch = original; });
+  return calls;
+}
+
+const heydittoDocs = (apiBase, balance = "https://api.heyditto.ai/api/v5/chain-gamma/public/balance") => ({
+  "https://api.heyditto.ai/services.json": {
+    publishers: [{ netuid: 118, hotkey: ALICE_SR }],
+    services: [{ type: "openapi", endpoint: "https://router.heyditto.ai/v1/gamma/openapi.json" }],
+    payments: [{ type: "gamma", signature: "btauth/1", balance }],
+  },
+  "https://router.heyditto.ai/v1/gamma/openapi.json": { servers: [{ url: apiBase }], paths: {} },
+  [`${apiBase}/v1/models`]: { data: [{ id: "m" }] },
+});
+
+test("heyditto subdomains pass discovery and are signed for", async (t) => {
+  stubFetch(t, heydittoDocs("https://router.heyditto.ai"));
+  const d = await discover({ servicesUrl: "https://api.heyditto.ai/services.json" }, {});
+  assert.equal(d.apiBase, "https://router.heyditto.ai");
+  assert.equal(d.allowUntrustedOrigin, false);
+  const bob = await loadHotkey({ hotkeyUri: "//Bob" }, true);
+  let signs = 0;
+  const signer = { ...bob.signer, sign: (m) => { signs++; return bob.signer.sign(m); } };
+  const calls = stubFetch(t, heydittoDocs("https://router.heyditto.ai"));
+  const res = await signedFetch({ discovery: d, signer, hotkeyName: "x" }, "GET", new URL("https://router.heyditto.ai/v1/models"));
+  assert.equal(res.status, 200);
+  assert.equal(signs, 1);
+  assert.equal(calls[0].headers["X-Bittensor-Receiver"], ALICE_SR);
+});
+
+test("a foreign API base or balance URL is refused in discovery, before any signature", async (t) => {
+  for (const [api, balance, what] of [
+    ["https://router.evil.example", undefined, /API base/],
+    ["https://heyditto.ai.evil.example", undefined, /API base/],
+    ["https://router.heyditto.ai", "https://balance.evil.example/b", /balance URL/],
+  ]) {
+    stubFetch(t, heydittoDocs(api, balance));
+    await assert.rejects(discover({ servicesUrl: "https://api.heyditto.ai/services.json" }, {}), (e) => e instanceof UntrustedOriginError && what.test(e.message));
+  }
+  // The signing point checks too: no signature is computed for a foreign URL.
+  stubFetch(t, heydittoDocs("https://router.heyditto.ai"));
+  const d = await discover({ servicesUrl: "https://api.heyditto.ai/services.json" }, {});
+  const bob = await loadHotkey({ hotkeyUri: "//Bob" }, true);
+  let signs = 0;
+  const signer = { ...bob.signer, sign: (m) => { signs++; return bob.signer.sign(m); } };
+  const calls = stubFetch(t, {});
+  await assert.rejects(signedFetch({ discovery: d, signer, hotkeyName: "x" }, "POST", new URL("https://router.evil.example/v1/mcp/ditto"), {}), UntrustedOriginError);
+  assert.equal(signs, 0);
+  assert.equal(calls.length, 0);
+});
+
+test("the CLI refuses a foreign API base unless --allow-untrusted-origin, which warns with the host", async (t) => {
+  const m = await mockRouter(t);
+  const strict = { DITTO_GAMMA_ALLOW_UNTRUSTED_ORIGIN: "" };
+  for (const args of [["chat", "hi", "--hotkey-uri", "//Bob"], ["models", "--hotkey-uri", "//Bob"], ["balance", "--hotkey", BOB_SR], ["memories", "search", "q", "--hotkey-uri", "//Bob"]]) {
+    const r = await run(["gamma", ...args, "--services", m.services], strict);
+    assert.equal(r.status, 1, `${args[0]}: ${r.stderr}`);
+    assert.match(r.stderr, /refusing to use the (API base|balance URL)/);
+    assert.match(r.stderr, /--allow-untrusted-origin/);
+  }
+  assert.equal(m.requests.some((q) => q.headers["x-bittensor-signature"] || q.url.startsWith("/v1/") || q.url.startsWith("/balance")), false);
+  const host = new URL(m.base).host;
+  const allowed = await run(["gamma", "chat", "hi", "--hotkey-uri", "//Bob", "--services", m.services, "--allow-untrusted-origin", "--no-stream"], strict);
+  assert.equal(allowed.status, 0, allowed.stderr);
+  assert.equal(allowed.stdout, "echo(test/default): hi\n");
+  assert.match(allowed.stderr, new RegExp(`warning: --allow-untrusted-origin: using ${host.replace(/[.]/g, "\\.")}`));
+  const viaEnv = await run(["gamma", "models", "--hotkey-uri", "//Bob", "--services", m.services], { DITTO_GAMMA_ALLOW_UNTRUSTED_ORIGIN: "1" });
+  assert.equal(viaEnv.status, 0, viaEnv.stderr);
+  assert.match(viaEnv.stderr, /warning: --allow-untrusted-origin/);
 });
