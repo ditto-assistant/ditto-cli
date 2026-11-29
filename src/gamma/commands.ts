@@ -145,8 +145,18 @@ Exit status: 0 ok, 3 the hotkey's balance is empty (HTTP 402), 1 other errors.`)
     .option("--session <id>", `session the turn joins, so turns build one thread on the hotkey account (default: ${DEFAULT_GAMMA_SESSION})`)
     .option("--new-session", "start a fresh session and print its id")
     .option("--no-stream", "wait for the whole answer instead of streaming it")
-    .action(async (prompt: string, o: GammaOptions & { model?: string; session?: string; newSession?: boolean; stream?: boolean }) => {
-      const { chat, defaultModel } = await import("./client.js");
+    .option("--stream-timeout <seconds>", "cancel a streamed answer after this long in all (default 900, or DITTO_GAMMA_STREAM_TIMEOUT_MS)")
+    .option("--idle-timeout <seconds>", "cancel a streamed answer that sends nothing for this long (default 120, or DITTO_GAMMA_STREAM_IDLE_MS)")
+    .action(async (prompt: string, o: GammaOptions & { model?: string; session?: string; newSession?: boolean; stream?: boolean; streamTimeout?: string; idleTimeout?: string }) => {
+      const { chat, defaultModel, streamLimits } = await import("./client.js");
+      const limits = streamLimits();
+      const seconds = (raw: string, flag: string): number => {
+        const n = Number(raw);
+        if (!Number.isFinite(n) || n <= 0) throw new Error(`${flag} must be a positive number of seconds`);
+        return Math.trunc(n * 1000);
+      };
+      if (o.streamTimeout !== undefined) limits.totalMs = seconds(o.streamTimeout, "--stream-timeout");
+      if (o.idleTimeout !== undefined) limits.idleMs = seconds(o.idleTimeout, "--idle-timeout");
       if (o.session && o.newSession) throw new Error("use --session or --new-session, not both");
       if (!prompt.trim()) throw new Error("the prompt is empty");
       const { client } = await signedClient(o);
@@ -157,7 +167,7 @@ Exit status: 0 ok, 3 the hotkey's balance is empty (HTTP 402), 1 other errors.`)
       const stream = o.stream !== false && !json(o);
       let wrote = false;
       const result = await chat(client, {
-        model, prompt, session, stream,
+        model, prompt, session, stream, limits,
         onDelta: stream ? (t) => { wrote = true; process.stdout.write(t); } : undefined,
       });
       if (json(o)) { print(result.raw ?? { model: result.model, content: result.text, session }); return; }

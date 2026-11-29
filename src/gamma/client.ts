@@ -210,7 +210,7 @@ export interface SignedResponse { status: number; headers: Headers; text: string
  * One btauth/1-signed request. Signs the exact bytes sent with a fresh nonce;
  * a caller that retries calls this again, so every attempt is re-signed.
  */
-export async function signedFetch(c: SignedClient, method: string, url: URL, body?: unknown, extra: Record<string, string> = {}, stream = false): Promise<SignedResponse> {
+export async function signedFetch(c: SignedClient, method: string, url: URL, body?: unknown, extra: Record<string, string> = {}, stream = false, signal?: AbortSignal): Promise<SignedResponse> {
   // Checked again at the signing point (the MCP URL and every paid route), so
   // no signature is computed for a foreign host whatever built the URL.
   if (!isTrustedOrigin(url) && !c.discovery.allowUntrustedOrigin) throw untrusted("request URL", url);
@@ -223,7 +223,7 @@ export async function signedFetch(c: SignedClient, method: string, url: URL, bod
   };
   let res: Response;
   try {
-    res = await fetch(url, { method, headers, body: bytes, redirect: "error", signal: stream ? undefined : AbortSignal.timeout(300_000) });
+    res = await fetch(url, { method, headers, body: bytes, redirect: "error", signal: signal ?? AbortSignal.timeout(stream ? DEFAULT_STREAM_TOTAL_MS : 300_000) });
   } catch (error) {
     throw new Error(`${method} ${url.href} failed: ${error instanceof Error ? error.message : String(error)}`);
   }
@@ -290,11 +290,37 @@ export async function defaultModel(d: Discovery): Promise<string | undefined> {
 
 export function validSessionId(id: string): boolean { return SESSION_PATTERN.test(id); }
 
+/** A streamed answer may take this long in all (15 minutes) by default. */
+export const DEFAULT_STREAM_TOTAL_MS = 900_000;
+/** A streamed answer may go this long without a byte (2 minutes) by default. */
+export const DEFAULT_STREAM_IDLE_MS = 120_000;
+
+export interface StreamLimits { totalMs: number; idleMs: number }
+
+function positiveMs(raw: string | undefined, fallback: number, what: string): number {
+  if (raw === undefined || raw.trim() === "") return fallback;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n <= 0) throw new Error(`${what} must be a positive number of milliseconds`);
+  return Math.trunc(n);
+}
+
+/** Stream limits from DITTO_GAMMA_STREAM_TIMEOUT_MS and DITTO_GAMMA_STREAM_IDLE_MS, or the defaults. */
+export function streamLimits(env: NodeJS.ProcessEnv = process.env): StreamLimits {
+  return {
+    totalMs: positiveMs(env.DITTO_GAMMA_STREAM_TIMEOUT_MS, DEFAULT_STREAM_TOTAL_MS, "DITTO_GAMMA_STREAM_TIMEOUT_MS"),
+    idleMs: positiveMs(env.DITTO_GAMMA_STREAM_IDLE_MS, DEFAULT_STREAM_IDLE_MS, "DITTO_GAMMA_STREAM_IDLE_MS"),
+  };
+}
+
+export class StreamTimeoutError extends Error {}
+
 export interface ChatOptions {
   model: string;
   prompt: string;
   session: string;
   stream: boolean;
+  /** Overall and between-chunk limits for a streamed answer (default: streamLimits()). */
+  limits?: StreamLimits;
   /** Receives streamed text as it arrives. */
   onDelta?: (text: string) => void;
 }
@@ -307,7 +333,31 @@ export async function chat(c: SignedClient, o: ChatOptions): Promise<{ text: str
   if (!validSessionId(o.session)) throw new Error("--session must be 1-128 characters of A-Z a-z 0-9 . _ : @ -");
   const body = { model: o.model, messages: [{ role: "user", content: o.prompt }], stream: o.stream };
   const extra: Record<string, string> = { [SESSION_HEADER]: o.session, accept: o.stream ? "text/event-stream" : "application/json" };
-  const res = await signedFetch(c, "POST", apiURL(c.discovery, "/v1/chat/completions"), body, extra, o.stream);
+  if (!o.stream) return chatOnce(c, body, extra);
+  const limits = o.limits ?? streamLimits();
+  const ac = new AbortController();
+  const overall = new StreamTimeoutError(`the streamed answer took longer than ${limits.totalMs / 1000}s; it was cancelled`);
+  const timer = setTimeout(() => ac.abort(overall), limits.totalMs);
+  try {
+    return await chatStream(c, o, body, extra, limits, ac.signal);
+  } catch (error) {
+    if (ac.signal.aborted && ac.signal.reason === overall) throw overall;
+    throw error;
+  } finally {
+    clearTimeout(timer);
+    ac.abort();
+  }
+}
+
+async function chatOnce(c: SignedClient, body: unknown, extra: Record<string, string>): Promise<{ text: string; raw?: unknown; model?: string }> {
+  const res = await signedFetch(c, "POST", apiURL(c.discovery, "/v1/chat/completions"), body, extra);
+  const raw = JSON.parse(res.text) as { model?: string; choices?: Array<{ message?: { content?: unknown } }> };
+  const content = raw.choices?.[0]?.message?.content;
+  return { text: typeof content === "string" ? content : "", raw, model: raw.model };
+}
+
+async function chatStream(c: SignedClient, o: ChatOptions, body: unknown, extra: Record<string, string>, limits: StreamLimits, signal: AbortSignal): Promise<{ text: string; raw?: unknown; model?: string }> {
+  const res = await signedFetch(c, "POST", apiURL(c.discovery, "/v1/chat/completions"), body, extra, true, signal);
   if (!res.body) {
     const raw = JSON.parse(res.text) as { model?: string; choices?: Array<{ message?: { content?: unknown } }> };
     const content = raw.choices?.[0]?.message?.content;
@@ -322,7 +372,7 @@ export async function chat(c: SignedClient, o: ChatOptions): Promise<{ text: str
   }
   let text = "";
   let model: string | undefined;
-  for await (const data of sseData(res.body)) {
+  for await (const data of sseData(res.body, { idleMs: limits.idleMs })) {
     if (data === "[DONE]") break;
     let event: { model?: string; error?: unknown; choices?: Array<{ delta?: { content?: unknown } }> };
     try { event = JSON.parse(data); } catch { continue; }
@@ -338,8 +388,13 @@ export async function chat(c: SignedClient, o: ChatOptions): Promise<{ text: str
   return { text, model };
 }
 
-/** Yields each SSE event's joined `data:` lines. */
-export async function* sseData(res: Response): AsyncGenerator<string> {
+/**
+ * Yields each SSE event's joined `data:` lines. When the consumer stops early
+ * (a `[DONE]`, an error, a timeout) the body is cancelled, so an SSE response
+ * the server leaves open never keeps the request alive. `idleMs` bounds the
+ * wait for each chunk.
+ */
+export async function* sseData(res: Response, opts: { idleMs?: number } = {}): AsyncGenerator<string> {
   if (!res.body) return;
   const decoder = new TextDecoder();
   let buf = "";
@@ -355,14 +410,28 @@ export async function* sseData(res: Response): AsyncGenerator<string> {
       if (data) yield data;
     }
   };
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buf += decoder.decode(value, { stream: true });
-    yield* flush(false);
+  const read = (): ReturnType<typeof reader.read> => {
+    const idleMs = opts.idleMs;
+    if (!idleMs) return reader.read();
+    let timer: NodeJS.Timeout | undefined;
+    const idle = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new StreamTimeoutError(`the stream sent nothing for ${idleMs / 1000}s; it was cancelled`)), idleMs);
+    });
+    return Promise.race([reader.read(), idle]).finally(() => clearTimeout(timer));
+  };
+  try {
+    for (;;) {
+      const { done, value } = await read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      yield* flush(false);
+    }
+    buf += decoder.decode();
+    yield* flush(true);
+  } finally {
+    try { await reader.cancel(); } catch { /* already closed or errored */ }
+    try { reader.releaseLock(); } catch { /* a read may still be settling */ }
   }
-  buf += decoder.decode();
-  yield* flush(true);
 }
 
 // ---------------------------------------------------------------------------
@@ -373,12 +442,33 @@ export async function* sseData(res: Response): AsyncGenerator<string> {
 const MCP_PROTOCOL_VERSION = "2025-06-18";
 let rpcId = 0;
 
-async function mcpCall(c: SignedClient, server: string, method: string, params: unknown, version: string): Promise<unknown> {
-  const id = ++rpcId;
-  const res = await signedFetch(c, "POST", apiURL(c.discovery, `/v1/mcp/${encodeURIComponent(server)}`), { jsonrpc: "2.0", id, method, params }, {
+const MCP_SESSION_HEADER = "mcp-session-id";
+
+/** One MCP conversation: the negotiated version and the session id, if the server assigned one. */
+interface MCPSession { server: string; version: string; sessionId?: string }
+
+function mcpHeaders(s: MCPSession): Record<string, string> {
+  return {
     accept: "application/json, text/event-stream",
-    "mcp-protocol-version": version,
-  });
+    "mcp-protocol-version": s.version,
+    ...(s.sessionId ? { [MCP_SESSION_HEADER]: s.sessionId } : {}),
+  };
+}
+
+async function mcpNotify(c: SignedClient, s: MCPSession, method: string): Promise<void> {
+  await signedFetch(c, "POST", apiURL(c.discovery, `/v1/mcp/${encodeURIComponent(s.server)}`), { jsonrpc: "2.0", method }, mcpHeaders(s));
+}
+
+async function mcpCall(c: SignedClient, s: MCPSession, method: string, params: unknown): Promise<unknown> {
+  const id = ++rpcId;
+  const res = await signedFetch(c, "POST", apiURL(c.discovery, `/v1/mcp/${encodeURIComponent(s.server)}`), { jsonrpc: "2.0", id, method, params }, mcpHeaders(s));
+  if (method === "initialize") {
+    const assigned = res.headers.get(MCP_SESSION_HEADER)?.trim();
+    if (assigned) {
+      if (!/^[\x21-\x7e]{1,256}$/.test(assigned)) throw new Error("the MCP server assigned an invalid session id");
+      s.sessionId = assigned;
+    }
+  }
   const messages: unknown[] = [];
   if ((res.headers.get("content-type") ?? "").includes("text/event-stream")) {
     for await (const data of sseData(new Response(res.text))) { try { messages.push(JSON.parse(data)); } catch { /* skip */ } }
@@ -398,19 +488,22 @@ export class MemoryToolUnavailableError extends Error {}
 
 /** Searches the hotkey account's memories with the Router's memory search tool. */
 export async function searchMemories(c: SignedClient, query: string, limit?: number): Promise<{ text: string; raw: unknown }> {
-  const server = "ditto";
-  const init = await mcpCall(c, server, "initialize", {
+  // The full lifecycle: initialize, carry any Mcp-Session-Id it assigns, send
+  // notifications/initialized, then list and call. Every message is signed.
+  const session: MCPSession = { server: "ditto", version: MCP_PROTOCOL_VERSION };
+  const init = await mcpCall(c, session, "initialize", {
     protocolVersion: MCP_PROTOCOL_VERSION, capabilities: {}, clientInfo: { name: "heyditto-gamma", version: "1" },
-  }, MCP_PROTOCOL_VERSION) as { protocolVersion?: string };
-  const version = typeof init?.protocolVersion === "string" ? init.protocolVersion : MCP_PROTOCOL_VERSION;
-  const list = await mcpCall(c, server, "tools/list", {}, version) as { tools?: Array<{ name?: string }> };
+  }) as { protocolVersion?: string };
+  if (typeof init?.protocolVersion === "string" && init.protocolVersion) session.version = init.protocolVersion;
+  await mcpNotify(c, session, "notifications/initialized");
+  const list = await mcpCall(c, session, "tools/list", {}) as { tools?: Array<{ name?: string }> };
   const tool = (list.tools ?? []).map((t) => t.name).find((n) => n === MEMORY_SEARCH_TOOL || n?.endsWith(`__${MEMORY_SEARCH_TOOL}`));
   if (!tool) {
     throw new MemoryToolUnavailableError("This hotkey account's Router endpoint does not offer memory search yet. Chats sent with `heyditto gamma chat` are kept in its session thread; memory search for hotkey accounts arrives with a server update.");
   }
   const args: Record<string, unknown> = { queries: [query] };
   if (limit !== undefined) args.limit = limit;
-  const result = await mcpCall(c, server, "tools/call", { name: tool, arguments: args }, version) as { content?: Array<{ type?: string; text?: string }>; isError?: boolean };
+  const result = await mcpCall(c, session, "tools/call", { name: tool, arguments: args }) as { content?: Array<{ type?: string; text?: string }>; isError?: boolean };
   const text = (result.content ?? []).filter((p) => p.type === "text" && typeof p.text === "string").map((p) => p.text).join("\n");
   if (result.isError) throw new Error(`memory search failed: ${text || "the tool reported an error"}`);
   return { text, raw: result };

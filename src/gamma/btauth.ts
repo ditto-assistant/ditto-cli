@@ -183,7 +183,9 @@ export function verifyRequest(o: VerifyOptions): { hotkey: string; scheme: Btaut
   if (o.trusted && o.trusted !== scheme) throw new BtauthRefusal("bad_signature", "the signature scheme does not match the one this hotkey first signed with");
   let receiverKey: string;
   try { receiverKey = u8aToHex(decodeAddress(receiver)); } catch { throw new BtauthRefusal("wrong_receiver", "X-Bittensor-Receiver must be this service's hotkey"); }
-  if (!o.receivers.some((r) => u8aToHex(decodeAddress(r)) === receiverKey)) {
+  // An undecodable configured receiver is a non-match, never a raw decoder error.
+  const matches = (r: string): boolean => { try { return u8aToHex(decodeAddress(r)) === receiverKey; } catch { return false; } };
+  if (!o.receivers.some(matches)) {
     throw new BtauthRefusal("wrong_receiver", "X-Bittensor-Receiver must be this service's hotkey");
   }
   const nowNs = BigInt(Math.trunc(o.nowMs ?? Date.now())) * 1_000_000n;

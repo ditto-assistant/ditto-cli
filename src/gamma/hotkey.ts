@@ -54,6 +54,8 @@ export interface LoadedHotkey {
   signer?: HotkeySigner;
 }
 
+class UnsupportedKeyTypeError extends Error {}
+
 /** True when value is a valid SS58 address (checksum included). */
 export function isAddress(value: string | undefined): value is string {
   if (!value) return false;
@@ -79,18 +81,27 @@ function keyring(scheme: BtauthScheme): Keyring {
   return new Keyring({ type: scheme, ss58Format: SS58_PREFIX });
 }
 
-function walletDefaults(o: HotkeyOptions) {
-  const walletPath = o.walletPath || process.env.BT_WALLET_PATH || path.join(os.homedir(), ".bittensor", "wallets");
-  const wallet = o.wallet || process.env.BT_WALLET_NAME || "default";
-  const hotkey = o.hotkey || process.env.BT_WALLET_HOTKEY || "default";
+function walletDefaults(o: HotkeyOptions, env: NodeJS.ProcessEnv) {
+  const walletPath = o.walletPath || env.BT_WALLET_PATH || path.join(os.homedir(), ".bittensor", "wallets");
+  const wallet = o.wallet || env.BT_WALLET_NAME || "default";
+  const hotkey = o.hotkey || env.BT_WALLET_HOTKEY || "default";
   return { walletPath: walletPath.replace(/^~(?=$|\/)/, os.homedir()), wallet, hotkey };
 }
 
+/**
+ * A btcli wallet or hotkey name: never a path on any OS. Separators of every
+ * platform (`/`, `\`), drive colons, NUL and a leading dot are refused, so a
+ * name cannot leave the wallet's hotkeys directory.
+ */
+export function isSafeKeyName(name: string): boolean {
+  return name.length > 0 && name.length <= 255 && !/[/\\:\0]/.test(name) && !name.startsWith(".") && !name.includes(path.sep);
+}
+
 /** The btcli hotkey file the options name. */
-export function hotkeyFilePath(o: HotkeyOptions): string {
+export function hotkeyFilePath(o: HotkeyOptions, env: NodeJS.ProcessEnv = process.env): string {
   if (o.hotkeyFile) return o.hotkeyFile.replace(/^~(?=$|\/)/, os.homedir());
-  const d = walletDefaults(o);
-  if (d.wallet.includes("/") || d.hotkey.includes("/") || d.wallet.startsWith(".") || d.hotkey.startsWith(".")) {
+  const d = walletDefaults(o, env);
+  if (!isSafeKeyName(d.wallet) || !isSafeKeyName(d.hotkey)) {
     throw new Error("--wallet and --hotkey are btcli names, not paths; use --hotkey-file for a path");
   }
   return path.join(d.walletPath, d.wallet, "hotkeys", d.hotkey);
@@ -181,7 +192,10 @@ export async function signerFromKeyfile(data: Buffer, label: string): Promise<{ 
  * address recorded in a hotkey file, is enough and no secret is parsed.
  */
 export async function loadHotkey(o: HotkeyOptions, needSigner: boolean, env: NodeJS.ProcessEnv = process.env): Promise<LoadedHotkey> {
-  if (isAddress(o.hotkey) && !o.hotkeyFile && !o.hotkeyUri) {
+  if (isAddress(o.hotkey) && (o.hotkeyFile || o.hotkeyUri)) {
+    throw new Error("--hotkey is an SS58 address and cannot be combined with --hotkey-file or --hotkey-uri; pass one key source");
+  }
+  if (isAddress(o.hotkey)) {
     if (needSigner) throw new Error("--hotkey is an SS58 address, which cannot sign; name a btcli hotkey (--wallet/--hotkey), --hotkey-file, DITTO_HOTKEY_MNEMONIC or DITTO_HOTKEY_SEED");
     return { address: normalizeAddress(o.hotkey), scheme: schemeOf(o.crypto), source: "--hotkey address" };
   }
@@ -204,8 +218,8 @@ export async function loadHotkey(o: HotkeyOptions, needSigner: boolean, env: Nod
       return fromSecret((ring) => ring.addFromSeed(bytes), "DITTO_HOTKEY_SEED");
     }
   }
-  const file = hotkeyFilePath(o);
-  const d = walletDefaults(o);
+  const file = hotkeyFilePath(o, env);
+  const d = walletDefaults(o, env);
   const btcliName = o.hotkeyFile ? undefined : { wallet: d.wallet, hotkey: d.hotkey };
   let data: Buffer;
   try { data = await readFile(file); } catch (error) {
@@ -219,10 +233,16 @@ export async function loadHotkey(o: HotkeyOptions, needSigner: boolean, env: Nod
     try {
       const json = JSON.parse(data.toString("utf8")) as KeyfileJSON;
       if (typeof json.ss58Address === "string" && isAddress(json.ss58Address)) {
+        if (!(json.cryptoType === undefined || json.cryptoType === null || json.cryptoType === 0 || json.cryptoType === 1)) {
+          throw new UnsupportedKeyTypeError(`${file} uses an unsupported key type; btauth/1 here signs with sr25519 or ed25519 hotkeys`);
+        }
         const scheme2: BtauthScheme = json.cryptoType === 0 ? "ed25519" : "sr25519";
         return { address: normalizeAddress(json.ss58Address), scheme: scheme2, source: file, btcliName };
       }
-    } catch { /* fall through to the full parse for a precise error */ }
+    } catch (error) {
+      if (error instanceof UnsupportedKeyTypeError) throw error;
+      /* otherwise fall through to the full parse for a precise error */
+    }
   }
   const { signer } = await signerFromKeyfile(data, file);
   return { address: signer.address, scheme: signer.scheme, source: file, btcliName, signer };

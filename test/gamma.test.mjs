@@ -16,7 +16,8 @@ import {
   BtauthRefusal, bodyHash, buildPayload, requestTarget, signRequest, verifyRequest, verifySignature,
 } from "../dist/gamma/btauth.js";
 import { loadHotkey } from "../dist/gamma/hotkey.js";
-import { UntrustedOriginError, discover, isTrustedOrigin, signedFetch } from "../dist/gamma/client.js";
+import { StreamTimeoutError, UntrustedOriginError, chat, discover, isTrustedOrigin, signedFetch, sseData } from "../dist/gamma/client.js";
+import { isSafeKeyName } from "../dist/gamma/hotkey.js";
 
 const cliPath = fileURLToPath(new URL("../dist/cli.js", import.meta.url));
 
@@ -184,8 +185,9 @@ test("btcli hotkey files: phrase, seed, private key, ed25519, mismatches and enc
 
 const BALANCES = new Map([[BOB_SR, { credited_usd: "5.00", used_usd: "1.25", remaining_usd: "3.75" }]]);
 
-async function mockRouter(t, { memoryTool = true } = {}) {
+async function mockRouter(t, { memoryTool = true, mcpSessionId } = {}) {
   const requests = [];
+  let mcpInitialized = false;
   const seen = new Set();
   let base;
   const server = http.createServer((req, res) => {
@@ -233,6 +235,14 @@ async function mockRouter(t, { memoryTool = true } = {}) {
       }
       if (u.pathname === "/v1/mcp/ditto" && req.method === "POST") {
         const msg = JSON.parse(body);
+        // A conformant streamable-HTTP server: a session id it assigns must come back,
+        // and normal requests wait for notifications/initialized.
+        if (msg.method !== "initialize" && mcpSessionId && req.headers["mcp-session-id"] !== mcpSessionId) {
+          return json(400, { jsonrpc: "2.0", id: msg.id ?? null, error: { code: -32000, message: "missing or wrong Mcp-Session-Id" } });
+        }
+        if (msg.method === "notifications/initialized") { mcpInitialized = true; res.writeHead(202); return res.end(); }
+        if (msg.method !== "initialize" && !mcpInitialized) return json(200, { jsonrpc: "2.0", id: msg.id, error: { code: -32002, message: "server not initialized" } });
+        if (msg.method === "initialize" && mcpSessionId) res.setHeader("Mcp-Session-Id", mcpSessionId);
         if (msg.method === "initialize") return json(200, { jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "ditto-ditto", version: "1" } } });
         if (msg.method === "tools/list") return json(200, { jsonrpc: "2.0", id: msg.id, result: { tools: memoryTool ? [{ name: "search_memories" }] : [] } });
         if (msg.method === "tools/call") {
@@ -350,8 +360,9 @@ test("gamma memories search goes over the signed MCP surface", async (t) => {
   assert.equal(r.status, 0, r.stderr);
   assert.equal(r.stdout, "memories for trips\n");
   const mcp = m.requests.filter((q) => q.url === "/v1/mcp/ditto");
-  assert.deepEqual(mcp.map((q) => JSON.parse(q.body).method), ["initialize", "tools/list", "tools/call"]);
-  assert.equal(new Set(mcp.map((q) => q.headers["x-bittensor-nonce"])).size, 3);
+  assert.deepEqual(mcp.map((q) => JSON.parse(q.body).method), ["initialize", "notifications/initialized", "tools/list", "tools/call"]);
+  assert.equal(new Set(mcp.map((q) => q.headers["x-bittensor-nonce"])).size, 4);
+  assert.equal("id" in JSON.parse(mcp[1].body), false, "a notification carries no id");
   assertNoCredentials(m.requests);
   const none = await mockRouter(t, { memoryTool: false });
   const missing = await run(["gamma", "memories", "search", "trips", "--hotkey-uri", "//Bob", "--services", none.services]);
@@ -404,8 +415,11 @@ test("trusted origins are https heyditto.ai and its subdomains only", () => {
   }
 });
 
+// The real fetch, captured once: t.after hooks run in registration order, so a
+// per-stub "previous fetch" would restore a stub and leak it into later tests.
+const REAL_FETCH = globalThis.fetch;
+
 function stubFetch(t, docs) {
-  const original = globalThis.fetch;
   const calls = [];
   globalThis.fetch = async (input, init = {}) => {
     const url = String(input);
@@ -414,7 +428,7 @@ function stubFetch(t, docs) {
     if (!(key in docs)) return new Response(JSON.stringify({ error: { message: "no route" } }), { status: 404 });
     return new Response(JSON.stringify(docs[key]), { status: 200, headers: { "content-type": "application/json" } });
   };
-  t.after(() => { globalThis.fetch = original; });
+  t.after(() => { globalThis.fetch = REAL_FETCH; });
   return calls;
 }
 
@@ -482,4 +496,133 @@ test("the CLI refuses a foreign API base unless --allow-untrusted-origin, which 
   const viaEnv = await run(["gamma", "models", "--hotkey-uri", "//Bob", "--services", m.services], { DITTO_GAMMA_ALLOW_UNTRUSTED_ORIGIN: "1" });
   assert.equal(viaEnv.status, 0, viaEnv.stderr);
   assert.match(viaEnv.stderr, /warning: --allow-untrusted-origin/);
+});
+
+// ---------------------------------------------------------------------------
+// Review round 1 (ditto-cli#173).
+
+test("MCP lifecycle: initialized notification first, and an assigned Mcp-Session-Id is carried", async (t) => {
+  const m = await mockRouter(t, { mcpSessionId: "sess-123" });
+  const r = await run(["gamma", "memories", "search", "trips", "--hotkey-uri", "//Bob", "--services", m.services]);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stdout, "memories for trips\n");
+  const mcp = m.requests.filter((q) => q.url === "/v1/mcp/ditto");
+  assert.equal(mcp.length, 4);
+  assert.equal(mcp[0].headers["mcp-session-id"], undefined);
+  for (const q of mcp.slice(1)) {
+    assert.equal(q.headers["mcp-session-id"], "sess-123");
+    assert.ok(q.headers["x-bittensor-signature"], "every MCP message is signed");
+  }
+});
+
+test("read-only loading refuses a hashed key instead of calling it sr25519", async () => {
+  const root = tmpdir();
+  writeWallet(root, "w", "hashed", { ss58Address: ALICE_SR, cryptoType: 2 });
+  await assert.rejects(loadHotkey({ walletPath: root, wallet: "w", hotkey: "hashed" }, false, {}), /unsupported key type/);
+  writeWallet(root, "w", "ed", { ss58Address: ALICE_ED, cryptoType: 0 });
+  assert.equal((await loadHotkey({ walletPath: root, wallet: "w", hotkey: "ed" }, false, {})).scheme, "ed25519");
+});
+
+test("an SS58 --hotkey with a secret source is refused rather than silently ignored", async () => {
+  const root = tmpdir();
+  const file = writeWallet(root, "w", "k", { secretPhrase: DEV_PHRASE });
+  for (const needSigner of [true, false]) {
+    await assert.rejects(loadHotkey({ hotkey: BOB_SR, hotkeyUri: "//Alice" }, needSigner, {}), /cannot be combined/);
+    await assert.rejects(loadHotkey({ hotkey: BOB_SR, hotkeyFile: file }, needSigner, {}), /cannot be combined/);
+  }
+});
+
+test("wallet and hotkey names come from the injected env, never process.env", async () => {
+  await cryptoWaitReady();
+  const root = tmpdir();
+  const addr = new Keyring({ type: "sr25519" }).addFromUri(DEV_PHRASE).address;
+  writeWallet(root, "default", "default", { secretPhrase: DEV_PHRASE });
+  writeWallet(root, "w", "seed", { secretSeed: u8aToHex(mnemonicToMiniSecret(DEV_PHRASE)) });
+  const saved = { name: process.env.BT_WALLET_NAME, hotkey: process.env.BT_WALLET_HOTKEY, path: process.env.BT_WALLET_PATH };
+  process.env.BT_WALLET_NAME = "elsewhere"; process.env.BT_WALLET_HOTKEY = "elsewhere"; process.env.BT_WALLET_PATH = "/nonexistent";
+  try {
+    const isolated = await loadHotkey({ walletPath: root }, true, {});
+    assert.deepEqual(isolated.btcliName, { wallet: "default", hotkey: "default" });
+    assert.equal(isolated.address, addr);
+    const viaEnv = await loadHotkey({}, true, { BT_WALLET_PATH: root, BT_WALLET_NAME: "w", BT_WALLET_HOTKEY: "seed" });
+    assert.deepEqual(viaEnv.btcliName, { wallet: "w", hotkey: "seed" });
+  } finally {
+    for (const [k, v] of [["BT_WALLET_NAME", saved.name], ["BT_WALLET_HOTKEY", saved.hotkey], ["BT_WALLET_PATH", saved.path]]) {
+      if (v === undefined) delete process.env[k]; else process.env[k] = v;
+    }
+  }
+});
+
+test("wallet and hotkey names reject every path separator on every OS", async () => {
+  for (const bad of ["x\\..\\..\\secret", "a/b", "..", ".hidden", "C:evil", "a\0b", ""]) assert.equal(isSafeKeyName(bad), false, JSON.stringify(bad));
+  for (const ok of ["default", "ditto_pay", "my-hotkey.2"]) assert.equal(isSafeKeyName(ok), true, ok);
+  const root = tmpdir();
+  await assert.rejects(loadHotkey({ walletPath: root, hotkey: "x\\..\\..\\secret" }, true, {}), /not paths/);
+  await assert.rejects(loadHotkey({ walletPath: root, wallet: "w\\..\\.." }, false, {}), /not paths/);
+});
+
+test("an undecodable configured receiver is a non-match, not a raw error", async () => {
+  const bob = await loadHotkey({ hotkeyUri: "//Bob" }, true);
+  const headers = lower(signRequest(bob.signer, { method: "GET", url: "http://api.test/v1/models", receiver: ALICE_SR }));
+  const base = { headers, method: "GET", target: "/v1/models", body: "" };
+  assert.equal(verifyRequest({ ...base, receivers: ["not-an-address", ALICE_SR], seen: new Set() }).hotkey, BOB_SR);
+  assert.throws(() => verifyRequest({ ...base, receivers: ["not-an-address"], seen: new Set() }), (e) => e instanceof BtauthRefusal && e.kind === "wrong_receiver");
+});
+
+// In-process streaming against a server that misbehaves on purpose.
+async function streamServer(t, behave) {
+  const closed = [];
+  const timers = [];
+  const server = http.createServer((req, res) => {
+    req.resume();
+    req.on("end", () => {
+      res.on("close", () => closed.push(Date.now()));
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      behave(res, (fn, ms) => { const id = setInterval(fn, ms); timers.push(id); return id; });
+    });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => { timers.forEach(clearInterval); server.closeAllConnections(); server.close(); });
+  const bob = await loadHotkey({ hotkeyUri: "//Bob" }, true);
+  const client = {
+    signer: bob.signer, hotkeyName: "x",
+    discovery: { servicesUrl: "", netuid: 118, publishers: [ALICE_SR], receiver: ALICE_SR, openapiUrl: "", apiBase: `http://127.0.0.1:${server.address().port}`, balanceUrl: "", paths: [], allowUntrustedOrigin: true },
+  };
+  return { client, closed };
+}
+
+const delta = (text) => `data: ${JSON.stringify({ choices: [{ delta: { content: text } }] })}\n\n`;
+const waitFor = async (cond, ms = 3000) => { const end = Date.now() + ms; while (!cond() && Date.now() < end) await new Promise((r) => setTimeout(r, 20)); return cond(); };
+
+test("the SSE body is cancelled when the stream stops early on [DONE] or an error", async (t) => {
+  const done = await streamServer(t, (res) => { res.write(delta("hi")); res.write("data: [DONE]\n\n"); /* never ends */ });
+  const r = await chat(done.client, { model: "m", prompt: "p", session: "s", stream: true, limits: { totalMs: 10_000, idleMs: 10_000 } });
+  assert.equal(r.text, "hi");
+  assert.equal(await waitFor(() => done.closed.length > 0), true, "the open response was cancelled after [DONE]");
+  const failed = await streamServer(t, (res) => { res.write(`data: ${JSON.stringify({ error: { code: "upstream_error", message: "boom" } })}\n\n`); });
+  await assert.rejects(chat(failed.client, { model: "m", prompt: "p", session: "s", stream: true, limits: { totalMs: 10_000, idleMs: 10_000 } }), /upstream_error/);
+  assert.equal(await waitFor(() => failed.closed.length > 0), true, "the open response was cancelled after an error event");
+});
+
+test("streamed answers are bounded by an idle timeout and an overall timeout", async (t) => {
+  const stalled = await streamServer(t, (res) => { res.write(delta("partial")); /* then silence */ });
+  const started = Date.now();
+  await assert.rejects(chat(stalled.client, { model: "m", prompt: "p", session: "s", stream: true, limits: { totalMs: 10_000, idleMs: 300 } }),
+    (e) => e instanceof StreamTimeoutError && /sent nothing for 0.3s/.test(e.message));
+  assert.ok(Date.now() - started < 3000);
+  assert.equal(await waitFor(() => stalled.closed.length > 0), true);
+  const trickle = await streamServer(t, (res, every) => { every(() => res.write(delta(".")), 50); });
+  await assert.rejects(chat(trickle.client, { model: "m", prompt: "p", session: "s", stream: true, limits: { totalMs: 500, idleMs: 5_000 } }),
+    (e) => e instanceof StreamTimeoutError && /longer than 0.5s/.test(e.message));
+  assert.equal(await waitFor(() => trickle.closed.length > 0), true);
+  const bad = await run(["gamma", "chat", "hi", "--hotkey-uri", "//Bob", "--idle-timeout", "0"]);
+  assert.equal(bad.status, 1);
+  assert.match(bad.stderr, /--idle-timeout must be a positive number/);
+});
+
+test("sseData itself cancels the body when its consumer stops early", async (t) => {
+  const open = await streamServer(t, (res) => { res.write(delta("a")); res.write(delta("b")); /* never ends */ });
+  const res = await fetch(`${open.client.discovery.apiBase}/x`, { method: "POST" });
+  for await (const data of sseData(res)) { assert.match(data, /"a"/); break; }
+  assert.equal(await waitFor(() => open.closed.length > 0), true, "breaking out of sseData cancelled the response");
 });
