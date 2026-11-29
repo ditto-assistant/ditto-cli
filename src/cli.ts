@@ -46,6 +46,7 @@ import { registerRelayCommands } from "./relay/commands.js";
 import { registerMcpConfigCommand } from "./agents/mcp-config.js";
 import { registerT3Commands } from "./t3/setup.js";
 import { registerToolsCommands } from "./tools-commands.js";
+import { registerGammaCommands } from "./gamma/commands.js";
 import { addProfileOption, installProfileHook, registerProfileCommands, selectedProfile } from "./profiles.js";
 
 type OutputFormat = "json" | "text" | "markdown" | "raw";
@@ -1392,6 +1393,7 @@ your own workspace or an app workspace.`,
   registerTeleportCommands(program, addExamples);
   registerForkCommand(program, addExamples);
   registerConfigCommands(program, addExamples);
+  registerGammaCommands(program, addExamples);
 
   addExamples(
     program
@@ -1556,5 +1558,6 @@ async function main(): Promise<void> {
 
 main().catch((error) => {
   process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
-  process.exitCode = 1;
+  const code = (error as { exitCode?: unknown } | null)?.exitCode;
+  process.exitCode = typeof code === "number" && Number.isInteger(code) && code > 0 ? code : 1;
 });

@@ -1,0 +1,389 @@
+// btauth/1 hotkey client (Gamma Integration Standard V1.3, DITTO-2803).
+// Keys are the public substrate dev keys only (//Alice, //Bob, //Charlie and
+// the well-known dev mnemonic): nothing here is or can hold real funds.
+import assert from "node:assert/strict";
+import http from "node:http";
+import { spawn } from "node:child_process";
+import { mkdtempSync, writeFileSync, mkdirSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { Keyring } from "@polkadot/keyring";
+import { u8aToHex, hexToU8a } from "@polkadot/util";
+import { cryptoWaitReady, mnemonicToMiniSecret, sr25519PairFromSeed } from "@polkadot/util-crypto";
+import {
+  BtauthRefusal, bodyHash, buildPayload, requestTarget, signRequest, verifyRequest, verifySignature,
+} from "../dist/gamma/btauth.js";
+import { loadHotkey } from "../dist/gamma/hotkey.js";
+
+const cliPath = fileURLToPath(new URL("../dist/cli.js", import.meta.url));
+
+const ALICE_SR = "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY";
+const ALICE_ED = "5FA9nQDVg267DEd8m1ZypXLBnvN7SFxYwV7ndqSYGiN9TTpu";
+const BOB_SR = "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty";
+const GOLDEN_NONCE = "1752076800000000000";
+const GOLDEN_BODY = '{"prompt": "hello"}';
+const GOLDEN_HASH = "341c57448e531310fbbe83f44cea2a5e838bd9e8a6b82b269f01d0dbbc23c3cc";
+const GOLDEN_ED_SIG = "0x1a6b631988bf1f7ea093ab9d5acf61f05c316d0b0e428b24b487b75a5f6ee0e1a56a26918fdf871b6cf09437e6588023a4ce423cf622621b2a7feee17612f704";
+// The public substrate development phrase (//Alice is this phrase + //Alice).
+const DEV_PHRASE = "bottom drive obey lake curtain smoke basket hold race lonely fit walk";
+const API_KEY_CANARY = "ditto_inf_GAMMA_MUST_NEVER_SEND_zz42";
+
+const goldenPayload = (scheme, sender) => [
+  "btauth/1", scheme, "POST", "/generate?stream=false", GOLDEN_HASH, GOLDEN_NONCE, sender, BOB_SR,
+].join("\n");
+
+test("golden vector: sha256 and exact sr25519 payload bytes", () => {
+  assert.equal(GOLDEN_BODY.length, 19);
+  assert.equal(bodyHash(GOLDEN_BODY), GOLDEN_HASH);
+  const payload = buildPayload({ scheme: "sr25519", method: "post", target: "/generate?stream=false", bodySha256: GOLDEN_HASH, nonce: GOLDEN_NONCE, sender: ALICE_SR, receiver: BOB_SR });
+  assert.equal(Buffer.from(payload).toString("utf8"), goldenPayload("sr25519", ALICE_SR));
+  assert.equal(Buffer.from(payload).at(-1) !== 0x0a, true, "no trailing newline");
+});
+
+test("golden vector: ed25519 //Alice signature is exactly the pinned bytes", async () => {
+  const alice = await loadHotkey({ hotkeyUri: "//Alice", crypto: "ed25519" }, true);
+  assert.equal(alice.address, ALICE_ED);
+  const headers = signRequest(alice.signer, { method: "POST", url: "http://miner.test/generate?stream=false", body: GOLDEN_BODY, receiver: BOB_SR, nonce: GOLDEN_NONCE });
+  assert.equal(headers["X-Bittensor-Signature"], GOLDEN_ED_SIG);
+  assert.equal(headers["X-Bittensor-Crypto"], "ed25519");
+  assert.equal(headers["X-Bittensor-Version"], "1");
+  assert.equal(headers["X-Bittensor-Hotkey"], ALICE_ED);
+  assert.equal(headers["X-Bittensor-Receiver"], BOB_SR);
+  assert.equal(headers["X-Bittensor-Nonce"], GOLDEN_NONCE);
+  // The signature is over the raw payload, not a <Bytes>-wrapped form.
+  const raw = new TextEncoder().encode(goldenPayload("ed25519", ALICE_ED));
+  assert.equal(verifySignature("ed25519", raw, hexToU8a(GOLDEN_ED_SIG), ALICE_ED), true);
+  const wrapped = new TextEncoder().encode(`<Bytes>${goldenPayload("ed25519", ALICE_ED)}</Bytes>`);
+  assert.equal(verifySignature("ed25519", wrapped, hexToU8a(GOLDEN_ED_SIG), ALICE_ED), false);
+});
+
+test("sr25519 round trip over the golden payload, with no crypto header", async () => {
+  const alice = await loadHotkey({ hotkeyUri: "//Alice" }, true);
+  assert.equal(alice.address, ALICE_SR);
+  const headers = signRequest(alice.signer, { method: "POST", url: "http://miner.test/generate?stream=false", body: GOLDEN_BODY, receiver: BOB_SR, nonce: GOLDEN_NONCE });
+  assert.equal("X-Bittensor-Crypto" in headers, false);
+  const payload = new TextEncoder().encode(goldenPayload("sr25519", ALICE_SR));
+  assert.equal(verifySignature("sr25519", payload, hexToU8a(headers["X-Bittensor-Signature"]), ALICE_SR), true);
+  // An independent sr25519 implementation's signature verifies too (substrate context).
+  await cryptoWaitReady();
+  const other = new Keyring({ type: "sr25519" }).addFromUri("//Alice").sign(payload);
+  assert.equal(verifySignature("sr25519", payload, other, ALICE_SR), true);
+  // Never another scheme as a fallback.
+  assert.equal(verifySignature("ed25519", payload, hexToU8a(headers["X-Bittensor-Signature"]), ALICE_SR), false);
+});
+
+const lower = (h) => Object.fromEntries(Object.entries(h).map(([k, v]) => [k.toLowerCase(), v]));
+
+test("the request target keeps percent-encoding and the query", async () => {
+  const url = new URL("http://api.test/v1/a%20b/c%2Fd?x=1&y=%41&z=a+b");
+  assert.equal(requestTarget(url), "/v1/a%20b/c%2Fd?x=1&y=%41&z=a+b");
+  assert.equal(requestTarget(new URL("http://api.test/v1/a b?q=x y")), "/v1/a%20b?q=x%20y");
+  const bob = await loadHotkey({ hotkeyUri: "//Bob" }, true);
+  const headers = lower(signRequest(bob.signer, { method: "get", url, receiver: ALICE_SR }));
+  const ok = verifyRequest({ headers, method: "GET", target: "/v1/a%20b/c%2Fd?x=1&y=%41&z=a+b", body: "", receivers: [ALICE_SR], seen: new Set() });
+  assert.equal(ok.hotkey, BOB_SR);
+  for (const target of ["/v1/a b/c/d?x=1&y=A&z=a+b", "/v1/a%20b/c%2Fd", "/v1/a%20b/c%2Fd?x=1&y=%41"]) {
+    assert.throws(() => verifyRequest({ headers, method: "GET", target, body: "", receivers: [ALICE_SR], seen: new Set() }), (e) => e instanceof BtauthRefusal && e.kind === "bad_signature");
+  }
+});
+
+test("a changed body, method or receiver breaks the signature; replays and stale nonces are refused", async () => {
+  const bob = await loadHotkey({ hotkeyUri: "//Bob" }, true);
+  const body = Buffer.from('{"model":"m","messages":[]}');
+  const headers = lower(signRequest(bob.signer, { method: "POST", url: "http://api.test/v1/chat/completions", body, receiver: ALICE_SR }));
+  const base = { headers, method: "POST", target: "/v1/chat/completions", body, receivers: [ALICE_SR] };
+  const kind = (k) => (e) => e instanceof BtauthRefusal && e.kind === k;
+  assert.throws(() => verifyRequest({ ...base, body: Buffer.from('{"model":"m","messages":[] }'), seen: new Set() }), kind("bad_signature"));
+  assert.throws(() => verifyRequest({ ...base, method: "PUT", seen: new Set() }), kind("bad_signature"));
+  assert.throws(() => verifyRequest({ ...base, receivers: [BOB_SR], seen: new Set() }), kind("wrong_receiver"));
+  assert.throws(() => verifyRequest({ ...base, trusted: "ed25519", seen: new Set() }), kind("bad_signature"));
+  assert.throws(() => verifyRequest({ ...base, seen: new Set(), nowMs: Date.now() + 11_000 }), kind("stale_request"));
+  const seen = new Set();
+  verifyRequest({ ...base, seen });
+  assert.throws(() => verifyRequest({ ...base, seen }), kind("replayed_request"));
+  // Every attempt gets a fresh, increasing nonce.
+  const again = lower(signRequest(bob.signer, { method: "POST", url: "http://api.test/v1/chat/completions", body, receiver: ALICE_SR }));
+  assert.ok(BigInt(again["x-bittensor-nonce"]) > BigInt(headers["x-bittensor-nonce"]));
+  verifyRequest({ ...base, headers: again, seen });
+  assert.throws(() => signRequest(bob.signer, { method: "GET", url: "http://api.test/v1/models", receiver: "-" }));
+});
+
+// ---------------------------------------------------------------------------
+// btcli hotkey files
+
+function tmpdir() { return mkdtempSync(path.join(os.tmpdir(), "heyditto-gamma-")); }
+
+function writeWallet(root, wallet, hotkey, json) {
+  const dir = path.join(root, wallet, "hotkeys");
+  mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, hotkey);
+  writeFileSync(file, typeof json === "string" ? json : JSON.stringify(json));
+  return file;
+}
+
+test("btcli hotkey files: phrase, seed, private key, ed25519, mismatches and encrypted files", async () => {
+  await cryptoWaitReady();
+  const root = tmpdir();
+  const phraseAddr = new Keyring({ type: "sr25519" }).addFromUri(DEV_PHRASE).address;
+  writeWallet(root, "default", "default", { secretPhrase: DEV_PHRASE, ss58Address: phraseAddr, cryptoType: 1 });
+  const byDefault = await loadHotkey({ walletPath: root }, true, {});
+  assert.equal(byDefault.address, phraseAddr);
+  assert.equal(byDefault.scheme, "sr25519");
+  assert.deepEqual(byDefault.btcliName, { wallet: "default", hotkey: "default" });
+
+  const seed = mnemonicToMiniSecret(DEV_PHRASE);
+  writeWallet(root, "w", "seed", { secretSeed: u8aToHex(seed), ss58Address: phraseAddr });
+  assert.equal((await loadHotkey({ walletPath: root, wallet: "w", hotkey: "seed" }, true, {})).address, phraseAddr);
+
+  // privateKey only: polkadot's expanded form and schnorrkel's canonical form (scalar / 8).
+  const pair = sr25519PairFromSeed(seed);
+  const canonical = new Uint8Array(pair.secretKey);
+  let carry = 0;
+  for (let i = 31; i >= 0; i--) { const v = canonical[i]; canonical[i] = (v >> 3) | (carry << 5); carry = v & 7; }
+  for (const [name, secret] of [["expanded", pair.secretKey], ["canonical", canonical]]) {
+    writeWallet(root, "w", name, { privateKey: u8aToHex(secret), publicKey: u8aToHex(pair.publicKey), ss58Address: phraseAddr });
+    assert.equal((await loadHotkey({ walletPath: root, wallet: "w", hotkey: name }, true, {})).address, phraseAddr, name);
+  }
+
+  const edAddr = new Keyring({ type: "ed25519" }).addFromUri(DEV_PHRASE).address;
+  writeWallet(root, "w", "ed", { secretPhrase: DEV_PHRASE, ss58Address: edAddr, cryptoType: 0 });
+  const ed = await loadHotkey({ walletPath: root, wallet: "w", hotkey: "ed" }, true, {});
+  assert.equal(ed.scheme, "ed25519");
+  assert.equal(ed.address, edAddr);
+
+  writeWallet(root, "w", "mismatch", { secretPhrase: DEV_PHRASE, ss58Address: ALICE_SR });
+  await assert.rejects(loadHotkey({ walletPath: root, wallet: "w", hotkey: "mismatch" }, true, {}), /does not match/);
+
+  writeWallet(root, "w", "locked", "$NACL" + "x".repeat(80));
+  await assert.rejects(loadHotkey({ walletPath: root, wallet: "w", hotkey: "locked" }, true, {}), /encrypted/);
+
+  writeWallet(root, "w", "public", { ss58Address: phraseAddr, publicKey: u8aToHex(pair.publicKey) });
+  await assert.rejects(loadHotkey({ walletPath: root, wallet: "w", hotkey: "public" }, true, {}), /cannot sign/);
+  assert.equal((await loadHotkey({ walletPath: root, wallet: "w", hotkey: "public" }, false, {})).address, phraseAddr);
+
+  writeWallet(root, "w", "hashed", { secretPhrase: DEV_PHRASE, cryptoType: 2 });
+  await assert.rejects(loadHotkey({ walletPath: root, wallet: "w", hotkey: "hashed" }, true, {}), /unsupported key type/);
+
+  await assert.rejects(loadHotkey({ walletPath: root, wallet: "nope" }, true, {}), /btcli wallet new-hotkey/);
+  await assert.rejects(loadHotkey({ walletPath: root, hotkey: "../x" }, true, {}), /not paths/);
+  await assert.rejects(loadHotkey({ hotkey: ALICE_SR }, true, {}), /cannot sign/);
+
+  // Env sources, and no secret in any error.
+  assert.equal((await loadHotkey({}, true, { DITTO_HOTKEY_MNEMONIC: DEV_PHRASE })).address, phraseAddr);
+  assert.equal((await loadHotkey({}, true, { DITTO_HOTKEY_SEED: u8aToHex(seed) })).address, phraseAddr);
+  const bad = "zebra ".repeat(11) + "secretword";
+  await assert.rejects(loadHotkey({}, true, { DITTO_HOTKEY_MNEMONIC: bad }), (e) => !e.message.includes("secretword") && !e.message.includes("zebra"));
+  await assert.rejects(loadHotkey({}, true, { DITTO_HOTKEY_SEED: "0x1234" }), (e) => !e.message.includes("1234"));
+});
+
+// ---------------------------------------------------------------------------
+// The commands against a local mock of the services document and Router.
+
+const BALANCES = new Map([[BOB_SR, { credited_usd: "5.00", used_usd: "1.25", remaining_usd: "3.75" }]]);
+
+async function mockRouter(t, { memoryTool = true } = {}) {
+  const requests = [];
+  const seen = new Set();
+  let base;
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      const body = Buffer.concat(chunks);
+      requests.push({ method: req.method, url: req.url, headers: req.headers, body: body.toString("utf8") });
+      const json = (status, value) => { res.writeHead(status, { "content-type": "application/json" }); res.end(JSON.stringify(value)); };
+      const u = new URL(req.url, base);
+      if (u.pathname === "/services.json") {
+        return json(200, {
+          name: "Ditto", publishers: [{ netuid: 118, hotkey: ALICE_SR }],
+          services: [{ type: "openapi", endpoint: `${base}/openapi.json` }],
+          payments: [{ type: "gamma", signature: "btauth/1", balance: `${base}/balance` }],
+          pricing: `${base}/pricing.json`,
+        });
+      }
+      if (u.pathname === "/openapi.json") return json(200, { openapi: "3.1.0", servers: [{ url: base }], paths: { "/v1/chat/completions": {}, "/v1/models": {}, "/v1/messages": {} } });
+      if (u.pathname === "/pricing.json") return json(200, { currency: "USD", default_model: "test/default", models: [] });
+      if (u.pathname === "/balance") {
+        const hk = u.searchParams.get("hotkey");
+        return json(200, { hotkey: hk, ...(BALANCES.get(hk) ?? { credited_usd: "0.00", used_usd: "0.00", remaining_usd: "0.00" }) });
+      }
+      // Paid routes: the gateway's btauth/1 rules, then the balance.
+      let caller;
+      try {
+        caller = verifyRequest({ headers: req.headers, method: req.method, target: req.url, body, receivers: [ALICE_SR], seen });
+      } catch (e) {
+        return json(401, { error: { code: e.kind ?? "malformed_auth", message: e.message } });
+      }
+      if (!BALANCES.has(caller.hotkey)) return json(402, { error: "insufficient_balance", message: "This hotkey has no Ditto balance." });
+      if (u.pathname === "/v1/models" && req.method === "GET") return json(200, { object: "list", data: [{ id: "test/default" }, { id: "test/other" }] });
+      if (u.pathname === "/v1/chat/completions" && req.method === "POST") {
+        const parsed = JSON.parse(body);
+        const answer = `echo(${parsed.model}): ${parsed.messages[0].content}`;
+        if (parsed.stream) {
+          res.writeHead(200, { "content-type": "text/event-stream" });
+          for (const piece of [answer.slice(0, 5), answer.slice(5)]) {
+            res.write(`data: ${JSON.stringify({ model: parsed.model, choices: [{ delta: { content: piece } }] })}\n\n`);
+          }
+          return res.end("data: [DONE]\n\n");
+        }
+        return json(200, { model: parsed.model, choices: [{ message: { role: "assistant", content: answer } }] });
+      }
+      if (u.pathname === "/v1/mcp/ditto" && req.method === "POST") {
+        const msg = JSON.parse(body);
+        if (msg.method === "initialize") return json(200, { jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "ditto-ditto", version: "1" } } });
+        if (msg.method === "tools/list") return json(200, { jsonrpc: "2.0", id: msg.id, result: { tools: memoryTool ? [{ name: "search_memories" }] : [] } });
+        if (msg.method === "tools/call") {
+          res.writeHead(200, { "content-type": "text/event-stream" });
+          return res.end(`event: message\ndata: ${JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { content: [{ type: "text", text: `memories for ${msg.params.arguments.queries[0]}` }] } })}\n\n`);
+        }
+      }
+      json(404, { error: { message: "no route" } });
+    });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  base = `http://127.0.0.1:${server.address().port}`;
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  return { base, services: `${base}/services.json`, requests };
+}
+
+function run(args, extraEnv = {}) {
+  const home = tmpdir();
+  return new Promise((resolve) => {
+    const child = spawn(process.execPath, [cliPath, ...args], {
+      env: {
+        ...process.env, HOME: home, DITTO_CONFIG_DIR: path.join(home, "cfg"), DITTO_API_KEY: API_KEY_CANARY,
+        DITTO_HOTKEY_MNEMONIC: "", DITTO_HOTKEY_SEED: "", BT_WALLET_PATH: "", BT_WALLET_NAME: "", BT_WALLET_HOTKEY: "",
+        DITTO_GAMMA_SERVICES_URL: "", DITTO_GAMMA_RECEIVER: "", NO_COLOR: "1", ...extraEnv,
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let stdout = "", stderr = "";
+    child.stdout.on("data", (d) => { stdout += d; });
+    child.stderr.on("data", (d) => { stderr += d; });
+    child.on("close", (status) => resolve({ status, stdout, stderr }));
+  });
+}
+
+function assertNoCredentials(requests) {
+  assert.ok(requests.length > 0);
+  for (const r of requests) {
+    for (const h of ["authorization", "x-api-key", "cookie", "proxy-authorization"]) assert.equal(r.headers[h], undefined, `${r.url} sent ${h}`);
+    assert.equal(JSON.stringify(r.headers).includes(API_KEY_CANARY), false, `${r.url} leaked the API key`);
+    assert.equal(r.body.includes(API_KEY_CANARY), false);
+  }
+}
+
+test("gamma chat: signed with the hotkey alone, streamed and not, in one session", async (t) => {
+  const m = await mockRouter(t);
+  const streamed = await run(["gamma", "chat", "hello there", "--hotkey-uri", "//Bob", "--services", m.services]);
+  assert.equal(streamed.status, 0, streamed.stderr);
+  assert.equal(streamed.stdout, "echo(test/default): hello there\n");
+  const plain = await run(["gamma", "chat", "again", "--model", "test/other", "--no-stream", "--hotkey-uri", "//Bob", "--services", m.services]);
+  assert.equal(plain.status, 0, plain.stderr);
+  assert.equal(plain.stdout, "echo(test/other): again\n");
+  const chats = m.requests.filter((r) => r.url === "/v1/chat/completions");
+  assert.equal(chats.length, 2);
+  for (const r of chats) {
+    assert.equal(r.headers["x-ditto-session-id"], "heyditto-gamma-cli");
+    assert.equal(r.headers["x-bittensor-hotkey"], BOB_SR);
+    assert.equal(r.headers["x-bittensor-receiver"], ALICE_SR);
+    assert.equal(r.headers["x-bittensor-crypto"], undefined);
+  }
+  assert.notEqual(chats[0].headers["x-bittensor-nonce"], chats[1].headers["x-bittensor-nonce"]);
+  assertNoCredentials(m.requests);
+});
+
+test("gamma chat with an ed25519 hotkey sends the crypto header", async (t) => {
+  const m = await mockRouter(t);
+  BALANCES.set(ALICE_ED, { credited_usd: "1.00", used_usd: "0.00", remaining_usd: "1.00" });
+  t.after(() => BALANCES.delete(ALICE_ED));
+  const r = await run(["gamma", "chat", "hi", "--crypto", "ed25519", "--hotkey-uri", "//Alice", "--services", m.services, "--no-stream"]);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(m.requests.find((q) => q.url === "/v1/chat/completions").headers["x-bittensor-crypto"], "ed25519");
+});
+
+test("gamma models and balance", async (t) => {
+  const m = await mockRouter(t);
+  const models = await run(["gamma", "models", "--hotkey-uri", "//Bob", "--services", m.services]);
+  assert.equal(models.status, 0, models.stderr);
+  assert.equal(models.stdout, "test/default\ntest/other\n");
+  const balance = await run(["gamma", "balance", "--hotkey", BOB_SR, "--services", m.services, "--output", "json"]);
+  assert.equal(balance.status, 0, balance.stderr);
+  assert.deepEqual(JSON.parse(balance.stdout), { hotkey: BOB_SR, credited_usd: "5.00", used_usd: "1.25", remaining_usd: "3.75" });
+  const text = await run(["gamma", "balance", "--hotkey-uri", "//Bob", "--services", m.services]);
+  assert.match(text.stdout, /remaining_usd\s+3\.75/);
+  assertNoCredentials(m.requests);
+});
+
+test("an unfunded hotkey gets the fund-it guidance and exit status 3", async (t) => {
+  const m = await mockRouter(t);
+  for (const args of [["chat", "hi"], ["models"], ["memories", "search", "x"]]) {
+    const r = await run(["gamma", ...args, "--hotkey-uri", "//Charlie", "--services", m.services]);
+    assert.equal(r.status, 3, `${args[0]}: ${r.stderr}`);
+    assert.match(r.stderr, /HTTP 402 insufficient_balance/);
+    assert.match(r.stderr, new RegExp(`btcli gamma spend --netuid 118 --service-hotkey ${ALICE_SR} --amount-gamma GAMMA_AMOUNT -H HOTKEY_NAME`));
+    assert.match(r.stderr, /btcli gamma mint --netuid 118/);
+    assert.equal(r.stdout, "");
+  }
+  assertNoCredentials(m.requests);
+});
+
+test("a receiver that is not a listed publisher is refused before anything is signed", async (t) => {
+  const m = await mockRouter(t);
+  const r = await run(["gamma", "chat", "hi", "--hotkey-uri", "//Bob", "--services", m.services, "--receiver", BOB_SR]);
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /refusing to sign for receiver/);
+  assert.equal(m.requests.some((q) => q.headers["x-bittensor-signature"]), false);
+  const http = await run(["gamma", "info", "--hotkey-uri", "//Bob", "--services", "http://example.com/services.json"]);
+  assert.equal(http.status, 1);
+  assert.match(http.stderr, /must be https/);
+});
+
+test("gamma memories search goes over the signed MCP surface", async (t) => {
+  const m = await mockRouter(t);
+  const r = await run(["gamma", "memories", "search", "trips", "--hotkey-uri", "//Bob", "--services", m.services]);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stdout, "memories for trips\n");
+  const mcp = m.requests.filter((q) => q.url === "/v1/mcp/ditto");
+  assert.deepEqual(mcp.map((q) => JSON.parse(q.body).method), ["initialize", "tools/list", "tools/call"]);
+  assert.equal(new Set(mcp.map((q) => q.headers["x-bittensor-nonce"])).size, 3);
+  assertNoCredentials(m.requests);
+  const none = await mockRouter(t, { memoryTool: false });
+  const missing = await run(["gamma", "memories", "search", "trips", "--hotkey-uri", "//Bob", "--services", none.services]);
+  assert.equal(missing.status, 1);
+  assert.match(missing.stderr, /does not offer memory search yet/);
+});
+
+test("gamma info prints the hotkey, publisher, URLs and btcli funding steps without secrets", async (t) => {
+  const m = await mockRouter(t);
+  const home = tmpdir();
+  const wallets = path.join(home, "wallets");
+  await cryptoWaitReady();
+  const addr = new Keyring({ type: "sr25519" }).addFromUri(DEV_PHRASE).address;
+  writeWallet(wallets, "default", "ditto_pay", { secretPhrase: DEV_PHRASE, secretSeed: u8aToHex(mnemonicToMiniSecret(DEV_PHRASE)), ss58Address: addr });
+  const r = await run(["gamma", "info", "--wallet-path", wallets, "--hotkey", "ditto_pay", "--services", m.services]);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, new RegExp(`Hotkey:\\s+${addr} \\(sr25519`));
+  assert.match(r.stdout, new RegExp(`Publisher hotkey:\\s+${ALICE_SR}`));
+  assert.match(r.stdout, new RegExp(`API base:\\s+${m.base.replace(/[.]/g, "\\.")}`));
+  assert.match(r.stdout, /btcli gamma mint --netuid 118 --hotkey ditto_pay --amount-tao TAO_AMOUNT/);
+  assert.match(r.stdout, new RegExp(`btcli gamma spend --netuid 118 --service-hotkey ${ALICE_SR} --amount-gamma GAMMA_AMOUNT -H ditto_pay`));
+  assert.match(r.stdout, /Ditto Desktop/);
+  // info, chat and a failing call never print secret material.
+  const chat = await run(["gamma", "chat", "hi", "--wallet-path", wallets, "--hotkey", "ditto_pay", "--services", m.services]);
+  assert.equal(chat.status, 3);
+  for (const out of [r.stdout + r.stderr, chat.stdout + chat.stderr]) {
+    assert.equal(out.includes("bottom drive"), false);
+    assert.equal(out.includes(u8aToHex(mnemonicToMiniSecret(DEV_PHRASE)).slice(2, 20)), false);
+  }
+  assertNoCredentials(m.requests);
+});
+
+test("gamma --help works without any key or network", async () => {
+  const r = await run(["gamma", "--help"]);
+  assert.equal(r.status, 0);
+  for (const cmd of ["info", "balance", "models", "chat", "memories"]) assert.match(r.stdout, new RegExp(`\\b${cmd}\\b`));
+  assert.match(r.stdout, /Exit status: 0 ok, 3/);
+});
