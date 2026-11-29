@@ -148,15 +148,16 @@ Exit status: 0 ok, 3 the hotkey's balance is empty (HTTP 402), 1 other errors.`)
     .option("--stream-timeout <seconds>", "cancel a streamed answer after this long in all (default 900, or DITTO_GAMMA_STREAM_TIMEOUT_MS)")
     .option("--idle-timeout <seconds>", "cancel a streamed answer that sends nothing for this long (default 120, or DITTO_GAMMA_STREAM_IDLE_MS)")
     .action(async (prompt: string, o: GammaOptions & { model?: string; session?: string; newSession?: boolean; stream?: boolean; streamTimeout?: string; idleTimeout?: string }) => {
-      const { chat, defaultModel, streamLimits } = await import("./client.js");
-      const limits = streamLimits();
-      const seconds = (raw: string, flag: string): number => {
-        const n = Number(raw);
-        if (!Number.isFinite(n) || n <= 0) throw new Error(`${flag} must be a positive number of seconds`);
-        return Math.trunc(n * 1000);
-      };
-      if (o.streamTimeout !== undefined) limits.totalMs = seconds(o.streamTimeout, "--stream-timeout");
-      if (o.idleTimeout !== undefined) limits.idleMs = seconds(o.idleTimeout, "--idle-timeout");
+      const { chat, defaultModel, parseTimerLimit, streamLimits } = await import("./client.js");
+      const stream = o.stream !== false && !json(o);
+      // Stream limits matter only when streaming: an invalid streaming setting
+      // never breaks a --no-stream or --output json chat.
+      let limits: ReturnType<typeof streamLimits> | undefined;
+      if (stream) {
+        limits = streamLimits();
+        if (o.streamTimeout !== undefined) limits.totalMs = parseTimerLimit(o.streamTimeout, 1000, "--stream-timeout (seconds)");
+        if (o.idleTimeout !== undefined) limits.idleMs = parseTimerLimit(o.idleTimeout, 1000, "--idle-timeout (seconds)");
+      }
       if (o.session && o.newSession) throw new Error("use --session or --new-session, not both");
       if (!prompt.trim()) throw new Error("the prompt is empty");
       const { client } = await signedClient(o);
@@ -164,7 +165,6 @@ Exit status: 0 ok, 3 the hotkey's balance is empty (HTTP 402), 1 other errors.`)
       if (!model) throw new Error("no --model given and the pricing document names no default_model");
       const session = o.newSession ? `heyditto-gamma-${randomUUID()}` : (o.session ?? DEFAULT_GAMMA_SESSION);
       if (o.newSession) process.stderr.write(`session: ${session} (continue it with --session ${session})\n`);
-      const stream = o.stream !== false && !json(o);
       let wrote = false;
       const result = await chat(client, {
         model, prompt, session, stream, limits,

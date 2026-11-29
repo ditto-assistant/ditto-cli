@@ -297,11 +297,34 @@ export const DEFAULT_STREAM_IDLE_MS = 120_000;
 
 export interface StreamLimits { totalMs: number; idleMs: number }
 
+/** Node's setTimeout maximum; a longer delay silently fires after 1 ms. */
+export const MAX_TIMER_MS = 2_147_483_647;
+
+/** Throws unless ms is a whole number of milliseconds a timer can hold (1 to MAX_TIMER_MS). */
+export function checkTimerMs(ms: number, what: string): number {
+  if (!Number.isInteger(ms) || ms < 1 || ms > MAX_TIMER_MS) {
+    throw new Error(`${what} must be between 1 ms and ${MAX_TIMER_MS} ms (about 24.8 days)`);
+  }
+  return ms;
+}
+
+/**
+ * A timer limit given in `unit` (1 for milliseconds, 1000 for seconds), as
+ * whole milliseconds. A value below 1 ms or above the timer maximum is an
+ * error rather than a silent 0 or overflow.
+ */
+export function parseTimerLimit(raw: string, unitMs: number, what: string): number {
+  const n = Number(raw.trim());
+  if (raw.trim() === "" || !Number.isFinite(n) || n <= 0) throw new Error(`${what} must be a positive number`);
+  const ms = Math.floor(n * unitMs);
+  if (ms < 1) throw new Error(`${what} is below 1 ms (${unitMs === 1000 ? "at least 0.001 seconds" : "at least 1"})`);
+  if (ms > MAX_TIMER_MS) throw new Error(`${what} exceeds the timer maximum of ${MAX_TIMER_MS} ms (about 24.8 days)`);
+  return ms;
+}
+
 function positiveMs(raw: string | undefined, fallback: number, what: string): number {
   if (raw === undefined || raw.trim() === "") return fallback;
-  const n = Number(raw);
-  if (!Number.isFinite(n) || n <= 0) throw new Error(`${what} must be a positive number of milliseconds`);
-  return Math.trunc(n);
+  return parseTimerLimit(raw, 1, what);
 }
 
 /** Stream limits from DITTO_GAMMA_STREAM_TIMEOUT_MS and DITTO_GAMMA_STREAM_IDLE_MS, or the defaults. */
@@ -335,6 +358,8 @@ export async function chat(c: SignedClient, o: ChatOptions): Promise<{ text: str
   const extra: Record<string, string> = { [SESSION_HEADER]: o.session, accept: o.stream ? "text/event-stream" : "application/json" };
   if (!o.stream) return chatOnce(c, body, extra);
   const limits = o.limits ?? streamLimits();
+  checkTimerMs(limits.totalMs, "the stream timeout");
+  checkTimerMs(limits.idleMs, "the stream idle timeout");
   const ac = new AbortController();
   const overall = new StreamTimeoutError(`the streamed answer took longer than ${limits.totalMs / 1000}s; it was cancelled`);
   const timer = setTimeout(() => ac.abort(overall), limits.totalMs);

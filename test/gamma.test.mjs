@@ -16,7 +16,7 @@ import {
   BtauthRefusal, bodyHash, buildPayload, requestTarget, signRequest, verifyRequest, verifySignature,
 } from "../dist/gamma/btauth.js";
 import { loadHotkey } from "../dist/gamma/hotkey.js";
-import { StreamTimeoutError, UntrustedOriginError, chat, discover, isTrustedOrigin, signedFetch, sseData } from "../dist/gamma/client.js";
+import { MAX_TIMER_MS, StreamTimeoutError, UntrustedOriginError, chat, discover, isTrustedOrigin, parseTimerLimit, signedFetch, sseData, streamLimits } from "../dist/gamma/client.js";
 import { isSafeKeyName } from "../dist/gamma/hotkey.js";
 
 const cliPath = fileURLToPath(new URL("../dist/cli.js", import.meta.url));
@@ -617,7 +617,7 @@ test("streamed answers are bounded by an idle timeout and an overall timeout", a
   assert.equal(await waitFor(() => trickle.closed.length > 0), true);
   const bad = await run(["gamma", "chat", "hi", "--hotkey-uri", "//Bob", "--idle-timeout", "0"]);
   assert.equal(bad.status, 1);
-  assert.match(bad.stderr, /--idle-timeout must be a positive number/);
+  assert.match(bad.stderr, /--idle-timeout \(seconds\) must be a positive number/);
 });
 
 test("sseData itself cancels the body when its consumer stops early", async (t) => {
@@ -625,4 +625,49 @@ test("sseData itself cancels the body when its consumer stops early", async (t) 
   const res = await fetch(`${open.client.discovery.apiBase}/x`, { method: "POST" });
   for await (const data of sseData(res)) { assert.match(data, /"a"/); break; }
   assert.equal(await waitFor(() => open.closed.length > 0), true, "breaking out of sseData cancelled the response");
+});
+
+// Review round 2: timer limits.
+
+test("stream limits are whole milliseconds within Node's timer range", () => {
+  assert.equal(MAX_TIMER_MS, 2147483647);
+  assert.equal(parseTimerLimit("2147483.647", 1000, "--stream-timeout"), MAX_TIMER_MS);
+  assert.equal(parseTimerLimit("0.001", 1000, "--idle-timeout"), 1);
+  assert.equal(parseTimerLimit("1.5", 1000, "--idle-timeout"), 1500);
+  assert.throws(() => parseTimerLimit("0.0005", 1000, "--idle-timeout"), /below 1 ms \(at least 0.001 seconds\)/);
+  assert.throws(() => parseTimerLimit("2147483.648", 1000, "--stream-timeout"), /exceeds the timer maximum of 2147483647 ms/);
+  for (const bad of ["0", "-1", "abc", "", "Infinity"]) assert.throws(() => parseTimerLimit(bad, 1000, "--x"), /must be a positive number/, bad);
+  // The env vars get the same checks.
+  assert.deepEqual(streamLimits({ DITTO_GAMMA_STREAM_TIMEOUT_MS: "2147483647", DITTO_GAMMA_STREAM_IDLE_MS: "1" }), { totalMs: MAX_TIMER_MS, idleMs: 1 });
+  assert.throws(() => streamLimits({ DITTO_GAMMA_STREAM_TIMEOUT_MS: "2147483648" }), /DITTO_GAMMA_STREAM_TIMEOUT_MS exceeds the timer maximum/);
+  assert.throws(() => streamLimits({ DITTO_GAMMA_STREAM_IDLE_MS: "0.5" }), /DITTO_GAMMA_STREAM_IDLE_MS is below 1 ms/);
+  assert.deepEqual(streamLimits({}), { totalMs: 900000, idleMs: 120000 });
+});
+
+test("chat refuses out-of-range limits on the streaming path before any request", async () => {
+  const bob = await loadHotkey({ hotkeyUri: "//Bob" }, true);
+  const client = { signer: bob.signer, hotkeyName: "x", discovery: { receiver: ALICE_SR, apiBase: "http://127.0.0.1:9", allowUntrustedOrigin: true } };
+  await assert.rejects(chat(client, { model: "m", prompt: "p", session: "s", stream: true, limits: { totalMs: MAX_TIMER_MS + 1, idleMs: 1000 } }), /stream timeout must be between 1 ms and 2147483647 ms/);
+  await assert.rejects(chat(client, { model: "m", prompt: "p", session: "s", stream: true, limits: { totalMs: 1000, idleMs: 0 } }), /idle timeout must be between/);
+});
+
+test("invalid streaming settings never break a non-streaming chat, and fail a streaming one before sending", async (t) => {
+  const m = await mockRouter(t);
+  const badEnv = { DITTO_GAMMA_STREAM_TIMEOUT_MS: "not-a-number", DITTO_GAMMA_STREAM_IDLE_MS: "99999999999" };
+  const plain = await run(["gamma", "chat", "hi", "--no-stream", "--idle-timeout", "0.0001", "--stream-timeout", "99999999", "--hotkey-uri", "//Bob", "--services", m.services], badEnv);
+  assert.equal(plain.status, 0, plain.stderr);
+  assert.equal(plain.stdout, "echo(test/default): hi\n");
+  const asJson = await run(["gamma", "chat", "hi", "--output", "json", "--hotkey-uri", "//Bob", "--services", m.services], badEnv);
+  assert.equal(asJson.status, 0, asJson.stderr);
+  const before = m.requests.filter((q) => q.url === "/v1/chat/completions").length;
+  for (const [args, env, message] of [
+    [["--stream-timeout", "2147484"], {}, /--stream-timeout \(seconds\) exceeds the timer maximum/],
+    [["--idle-timeout", "0.0001"], {}, /--idle-timeout \(seconds\) is below 1 ms/],
+    [[], badEnv, /DITTO_GAMMA_STREAM_TIMEOUT_MS must be a positive number/],
+  ]) {
+    const r = await run(["gamma", "chat", "hi", ...args, "--hotkey-uri", "//Bob", "--services", m.services], env);
+    assert.equal(r.status, 1, r.stderr);
+    assert.match(r.stderr, message);
+  }
+  assert.equal(m.requests.filter((q) => q.url === "/v1/chat/completions").length, before, "no streaming chat was sent");
 });
