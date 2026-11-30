@@ -115,6 +115,8 @@ interface WorkflowPlan {
   plan: WorkflowApplyResult;
   result?: WorkflowApplyResult;
   applied: boolean;
+  /** Why the write failed; set only on the entry that failed. */
+  error?: string;
 }
 
 async function cmdApply(pathArg: string | undefined, options: ApplyOptions, withMcp: WithMcp): Promise<void> {
@@ -139,7 +141,7 @@ async function cmdApply(pathArg: string | undefined, options: ApplyOptions, with
     return;
   }
   const profileDir = path.join(dir, DITTO_DIR, ENDPOINTS_DIR);
-  const results: Array<ApplyPlan & { applied: boolean }> = [];
+  const results: Array<ApplyPlan & { applied: boolean; error?: string }> = [];
   for (const name of names) {
     const decl = eff.endpoints[name];
     if (!decl) {
@@ -193,8 +195,17 @@ async function cmdApply(pathArg: string | undefined, options: ApplyOptions, with
           out(`  ${field}: ${JSON.stringify(from) ?? "unset"} -> ${JSON.stringify(to)}`);
         }
       }
-      result.applied = !options.dryRun && result.action !== "unchanged";
-      if (result.applied) await applyPlan(result);
+      // applied is set only once the write succeeded; a failure is recorded
+      // on this entry so --json tells failed apart from never attempted.
+      if (!options.dryRun && result.action !== "unchanged") {
+        try {
+          await applyPlan(result);
+        } catch (e) {
+          result.error = (e as Error).message;
+          throw e;
+        }
+        result.applied = true;
+      }
     }
     for (const f of flows) {
       if (!options.json) for (const line of formatWorkflowPlan(f.slug, f.space, f.plan, !!options.dryRun)) out(line);
@@ -202,7 +213,12 @@ async function cmdApply(pathArg: string | undefined, options: ApplyOptions, with
     if (!call || options.dryRun) return;
     for (const f of flows) {
       if (f.plan.action === "unchanged") continue;
-      f.result = await callApplyWorkflow(call, { ...f.args, dry_run: false });
+      try {
+        f.result = await callApplyWorkflow(call, { ...f.args, dry_run: false });
+      } catch (e) {
+        f.error = (e as Error).message;
+        throw e;
+      }
       f.applied = true;
       if (!options.json) out(`workflow ${f.slug}: ${f.result.status ?? "applied"}${f.result.link ? `  ${f.result.link}` : ""}`);
     }
@@ -224,7 +240,7 @@ async function cmdApply(pathArg: string | undefined, options: ApplyOptions, with
   if (options.json) {
     out(JSON.stringify([
       ...results.map(({ body: _body, ...r }) => r),
-      ...flows.map((f) => ({ workflow: f.slug, file: path.relative(dir, f.file), space: f.space ?? "personal", action: f.plan.action, changes: f.plan.changes ?? [], plan: f.plan, ...(f.result ? { result: f.result } : {}), applied: f.applied })),
+      ...flows.map((f) => ({ workflow: f.slug, file: path.relative(dir, f.file), space: f.space ?? "personal", action: f.plan.action, changes: f.plan.changes ?? [], plan: f.plan, ...(f.result ? { result: f.result } : {}), applied: f.applied, ...(f.error ? { error: f.error } : {}) })),
     ], null, 2));
   }
 }

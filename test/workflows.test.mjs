@@ -101,7 +101,10 @@ function startStub(tools = {}) {
       rest.push(`${req.method} ${url.pathname}`);
       if (url.pathname === "/api/v5/companies") return json(200, { companies: [] });
       if (url.pathname === "/api/v5/inference/endpoints" && req.method === "GET") return json(200, { baseUrl: "https://router.example.test/v1", endpoints: [] });
-      if (url.pathname === "/api/v5/inference/endpoints" && req.method === "POST") return json(201, { id: "ep-1", ...JSON.parse(body) });
+      if (url.pathname === "/api/v5/inference/endpoints" && req.method === "POST") {
+        if (tools.failEndpointWrite) return json(500, { error: "endpoint store down" });
+        return json(201, { id: "ep-1", ...JSON.parse(body) });
+      }
       return json(404, {});
     });
   });
@@ -490,6 +493,29 @@ test("repo apply --json still reports when a write fails after earlier writes", 
     const triage = report.find((e) => e.workflow === "feedback-triage");
     assert.equal(digest?.applied, true, "the workflow written before the failure is reported as applied");
     assert.notEqual(triage?.applied, true, "the failed workflow is not reported as applied");
+    assert.match(triage?.error ?? "", /boom/, "the failed workflow carries its error, unlike one never attempted");
+    assert.equal(digest?.error, undefined);
+  } finally {
+    stub.close();
+  }
+});
+
+test("repo apply --json marks a failed endpoint write as failed, not applied", async () => {
+  const stub = await startStub({ apply_workflow: applyTool(), failEndpointWrite: true });
+  try {
+    const dir = await repo(baseFiles({
+      ".ditto/endpoints/dev.toml": "managed = true\ndescription = \"Dev\"\nmodel = \"anthropic/claude-sonnet-5-5\"\n",
+      ".ditto/workflows/digest.toml": DIGEST_WORKFLOW,
+    }));
+    const r = await run(["repo", "apply", "--json"], stub.base, dir);
+    assert.equal(r.status, 1, r.stdout);
+    const report = JSON.parse(r.stdout);
+    const endpoint = report.find((e) => e.profile === "dev");
+    assert.equal(endpoint?.applied, false, "a failed endpoint write is not reported as applied");
+    assert.ok(endpoint?.error, "the failed endpoint carries its error");
+    const digest = report.find((e) => e.workflow === "digest");
+    assert.equal(digest?.applied, false, "the workflow after the failure was never attempted");
+    assert.equal(digest?.error, undefined, "never attempted is not the same as failed");
   } finally {
     stub.close();
   }
