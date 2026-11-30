@@ -21,16 +21,17 @@ export type DittoFileProblem =
  * boundary.
  */
 export async function resolveDittoFile(dittoDir: string, baseDir: string, rel: string): Promise<{ file: string } | { problem: DittoFileProblem }> {
-  const repoRoot = await realpath(path.resolve(dittoDir, ".."));
-  const realDitto = await realpath(path.resolve(dittoDir));
-  if (!realDitto.startsWith(repoRoot + path.sep)) return { problem: { kind: "ditto-escapes-repo" } };
-  let file: string;
+  // Every filesystem step is inside the try: a directory or file that vanishes
+  // mid-check is an "unreadable" problem, never a rejected promise.
   try {
-    file = await realpath(path.resolve(baseDir, rel));
+    const repoRoot = await realpath(path.resolve(dittoDir, ".."));
+    const realDitto = await realpath(path.resolve(dittoDir));
+    if (!realDitto.startsWith(repoRoot + path.sep)) return { problem: { kind: "ditto-escapes-repo" } };
+    const file = await realpath(path.resolve(baseDir, rel));
+    if (!file.startsWith(realDitto + path.sep)) return { problem: { kind: "escapes-ditto" } };
+    if (!(await stat(file)).isFile()) return { problem: { kind: "not-a-file" } };
+    return { file };
   } catch (e) {
     return { problem: { kind: "unreadable", message: (e as Error).message } };
   }
-  if (!file.startsWith(realDitto + path.sep)) return { problem: { kind: "escapes-ditto" } };
-  if (!(await stat(file)).isFile()) return { problem: { kind: "not-a-file" } };
-  return { file };
 }

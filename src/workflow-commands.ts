@@ -20,10 +20,10 @@ interface WorkflowOptions {
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-/** An id from list_workflows is sent as workflow_id; anything else as the (case-insensitive) name. */
+/** A workflow id (a UUID, as list_workflows shows it) is sent as workflow_id; anything else as the (case-insensitive) name. */
 export function workflowRef(ref: string, space?: string): Record<string, unknown> {
   const r = ref.trim();
-  const args: Record<string, unknown> = UUID_RE.test(r) || /^(rcp|recipe|wf)[_-]/i.test(r) ? { workflow_id: r } : { name: r };
+  const args: Record<string, unknown> = UUID_RE.test(r) ? { workflow_id: r } : { name: r };
   if (space) args.space = space;
   return args;
 }

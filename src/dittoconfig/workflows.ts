@@ -156,6 +156,7 @@ export async function parseWorkflowFile(file: string, dittoDir: string | undefin
       if (v !== undefined && (typeof v !== "number" || !Number.isInteger(v) || v < 0)) fail(`${sf}.${k}`, "must be a non-negative integer");
     }
   }
+  if (decl.name) checkSecretText(file, "name", decl.name);
   if (decl.description) checkSecretText(file, "description", decl.description);
   // Credential-named keys anywhere in the file (a step's `key` is its id, not a credential).
   try {
@@ -230,7 +231,9 @@ export async function workflowApplyArgs(decl: WorkflowDecl, file: string, dittoD
       ? { manual: true }
       : { cron: decl.schedule.cron, ...(decl.schedule.timezone !== undefined ? { timezone: decl.schedule.timezone } : {}) };
   }
-  args.enabled = decl.enabled ?? true;
+  // Only an explicit `enabled` is sent: a file that does not manage it must not
+  // resume a workflow someone paused (the server keeps the current state).
+  if (decl.enabled !== undefined) args.enabled = decl.enabled;
   args.dry_run = dryRun;
   return args;
 }

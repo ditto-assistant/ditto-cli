@@ -217,7 +217,8 @@ async function cmdApply(pathArg: string | undefined, options: ApplyOptions, with
       if (!(e instanceof Error)) throw e;
       err(e instanceof DittoConfigError ? e.message : `error: ${e.message}`);
       process.exitCode = 1;
-      return;
+      // Still report under --json: earlier endpoints or workflows may already
+      // have been applied, and automation needs to see which.
     }
   }
   if (options.json) {

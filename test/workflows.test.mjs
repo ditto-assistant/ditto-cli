@@ -157,7 +157,6 @@ const EXPECTED_TRIAGE_ARGS = {
     { key: "notify", name: "Post summary", kind: "script", script: "echo done" },
   ],
   schedule: { cron: "0 * * * *", timezone: "UTC" },
-  enabled: true,
 };
 
 // ---------------------------------------------------------------------------
@@ -201,6 +200,7 @@ const invalid = [
   ["script step without script", DIGEST_WORKFLOW.replace('goal = "Summarise the week."', 'kind = "script"'), /script: required/],
   ["no steps", `name = "x"\n`, /steps: at least one/],
   ["token in goal", DIGEST_WORKFLOW.replace("Summarise the week.", "use ghp_abcdefghijklmnopqrstuvwxyz0123456789 to push"), /steps\[write\]\.goal: contains what looks like a credential/],
+  ["token in name", DIGEST_WORKFLOW.replace('name = "Digest"', 'name = "ghp_abcdefghijklmnopqrstuvwxyz0123456789"'), /name: contains what looks like a credential/],
   ["non-integer limit", DIGEST_WORKFLOW.replace('goal = "Summarise the week."', 'goal = "x"\nmax_turns = 1.5'), /max_turns: must be a non-negative integer/],
 ];
 
@@ -444,4 +444,52 @@ test("workflows --help documents the TOML schema", async () => {
   assert.match(r.stdout, /\.ditto\/workflows\/<slug>\.toml/);
   assert.match(r.stdout, /auto_approve_tools/);
   assert.match(r.stdout, /goal_file/);
+});
+
+test("a workflow named like an id prefix is looked up by name; only a UUID is an id", async () => {
+  const stub = await startStub({ get_workflow: (args) => ({ recipe_id: "x", name: args.name ?? "by id", state: "active", steps: [] }) });
+  try {
+    const dir = await repo(baseFiles({}));
+    let r = await run(["workflows", "get", "wf-nightly-digest"], stub.base, dir);
+    assert.equal(r.status, 0, r.stderr);
+    assert.deepEqual(stub.calls.at(-1).arguments, { name: "wf-nightly-digest" });
+    r = await run(["workflows", "get", "3f2b6c1e-8d4a-4b9e-9c3f-0a1b2c3d4e5f"], stub.base, dir);
+    assert.equal(r.status, 0, r.stderr);
+    assert.deepEqual(stub.calls.at(-1).arguments, { workflow_id: "3f2b6c1e-8d4a-4b9e-9c3f-0a1b2c3d4e5f" });
+  } finally {
+    stub.close();
+  }
+});
+
+test("a file without enabled leaves the paused state to the server", async () => {
+  const stub = await startStub({ apply_workflow: applyTool() });
+  try {
+    const dir = await repo(baseFiles({ ".ditto/workflows/digest.toml": DIGEST_WORKFLOW.replace("enabled = false\n", "") }));
+    const r = await run(["repo", "apply", "--dry-run"], stub.base, dir);
+    assert.equal(r.status, 0, r.stderr);
+    assert.ok(stub.calls.length > 0 && stub.calls.every((c) => !("enabled" in c.arguments)), "enabled was sent although the file does not set it");
+  } finally {
+    stub.close();
+  }
+});
+
+test("repo apply --json still reports when a write fails after earlier writes", async () => {
+  const stub = await startStub({
+    apply_workflow: (args) => (!args.dry_run && args.slug === "feedback-triage" ? { error: "boom" } : applyTool()(args)),
+  });
+  try {
+    const dir = await repo(baseFiles({
+      ".ditto/workflows/digest.toml": DIGEST_WORKFLOW,
+      ".ditto/workflows/feedback-triage.toml": WORKFLOW,
+    }));
+    const r = await run(["repo", "apply", "--json"], stub.base, dir);
+    assert.equal(r.status, 1, r.stdout);
+    const report = JSON.parse(r.stdout);
+    const digest = report.find((e) => e.workflow === "digest");
+    const triage = report.find((e) => e.workflow === "feedback-triage");
+    assert.equal(digest?.applied, true, "the workflow written before the failure is reported as applied");
+    assert.notEqual(triage?.applied, true, "the failed workflow is not reported as applied");
+  } finally {
+    stub.close();
+  }
 });
