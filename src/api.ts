@@ -941,7 +941,38 @@ export interface MCPConnection {
   createdAt?: string;
   updatedAt?: string;
   lastUsedAt?: string | null;
+  toolCount?: number;
+  toolsRefreshedAt?: string | null;
   config: MCPConnectionConfig;
+}
+
+export interface PersonalMCPConnection {
+  id: string;
+  name: string;
+  description?: string;
+  transport: string;
+  prefix: string;
+  oauthStatus?: string;
+  enabled: boolean;
+  createdAt?: string;
+  updatedAt?: string;
+  lastUsedAt?: string | null;
+  toolCount?: number;
+  toolsRefreshedAt?: string | null;
+  config: MCPConnectionConfig;
+}
+
+export interface MCPToolRefreshResult {
+  serverId: string;
+  serverName: string;
+  prefix: string;
+  scope: "personal" | "organization";
+  companyId?: string;
+  added: string[];
+  updated: string[];
+  removed: string[];
+  total: number;
+  refreshedAt: string;
 }
 
 export interface MCPConnectionList {
@@ -989,6 +1020,28 @@ export async function deleteMCPConnection(companyId: string, serverId: string): 
   await apiFetch<void>(
     `/api/v5/companies/${encodeURIComponent(companyId)}/mcp-servers/${encodeURIComponent(serverId)}`,
     { method: "DELETE" },
+  );
+}
+
+export async function refreshCompanyMCPConnection(
+  companyId: string,
+  serverId: string,
+): Promise<MCPToolRefreshResult> {
+  return apiFetch<MCPToolRefreshResult>(
+    `/api/v5/companies/${encodeURIComponent(companyId)}/mcp-servers/${encodeURIComponent(serverId)}/refresh`,
+    { method: "POST" },
+  );
+}
+
+export async function listPersonalMCPConnections(): Promise<PersonalMCPConnection[]> {
+  const out = await apiFetch<{ servers?: PersonalMCPConnection[] }>("/api/v5/mcp-servers");
+  return out.servers ?? [];
+}
+
+export async function refreshPersonalMCPConnection(serverId: string): Promise<MCPToolRefreshResult> {
+  return apiFetch<MCPToolRefreshResult>(
+    `/api/v5/mcp-servers/${encodeURIComponent(serverId)}/refresh`,
+    { method: "POST" },
   );
 }
 

@@ -22,6 +22,7 @@ import {
   updateMCPConnection,
 } from "./api.js";
 import { openInBrowser } from "./browser.js";
+import { cmdMCPRefresh } from "./mcp-refresh-command.js";
 import { addProfileOption } from "./profiles.js";
 import { readStoredAuth, updateStoredAuth } from "./store.js";
 import { resolveMcpEndpoint } from "./tools-commands.js";
@@ -790,6 +791,21 @@ running. See \`heyditto approvals\`.`,
     .action((server: string, options: ScopeOptions) =>
       cmdMCPEnable(server, { ...options, enable: false }),
     );
+  addExamples(
+    mcp
+      .command("refresh")
+      .description("re-query tools/list on one or all custom MCP servers (personal or organization)")
+      .argument("[server]", "custom MCP server name, prefix, or id (omit with --all)")
+      .option("--all", "refresh all enabled custom MCP servers in scope")
+      .option("--personal", "limit to your personal custom MCP servers")
+      .option("--json", "print machine-readable JSON output")
+      .addOption(orgOption())
+      .addOption(outputOption())
+      .action(cmdMCPRefresh),
+    `  heyditto mcp refresh sn118_backroom
+  heyditto mcp refresh Linear --org omni-aura
+  heyditto mcp refresh --all --personal --json`,
+  );
   addExamples(
     addProfileOption(
       mcp
