@@ -14,7 +14,7 @@
  * the endpoint has, so a profile can pin the prompt and the model without
  * owning the tool list a person curated in the console.
  */
-import { readFile, realpath, stat } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import path from "node:path";
 import {
   type EndpointInput,
@@ -26,6 +26,7 @@ import {
 } from "../api.js";
 import { type ClaudeHooksConfig, ClaudeHooksError, parseClaudeHooks } from "../agents/claude-hooks.js";
 import type { EndpointDecl } from "./types.js";
+import { resolveDittoFile } from "./paths.js";
 
 /** `[settings]` keys a profile may set, mapped to the PATCH body field. */
 const SETTING_FIELDS: Record<string, keyof EndpointInput | "codeMode" | "subagentRoutes" | "tools" | "autoApproveTools" | "requiredConnections" | "toolApprovalMode" | "speculativeCompaction"> = {
@@ -216,20 +217,20 @@ function denyRules(profile: string, value: unknown): string[] {
  */
 async function readPromptFile(profile: string, harness: string, profileDir: string, rel: string): Promise<string> {
   const field = `endpoints.${profile}.settings.${harness}_prompt.file`;
-  // Anchor to the repository, not to wherever .ditto/ resolves: a .ditto that
-  // is itself a symlink to another directory would otherwise become the boundary.
-  const repoRoot = await realpath(path.resolve(profileDir, "..", ".."));
-  const dittoDir = await realpath(path.resolve(profileDir, ".."));
-  if (!dittoDir.startsWith(repoRoot + path.sep)) throw new ProfileError(`${field}: .ditto/ must be a directory inside the repository, not a link out of it`);
-  let file: string;
-  try {
-    file = await realpath(path.resolve(profileDir, rel));
-  } catch (e) {
-    throw new ProfileError(`endpoints.${profile}: cannot read ${harness} prompt ${rel}: ${(e as Error).message}`);
+  const r = await resolveDittoFile(path.resolve(profileDir, ".."), profileDir, rel);
+  if ("problem" in r) {
+    switch (r.problem.kind) {
+      case "ditto-escapes-repo":
+        throw new ProfileError(`${field}: .ditto/ must be a directory inside the repository, not a link out of it`);
+      case "unreadable":
+        throw new ProfileError(`endpoints.${profile}: cannot read ${harness} prompt ${rel}: ${r.problem.message}`);
+      case "escapes-ditto":
+        throw new ProfileError(`${field} must stay inside .ditto/ (symlinks included): ${rel}`);
+      case "not-a-file":
+        throw new ProfileError(`${field} is not a regular file: ${rel}`);
+    }
   }
-  if (!file.startsWith(dittoDir + path.sep)) throw new ProfileError(`${field} must stay inside .ditto/ (symlinks included): ${rel}`);
-  if (!(await stat(file)).isFile()) throw new ProfileError(`${field} is not a regular file: ${rel}`);
-  return readFile(file, "utf8");
+  return readFile(r.file, "utf8");
 }
 
 function summarise(field: string, v: unknown): unknown {

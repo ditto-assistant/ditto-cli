@@ -87,7 +87,47 @@ heyditto sessions [--json --all] | rm <id>
 heyditto agents [--space <alias>] | threads | send <msg> | message <id>
 ```
 
-Repositories can commit `.ditto/config.toml` and `.ditto/endpoints/<name>.toml` (schema in `src/dittoconfig/schema.json`) to pin default Router endpoints, prompt files, `[review]` defaults, and `claude_hooks`. See [docs/t3-code.md](docs/t3-code.md), [docs/claude-hooks.md](docs/claude-hooks.md), [docs/claude-channel-approval.md](docs/claude-channel-approval.md), and [docs/claude-remote-input.md](docs/claude-remote-input.md).
+Repositories can commit `.ditto/config.toml`, `.ditto/endpoints/<name>.toml` (schema in `src/dittoconfig/schema.json`) and `.ditto/workflows/<slug>.toml` (see [Workflows](#workflows-workflows-and-dittoworkflows)) to pin default Router endpoints, prompt files, `[review]` defaults, and `claude_hooks`. See [docs/t3-code.md](docs/t3-code.md), [docs/claude-hooks.md](docs/claude-hooks.md), [docs/claude-channel-approval.md](docs/claude-channel-approval.md), and [docs/claude-remote-input.md](docs/claude-remote-input.md).
+
+### Workflows (`workflows`) and `.ditto/workflows/`
+
+```bash
+heyditto workflows [list] [--space <alias>]              # NAME, SCHEDULE, STATE, LAST RUN
+heyditto workflows get|runs|pause|resume <id|name> [--space <alias>]
+heyditto workflows run <id|name> [--input k=v ...] [--inputs-json '{"k":"v"}']
+heyditto workflows apply .ditto/workflows/<slug>.toml [--dry-run]
+heyditto repo apply [--dry-run] [--json]                 # endpoints, then every workflow
+```
+
+Each command is a thin front end over a Ditto MCP tool (`list_workflows`, `get_workflow`, `list_workflow_runs`, `run_workflow`, `set_workflow_paused`, `apply_workflow`); `--output json` prints the tool's result. A repository can declare workflows in `.ditto/workflows/<slug>.toml`. `heyditto repo apply` plans every workflow with `apply_workflow` (`dry_run = true`) before it writes anything, endpoints included, then upserts each one by slug; re-applying an unchanged file writes nothing. `managed = false` files are skipped. `repo validate` checks these files and `repo show` lists them. Workflows are not part of the `.ditto` config digest.
+
+```toml
+managed = true                      # default true; false = skipped by repo apply
+name = "Feedback triage"            # required, 1-120 chars
+slug = "feedback-triage"            # default: file basename; ^[a-z0-9][a-z0-9-]{0,62}$
+description = "Hourly triage of new feedback"
+space = "omniaura/feedback-triager-51e1d2"   # omit for personal; a workflow cannot move spaces
+enabled = true                      # false = saved but paused
+
+[schedule]                          # omit the table for a manual-only workflow
+cron = "0 * * * *"                  # required when [schedule] is present
+timezone = "UTC"
+
+[[steps]]                           # 1-20 steps, run in order
+key = "triage"                      # ^[a-z0-9_-]{1,40}$, unique
+name = "Triage pending feedback"
+kind = "agentic"                    # agentic (default) | script (takes script = "...")
+goal_file = "prompts/feedback-triage.md"   # OR goal = "..."; exactly one, <= 32 KiB
+model = "claude-sonnet-5-5"
+allowed_tools = ["feedback_triage_pending", "feedback_triage_resolve"]
+auto_approve_tools = ["feedback_triage_resolve"]   # must be a subset of allowed_tools
+timeout_seconds = 1500
+max_tool_calls = 150
+max_turns = 30
+# budget_millicents = 50000
+```
+
+Unknown keys fail. `goal_file` is relative to `.ditto/` and must resolve (symlinks included) inside it; its contents are sent as the step's `goal`. `auto_approve_tools` in the reviewed file is the consent for unattended runs. Credential-named keys and token-shaped text in goals and scripts are refused.
 
 ### Ditto Review (`review`)
 
