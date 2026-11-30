@@ -18,6 +18,7 @@ import {
   type Source,
   defaults,
 } from "./types.js";
+import { loadWorkflows } from "./workflows.js";
 
 /** A single, user-fixable problem in a `.ditto/` document. Mirrors Go's ValidationError. */
 export class DittoConfigError extends Error {
@@ -142,14 +143,20 @@ export async function loadDittoConfig(repoDir: string, opts: LoadOptions = {}): 
   }
 
   const endpoints = await loadEndpoints(repoDir, sources);
+  const workflows = await loadWorkflows(repoDir, sources);
   const misePath = await resolveMise(repoDir, config.environment.miseConfig);
-  const eff: EffectiveConfig = { config, endpoints, misePath, sources, layers: contributing, warnings };
+  const eff: EffectiveConfig = { config, endpoints, workflows, misePath, sources, layers: contributing, warnings };
   validateEffective(eff);
   if (!config.repository.name) config.repository.name = slugify(path.basename(path.resolve(repoDir)));
   return eff;
 }
 
-/** Digest identical to the Go package's: sha256 of the canonical JSON of {config, endpoints, misePath}. */
+/**
+ * Digest identical to the Go package's: sha256 of the canonical JSON of
+ * {config, endpoints, misePath}. Workflows are server-side state applied by
+ * `repo apply`, not part of the environment a teleport restores, so they are
+ * deliberately left out (and the Go mirror needs no change).
+ */
 export function digest(eff: EffectiveConfig): string {
   const canon = { config: eff.config, endpoints: Object.keys(eff.endpoints).length ? eff.endpoints : undefined, misePath: eff.misePath || undefined };
   return createHash("sha256").update(canonicalJson(canon)).digest("hex");
@@ -434,7 +441,7 @@ function isReference(v: string): boolean {
   return v.startsWith(SECRET_REF_PREFIX) || (v.startsWith("${") && v.endsWith("}"));
 }
 
-function checkSecretLiterals(prefix: string, m: Record<string, unknown>): void {
+export function checkSecretLiterals(prefix: string, m: Record<string, unknown>): void {
   for (const [k, v] of Object.entries(m)) {
     const field = `${prefix}.${k}`;
     if (typeof v === "string") {

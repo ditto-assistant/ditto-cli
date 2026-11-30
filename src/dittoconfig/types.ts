@@ -10,6 +10,7 @@ export const DITTO_DIR = ".ditto";
 export const CONFIG_FILE = "config.toml";
 export const LOCAL_FILE = "local.toml";
 export const ENDPOINTS_DIR = "endpoints";
+export const WORKFLOWS_DIR = "workflows";
 export const MISE_FILE = "mise.toml";
 export const SECRET_REF_PREFIX = "secret://";
 
@@ -82,6 +83,43 @@ export interface EndpointDecl {
   settings?: Record<string, unknown>;
 }
 
+/** One `[[steps]]` entry of a `.ditto/workflows/<slug>.toml` (TOML keys, snake_case as the apply_workflow tool takes them). */
+export interface WorkflowStepDecl {
+  key: string;
+  name: string;
+  kind?: "agentic" | "script";
+  goal?: string;
+  /** Path relative to `.ditto/`; must resolve inside it. */
+  goal_file?: string;
+  script?: string;
+  model?: string;
+  allowed_tools?: string[];
+  auto_approve_tools?: string[];
+  timeout_seconds?: number;
+  max_tool_calls?: number;
+  max_turns?: number;
+  budget_millicents?: number;
+}
+
+/**
+ * A `.ditto/workflows/<slug>.toml`: a Ditto workflow applied by `heyditto repo
+ * apply` through the `apply_workflow` MCP tool. Not part of the config digest.
+ */
+export interface WorkflowDecl {
+  /** Default true; false = skipped by apply. */
+  managed?: boolean;
+  name: string;
+  /** Defaults to the file's basename. */
+  slug: string;
+  description?: string;
+  /** Space alias/id; omitted = personal. */
+  space?: string;
+  enabled?: boolean;
+  /** Omitted = manual only. */
+  schedule?: { cron?: string; timezone?: string; manual?: boolean };
+  steps: WorkflowStepDecl[];
+}
+
 export type Layer = "default" | "workspace" | "repo" | "local" | "override";
 
 export interface Source {
@@ -92,6 +130,8 @@ export interface Source {
 export interface EffectiveConfig {
   config: DittoConfig;
   endpoints: Record<string, EndpointDecl>;
+  /** `.ditto/workflows/*.toml` by slug. Deliberately outside digest(). */
+  workflows: Record<string, WorkflowDecl>;
   misePath: string;
   sources: Record<string, Source>;
   layers: Layer[];

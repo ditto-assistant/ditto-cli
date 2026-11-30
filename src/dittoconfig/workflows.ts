@@ -1,0 +1,281 @@
+/**
+ * Workflows as code (DITTO-3404): a `.ditto/workflows/<slug>.toml` declares a
+ * Ditto workflow (a recipe plus its schedule) in version control, and
+ * `heyditto repo apply` upserts it through the `apply_workflow` MCP tool.
+ *
+ * The file is read here, validated as strictly as an endpoint profile (unknown
+ * keys fail, `goal_file` must resolve inside `.ditto/`), and mapped 1:1 onto
+ * the tool's snake_case arguments. Workflows are deliberately NOT part of the
+ * `.ditto` config digest: that digest is mirrored by the Go package and
+ * describes the environment a teleport restores, not server-side state.
+ */
+import { readFile, readdir } from "node:fs/promises";
+import path from "node:path";
+import { parse as parseToml } from "smol-toml";
+import { DittoConfigError, checkSecretLiterals } from "./load.js";
+import { resolveDittoFile } from "./paths.js";
+import { DITTO_DIR, type Source, WORKFLOWS_DIR, type WorkflowDecl, type WorkflowStepDecl } from "./types.js";
+
+export const WORKFLOW_SLUG_RE = /^[a-z0-9][a-z0-9-]{0,62}$/;
+export const WORKFLOW_STEP_KEY_RE = /^[a-z0-9_-]{1,40}$/;
+export const WORKFLOW_KINDS = ["agentic", "script"] as const;
+const MAX_STEPS = 20;
+const MAX_GOAL_BYTES = 32 * 1024;
+
+const WORKFLOW_KEYS = new Set(["managed", "name", "slug", "description", "space", "enabled", "schedule", "steps"]);
+const SCHEDULE_KEYS = new Set(["cron", "timezone", "manual"]);
+const STEP_KEYS = new Set([
+  "key", "name", "kind", "goal", "goal_file", "script", "model", "allowed_tools", "auto_approve_tools",
+  "timeout_seconds", "max_tool_calls", "max_turns", "budget_millicents",
+]);
+const STEP_INT_KEYS = ["timeout_seconds", "max_tool_calls", "max_turns", "budget_millicents"] as const;
+
+/**
+ * Credential shapes that must never sit in a checked-in goal or script.
+ * checkSecretLiterals covers credential-named keys; workflow text is free
+ * prose, so it is also scanned for well-known token formats.
+ */
+const SECRET_VALUE_RE =
+  /(sk-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}|xox[abpr]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35}|ditto_[a-z]+_[A-Za-z0-9]{20,}|-----BEGIN [A-Z ]*PRIVATE KEY-----)/;
+
+type Table = Record<string, unknown>;
+
+function isTable(v: unknown): v is Table {
+  return typeof v === "object" && v !== null && !Array.isArray(v) && !(v instanceof Date);
+}
+
+/** Loads every `.ditto/workflows/*.toml` in name order, keyed by slug. */
+export async function loadWorkflows(repoDir: string, sources: Record<string, Source>): Promise<Record<string, WorkflowDecl>> {
+  const dittoDir = path.join(repoDir, DITTO_DIR);
+  const dir = path.join(dittoDir, WORKFLOWS_DIR);
+  let entries: string[];
+  try {
+    entries = (await readdir(dir)).filter((n) => n.endsWith(".toml")).sort();
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return {};
+    throw err;
+  }
+  const out: Record<string, WorkflowDecl> = {};
+  for (const name of entries) {
+    const file = path.join(dir, name);
+    const decl = await parseWorkflowFile(file, dittoDir);
+    if (out[decl.slug]) throw new DittoConfigError(`duplicate workflow slug ${decl.slug}`, file, "slug");
+    out[decl.slug] = decl;
+    sources[`workflows.${decl.slug}`] = { layer: "repo", path: file };
+  }
+  return out;
+}
+
+/**
+ * Parses and validates one workflow file. `dittoDir` is the `.ditto/`
+ * directory `goal_file` paths resolve against; without one (a file applied
+ * from outside any `.ditto/`), `goal_file` is refused.
+ */
+export async function parseWorkflowFile(file: string, dittoDir: string | undefined): Promise<WorkflowDecl> {
+  let doc: Table;
+  try {
+    doc = parseToml(await readFile(file, "utf8")) as Table;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code) throw new DittoConfigError(`cannot read: ${(err as Error).message}`, file);
+    throw new DittoConfigError(`invalid TOML: ${(err as Error).message}`, file);
+  }
+  const fail = (field: string, msg: string): never => {
+    throw new DittoConfigError(msg, file, field);
+  };
+  for (const k of Object.keys(doc)) {
+    if (!WORKFLOW_KEYS.has(k)) fail(k, `unknown key (known: ${[...WORKFLOW_KEYS].join(", ")})`);
+  }
+  const decl = doc as unknown as WorkflowDecl;
+  if (decl.managed !== undefined && typeof decl.managed !== "boolean") fail("managed", "must be true or false");
+  if (decl.slug === undefined) decl.slug = path.basename(file).replace(/\.toml$/, "");
+  if (typeof decl.slug !== "string" || !WORKFLOW_SLUG_RE.test(decl.slug)) {
+    fail("slug", `must match ${WORKFLOW_SLUG_RE.source} (lowercase letters, digits and -, max 63 chars); set slug = "..." when the file name is not one`);
+  }
+  if (typeof decl.name !== "string" || !decl.name.trim() || [...decl.name].length > 120) fail("name", "required, 1-120 characters");
+  if (decl.description !== undefined && typeof decl.description !== "string") fail("description", "must be a string");
+  if (decl.space !== undefined && (typeof decl.space !== "string" || !decl.space.trim())) fail("space", "must be a space alias or id, e.g. \"omniaura/feedback-triager-51e1d2\"; omit it for personal");
+  if (decl.enabled !== undefined && typeof decl.enabled !== "boolean") fail("enabled", "must be true or false");
+
+  if (decl.schedule !== undefined) {
+    const s = decl.schedule as unknown;
+    if (!isTable(s)) fail("schedule", "must be a table: [schedule] cron = \"0 * * * *\"");
+    const sched = s as Table;
+    for (const k of Object.keys(sched)) {
+      if (!SCHEDULE_KEYS.has(k)) fail(`schedule.${k}`, `unknown key (known: ${[...SCHEDULE_KEYS].join(", ")})`);
+    }
+    if (sched.manual !== undefined && sched.manual !== true) fail("schedule.manual", "may only be true; omit [schedule] for a manual workflow");
+    if (sched.manual === true) {
+      if (sched.cron !== undefined || sched.timezone !== undefined) fail("schedule", "manual = true takes no cron or timezone");
+    } else {
+      if (typeof sched.cron !== "string" || !sched.cron.trim()) fail("schedule.cron", "required: a cron expression such as \"0 * * * *\" (omit [schedule] for a manual-only workflow)");
+      if ((sched.cron as string).trim().split(/\s+/).length < 5) fail("schedule.cron", `must have at least 5 fields: ${JSON.stringify(sched.cron)}`);
+      if (sched.timezone !== undefined && (typeof sched.timezone !== "string" || !sched.timezone.trim())) fail("schedule.timezone", "must be an IANA time zone such as \"UTC\"");
+    }
+  }
+
+  if (!Array.isArray(decl.steps) || decl.steps.length === 0) fail("steps", "at least one [[steps]] entry is required");
+  if (decl.steps.length > MAX_STEPS) fail("steps", `at most ${MAX_STEPS} steps`);
+  const keys = new Set<string>();
+  for (let i = 0; i < decl.steps.length; i++) {
+    const raw = decl.steps[i] as unknown;
+    const at = `steps[${i}]`;
+    if (!isTable(raw)) fail(at, "must be a table");
+    const step = raw as unknown as WorkflowStepDecl;
+    for (const k of Object.keys(step)) {
+      if (!STEP_KEYS.has(k)) fail(`${at}.${k}`, `unknown key (known: ${[...STEP_KEYS].join(", ")})`);
+    }
+    if (typeof step.key !== "string" || !WORKFLOW_STEP_KEY_RE.test(step.key)) fail(`${at}.key`, `required, must match ${WORKFLOW_STEP_KEY_RE.source}`);
+    if (keys.has(step.key)) fail(`${at}.key`, `duplicate step key ${step.key}`);
+    keys.add(step.key);
+    const sf = `steps[${step.key}]`;
+    if (typeof step.name !== "string" || !step.name.trim()) fail(`${sf}.name`, "required");
+    const kind = step.kind ?? "agentic";
+    if (!(WORKFLOW_KINDS as readonly string[]).includes(kind)) fail(`${sf}.kind`, "must be agentic or script");
+    if (kind === "agentic") {
+      if ((step.goal === undefined) === (step.goal_file === undefined)) fail(sf, "set exactly one of goal or goal_file");
+      if (step.script !== undefined) fail(`${sf}.script`, "only for kind = \"script\"");
+      if (step.goal !== undefined && (typeof step.goal !== "string" || !step.goal.trim())) fail(`${sf}.goal`, "must be non-empty text");
+      if (step.goal_file !== undefined && (typeof step.goal_file !== "string" || !step.goal_file)) fail(`${sf}.goal_file`, "must be a path relative to .ditto/");
+      const goal = step.goal ?? (await readGoalFile(file, dittoDir, sf, step.goal_file as string));
+      if (Buffer.byteLength(goal, "utf8") > MAX_GOAL_BYTES) fail(`${sf}.goal${step.goal === undefined ? "_file" : ""}`, `goal is ${Buffer.byteLength(goal, "utf8")} bytes; the limit is ${MAX_GOAL_BYTES}`);
+      checkSecretText(file, `${sf}.${step.goal === undefined ? "goal_file" : "goal"}`, goal);
+    } else {
+      if (typeof step.script !== "string" || !step.script.trim()) fail(`${sf}.script`, "required for kind = \"script\"");
+      if (step.goal !== undefined || step.goal_file !== undefined) fail(sf, "a script step takes script, not goal or goal_file");
+      checkSecretText(file, `${sf}.script`, step.script as string);
+    }
+    if (step.model !== undefined && (typeof step.model !== "string" || !step.model.trim())) fail(`${sf}.model`, "must be a model id");
+    for (const list of ["allowed_tools", "auto_approve_tools"] as const) {
+      const v = step[list];
+      if (v !== undefined && (!Array.isArray(v) || v.some((t) => typeof t !== "string" || !t.trim()))) fail(`${sf}.${list}`, "must be a list of tool names");
+    }
+    const extra = (step.auto_approve_tools ?? []).filter((t) => !(step.allowed_tools ?? []).includes(t));
+    if (extra.length) fail(`${sf}.auto_approve_tools`, `must be a subset of allowed_tools; not allowed: ${extra.join(", ")}`);
+    for (const k of STEP_INT_KEYS) {
+      const v = step[k];
+      if (v !== undefined && (typeof v !== "number" || !Number.isInteger(v) || v < 0)) fail(`${sf}.${k}`, "must be a non-negative integer");
+    }
+  }
+  if (decl.name) checkSecretText(file, "name", decl.name);
+  if (decl.description) checkSecretText(file, "description", decl.description);
+  // Credential-named keys anywhere in the file (a step's `key` is its id, not a credential).
+  try {
+    checkSecretLiterals("workflow", { ...doc, steps: undefined });
+    decl.steps.forEach((s, i) => {
+      const { key: _key, ...rest } = s;
+      checkSecretLiterals(`workflow.steps[${i}]`, rest as Table);
+    });
+  } catch (e) {
+    if (e instanceof DittoConfigError) throw new DittoConfigError(e.message.replace(/^dittoconfig: /, ""), file);
+    throw e;
+  }
+  return decl;
+}
+
+function checkSecretText(file: string, field: string, text: string): void {
+  if (SECRET_VALUE_RE.test(text)) {
+    throw new DittoConfigError("contains what looks like a credential; keep secrets in Ditto Secrets or a connected app, never in a checked-in workflow", file, field);
+  }
+}
+
+async function readGoalFile(file: string, dittoDir: string | undefined, sf: string, rel: string): Promise<string> {
+  const field = `${sf}.goal_file`;
+  if (!dittoDir) throw new DittoConfigError("goal_file needs the workflow to live under a .ditto/ directory; use goal = \"...\" instead", file, field);
+  const r = await resolveDittoFile(dittoDir, dittoDir, rel);
+  if ("problem" in r) {
+    switch (r.problem.kind) {
+      case "ditto-escapes-repo":
+        throw new DittoConfigError(".ditto/ must be a directory inside the repository, not a link out of it", file, field);
+      case "unreadable":
+        throw new DittoConfigError(`cannot read ${rel}: ${r.problem.message}`, file, field);
+      case "escapes-ditto":
+        throw new DittoConfigError(`must stay inside .ditto/ (symlinks included): ${rel}`, file, field);
+      case "not-a-file":
+        throw new DittoConfigError(`is not a regular file: ${rel}`, file, field);
+    }
+  }
+  return readFile(r.file, "utf8");
+}
+
+/** Finds the `.ditto/` directory that contains `file`, if any. */
+export function enclosingDittoDir(file: string): string | undefined {
+  let dir = path.dirname(path.resolve(file));
+  for (;;) {
+    if (path.basename(dir) === DITTO_DIR) return dir;
+    const parent = path.dirname(dir);
+    if (parent === dir) return undefined;
+    dir = parent;
+  }
+}
+
+/** The `apply_workflow` arguments for a declaration (contract: snake_case; goal_file read into goal). */
+export async function workflowApplyArgs(decl: WorkflowDecl, file: string, dittoDir: string | undefined, dryRun: boolean): Promise<Record<string, unknown>> {
+  const steps: Record<string, unknown>[] = [];
+  for (const s of decl.steps) {
+    const kind = s.kind ?? "agentic";
+    const step: Record<string, unknown> = { key: s.key, name: s.name, kind };
+    if (kind === "agentic") step.goal = s.goal ?? (await readGoalFile(file, dittoDir, `steps[${s.key}]`, s.goal_file as string));
+    else step.script = s.script;
+    if (s.model !== undefined) step.model = s.model;
+    if (s.allowed_tools !== undefined) step.allowed_tools = [...s.allowed_tools];
+    if (s.auto_approve_tools !== undefined) step.auto_approve_tools = [...s.auto_approve_tools];
+    for (const k of STEP_INT_KEYS) if (s[k] !== undefined) step[k] = s[k];
+    steps.push(step);
+  }
+  const args: Record<string, unknown> = { slug: decl.slug, name: decl.name };
+  if (decl.description !== undefined) args.description = decl.description;
+  if (decl.space !== undefined) args.space = decl.space;
+  args.steps = steps;
+  if (decl.schedule) {
+    args.schedule = decl.schedule.manual
+      ? { manual: true }
+      : { cron: decl.schedule.cron, ...(decl.schedule.timezone !== undefined ? { timezone: decl.schedule.timezone } : {}) };
+  }
+  // Only an explicit `enabled` is sent: a file that does not manage it must not
+  // resume a workflow someone paused (the server keeps the current state).
+  if (decl.enabled !== undefined) args.enabled = decl.enabled;
+  // The reviewed file is the consent for its own standing permissions: the
+  // server saves a newly auto-approved tool only when it is named here.
+  const unattended = [...new Set(decl.steps.flatMap((s) => s.auto_approve_tools ?? []))].sort();
+  if (unattended.length) args.allow_unattended_tools = unattended;
+  args.dry_run = dryRun;
+  return args;
+}
+
+/** apply_workflow's result (contract). */
+export interface WorkflowApplyResult {
+  status?: "created" | "updated" | "unchanged" | "planned" | string;
+  action?: "create" | "update" | "unchanged" | string;
+  workflow_id?: string;
+  slug?: string;
+  workflow?: string;
+  space?: string;
+  schedule?: string;
+  enabled?: boolean;
+  changes?: string[];
+  link?: string;
+}
+
+/** One MCP tool call: the first text block and whether the tool reported an error. */
+export type McpCall = (name: string, args: Record<string, unknown>) => Promise<{ isError: boolean; text: string }>;
+
+/** Calls apply_workflow and parses its JSON result; a tool error throws with the server's message. */
+export async function callApplyWorkflow(call: McpCall, args: Record<string, unknown>): Promise<WorkflowApplyResult> {
+  const r = await call("apply_workflow", args);
+  if (r.isError) throw new Error(`workflow ${String(args.slug)}: ${r.text}`);
+  try {
+    const parsed: unknown = JSON.parse(r.text);
+    if (isTable(parsed)) return parsed as WorkflowApplyResult;
+  } catch {
+    // fall through
+  }
+  throw new Error(`workflow ${String(args.slug)}: apply_workflow returned an unexpected result: ${r.text.slice(0, 200)}`);
+}
+
+/** `workflow <slug> -> <space or personal>: <action>` plus its changes. */
+export function formatWorkflowPlan(slug: string, space: string | undefined, r: WorkflowApplyResult, dryRun: boolean): string[] {
+  const action = r.action ?? r.status ?? "unknown";
+  const lines = [`workflow ${slug} -> ${space || "personal"}: ${action}${dryRun && action !== "unchanged" ? " (dry run)" : ""}`];
+  if (r.changes?.length) lines.push(`  changes: ${r.changes.join(", ")}`);
+  return lines;
+}

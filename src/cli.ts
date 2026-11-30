@@ -38,7 +38,8 @@ import { registerTeleportCommands } from "./teleport/commands.js";
 import { registerForkCommand } from "./remote/fork-command.js";
 import { registerCodexAppCommand } from "./agents/codexapp.js";
 import { registerAppCommands } from "./app-commands.js";
-import { registerConfigCommands } from "./dittoconfig/commands.js";
+import { type WithMcp, registerConfigCommands } from "./dittoconfig/commands.js";
+import { registerWorkflowCommands } from "./workflow-commands.js";
 import { deviceLogin } from "./device-login.js";
 import { registerKeyCommands } from "./provider-keys.js";
 import { registerSelfUpdateCommands } from "./self-update.js";
@@ -354,6 +355,23 @@ async function callToolRendered<T>(
   const code = render(parsed);
   if (typeof code === "number" && code !== 0) process.exit(code);
 }
+
+/**
+ * Runs `fn` with one connected MCP client, handing it a call function that
+ * returns the first text block and the tool's error flag. Used where one
+ * command makes several calls (repo apply plans every workflow, then writes).
+ */
+const withMcp: WithMcp = async (fn) => {
+  const client = await getClient();
+  try {
+    return await fn(async (name, args) => {
+      const result = await client.callTool({ name, arguments: args }, undefined, { timeout: 120_000 });
+      return { isError: result.isError === true, text: extractTextBlock(result) ?? JSON.stringify(result) };
+    });
+  } finally {
+    await client.close();
+  }
+};
 
 interface AgentChatOptions extends CommonOptions {
   space?: string;
@@ -1392,7 +1410,9 @@ your own workspace or an app workspace.`,
   registerSessionCommands(program, addExamples);
   registerTeleportCommands(program, addExamples);
   registerForkCommand(program, addExamples);
-  registerConfigCommands(program, addExamples);
+  registerConfigCommands(program, addExamples, withMcp);
+  registerWorkflowCommands(program, addExamples, outputOption,
+    (name, args, output, render) => callToolRendered(name, args, parseOutputFormat(output), render));
   registerGammaCommands(program, addExamples);
 
   addExamples(

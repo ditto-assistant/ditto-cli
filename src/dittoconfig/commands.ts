@@ -2,7 +2,8 @@ import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { Command } from "commander";
 import { DittoConfigError, DittoConfigNotFound, loadDittoConfig, slugify, summarize } from "./load.js";
-import { CONFIG_FILE, DITTO_DIR, ENDPOINTS_DIR, MISE_FILE } from "./types.js";
+import { CONFIG_FILE, DITTO_DIR, ENDPOINTS_DIR, MISE_FILE, WORKFLOWS_DIR, type WorkflowDecl } from "./types.js";
+import { type McpCall, type WorkflowApplyResult, callApplyWorkflow, formatWorkflowPlan, workflowApplyArgs } from "./workflows.js";
 import { type ApplyPlan, ProfileError, applyPlan, planProfile } from "./profiles.js";
 import { MISE_TOOL_FOR_TYPE } from "../teleport/catalog.js";
 import { type CapturePlan, discoverWorkspace } from "../teleport/workspace.js";
@@ -15,8 +16,11 @@ function err(line: string): void {
   process.stderr.write(line + "\n");
 }
 
-/** `heyditto repo init|validate|show` — the repository's `.ditto/` contract. */
-export function registerConfigCommands(program: Command, addExamples: (c: Command, ex: string) => Command): void {
+/** Runs `fn` with one connected Ditto MCP client (cli.ts owns the connection and auth). */
+export type WithMcp = <T>(fn: (call: McpCall) => Promise<T>) => Promise<T>;
+
+/** `heyditto repo init|validate|show|apply` — the repository's `.ditto/` contract. */
+export function registerConfigCommands(program: Command, addExamples: (c: Command, ex: string) => Command, withMcp: WithMcp): void {
   const config = program.command("repo").description("scaffold, validate and inspect a repository's .ditto/ configuration");
   addExamples(
     config
@@ -29,14 +33,14 @@ export function registerConfigCommands(program: Command, addExamples: (c: Comman
   );
   config
     .command("validate [path]")
-    .description("validate .ditto/config.toml, .ditto/endpoints/*.toml and the mise choice; exit 1 on any problem")
+    .description("validate .ditto/config.toml, .ditto/endpoints/*.toml, .ditto/workflows/*.toml and the mise choice; exit 1 on any problem")
     .option("--workspace <dir>", "parent folder whose .ditto/ supplies defaults")
     .action(async (pathArg: string | undefined, options: { workspace?: string }) => {
       const dir = path.resolve(pathArg ?? process.cwd());
       try {
         const eff = await loadDittoConfig(dir, { workspaceDir: options.workspace });
         for (const w of eff.warnings) err(`warning: ${w}`);
-        out(`ok: ${path.join(DITTO_DIR, CONFIG_FILE)} is valid (schema v${eff.config.version}, ${Object.keys(eff.endpoints).length} endpoint(s), mise: ${eff.misePath || "none"}, digest ${summarize(eff).digest.slice(0, 12)})`);
+        out(`ok: ${path.join(DITTO_DIR, CONFIG_FILE)} is valid (schema v${eff.config.version}, ${Object.keys(eff.endpoints).length} endpoint(s), ${Object.keys(eff.workflows).length} workflow(s), mise: ${eff.misePath || "none"}, digest ${summarize(eff).digest.slice(0, 12)})`);
       } catch (e) {
         if (e instanceof DittoConfigNotFound) {
           err(`no ${DITTO_DIR}/${CONFIG_FILE} in ${dir}; run \`heyditto repo init\` to create one`);
@@ -51,14 +55,17 @@ export function registerConfigCommands(program: Command, addExamples: (c: Comman
   addExamples(
     config
       .command("apply [path]")
-      .description("create or update the Router endpoints declared in .ditto/endpoints/*.toml in your account or their organization")
-      .option("--profile <name>", "apply only this profile (default: every profile in .ditto/endpoints/)")
+      .description("create or update the Router endpoints in .ditto/endpoints/*.toml and the workflows in .ditto/workflows/*.toml; everything is planned before anything is written")
+      .option("--profile <name>", "apply only this endpoint profile (workflows are skipped)")
       .option("--dry-run", "print what would change and write nothing")
       .option("--json", "machine-readable output")
-      .action(cmdApply),
-    `  heyditto repo apply --dry-run          show what each profile would change
-  heyditto repo apply                    make your endpoints match the repository
-  heyditto repo apply --profile dev      apply one profile`,
+      .action((pathArg: string | undefined, options: ApplyOptions) => cmdApply(pathArg, options, withMcp)),
+    `  heyditto repo apply --dry-run          show what each profile and workflow would change
+  heyditto repo apply                    make your endpoints and workflows match the repository
+  heyditto repo apply --profile dev      apply one endpoint profile
+
+Workflows (.ditto/workflows/<slug>.toml) are upserted by slug with the
+apply_workflow tool; see \`heyditto workflows apply --help\` for the schema.`,
   );
   config
     .command("show [path]")
@@ -78,6 +85,10 @@ export function registerConfigCommands(program: Command, addExamples: (c: Comman
           out(`  ${table.padEnd(24)} ${src.layer}${src.path ? `  (${path.relative(dir, src.path)})` : ""}`);
         }
         out(`  mise: ${eff.misePath || "none"}`);
+        for (const [slug, w] of Object.entries(eff.workflows)) {
+          const sched = w.schedule ? (w.schedule.manual ? "manual" : `${w.schedule.cron}${w.schedule.timezone ? ` (${w.schedule.timezone})` : ""}`) : "manual";
+          out(`  workflow ${slug}: ${w.name} -> ${w.space ?? "personal"}, ${w.steps.length} step(s), schedule ${sched}${w.enabled === false ? ", paused" : ""}${w.managed === false ? ", managed = false" : ""}`);
+        }
         for (const w of eff.warnings) err(`warning: ${w}`);
       } catch (e) {
         if (e instanceof DittoConfigNotFound || e instanceof DittoConfigError) {
@@ -90,7 +101,25 @@ export function registerConfigCommands(program: Command, addExamples: (c: Comman
     });
 }
 
-async function cmdApply(pathArg: string | undefined, options: { profile?: string; dryRun?: boolean; json?: boolean }): Promise<void> {
+interface ApplyOptions {
+  profile?: string;
+  dryRun?: boolean;
+  json?: boolean;
+}
+
+interface WorkflowPlan {
+  slug: string;
+  file: string;
+  space?: string;
+  args: Record<string, unknown>;
+  plan: WorkflowApplyResult;
+  result?: WorkflowApplyResult;
+  applied: boolean;
+  /** Why the write failed; set only on the entry that failed. */
+  error?: string;
+}
+
+async function cmdApply(pathArg: string | undefined, options: ApplyOptions, withMcp: WithMcp): Promise<void> {
   const dir = path.resolve(pathArg ?? process.cwd());
   let eff;
   try {
@@ -104,13 +133,15 @@ async function cmdApply(pathArg: string | undefined, options: { profile?: string
     throw e;
   }
   const names = options.profile ? [options.profile] : Object.keys(eff.endpoints).sort();
-  if (names.length === 0) {
+  // --profile narrows the run to one endpoint profile; workflows only apply in a full run.
+  const workflows = options.profile ? [] : Object.values(eff.workflows);
+  if (names.length === 0 && workflows.length === 0) {
     err(`no profiles in ${path.join(DITTO_DIR, ENDPOINTS_DIR)}/`);
     process.exitCode = 1;
     return;
   }
   const profileDir = path.join(dir, DITTO_DIR, ENDPOINTS_DIR);
-  const results: Array<ApplyPlan & { applied: boolean }> = [];
+  const results: Array<ApplyPlan & { applied: boolean; error?: string }> = [];
   for (const name of names) {
     const decl = eff.endpoints[name];
     if (!decl) {
@@ -133,21 +164,87 @@ async function cmdApply(pathArg: string | undefined, options: { profile?: string
     }
     results.push({ ...plan, applied: false });
   }
-  // Every profile is planned before any is written, so a bad prompt path or a
-  // typo in the third profile cannot leave the first two half-applied.
-  for (const result of results) {
-    const where = result.owner.kind === "org" ? `@${result.owner.org}` : "personal";
-    if (!options.json) {
-      out(`${result.profile} -> ${where}/${result.slug}: ${result.action}${options.dryRun && result.action !== "unchanged" ? " (dry run)" : ""}`);
-      for (const [field, [from, to]] of Object.entries(result.changes)) {
-        out(`  ${field}: ${JSON.stringify(from) ?? "unset"} -> ${JSON.stringify(to)}`);
+
+  // Workflows are planned with apply_workflow dry_run = true, all of them,
+  // before ANY endpoint or workflow is written: a bad goal or an unknown tool
+  // in the last workflow must not leave the endpoints and first workflows
+  // half-applied.
+  const dittoDir = path.join(dir, DITTO_DIR);
+  const managed: WorkflowDecl[] = [];
+  for (const w of workflows) {
+    if (w.managed === false) {
+      if (!options.json) out(`workflow ${w.slug}: managed = false, skipped`);
+      continue;
+    }
+    managed.push(w);
+  }
+  const flows: WorkflowPlan[] = [];
+  const write = async (call?: McpCall): Promise<void> => {
+    if (call) {
+      for (const w of managed) {
+        const file = eff.sources[`workflows.${w.slug}`]?.path ?? path.join(dittoDir, WORKFLOWS_DIR, `${w.slug}.toml`);
+        const args = await workflowApplyArgs(w, file, dittoDir, true);
+        try {
+          flows.push({ slug: w.slug, file, space: w.space, args, plan: await callApplyWorkflow(call, args), applied: false });
+        } catch (e) {
+          // Reported under --json as a failed plan, not as an absent workflow.
+          flows.push({ slug: w.slug, file, space: w.space, args, plan: { action: "failed" }, applied: false, error: (e as Error).message });
+          throw e;
+        }
       }
     }
-    result.applied = !options.dryRun && result.action !== "unchanged";
-    if (result.applied) await applyPlan(result);
+    for (const result of results) {
+      const where = result.owner.kind === "org" ? `@${result.owner.org}` : "personal";
+      if (!options.json) {
+        out(`${result.profile} -> ${where}/${result.slug}: ${result.action}${options.dryRun && result.action !== "unchanged" ? " (dry run)" : ""}`);
+        for (const [field, [from, to]] of Object.entries(result.changes)) {
+          out(`  ${field}: ${JSON.stringify(from) ?? "unset"} -> ${JSON.stringify(to)}`);
+        }
+      }
+      // applied is set only once the write succeeded; a failure is recorded
+      // on this entry so --json tells failed apart from never attempted.
+      if (!options.dryRun && result.action !== "unchanged") {
+        try {
+          await applyPlan(result);
+        } catch (e) {
+          result.error = (e as Error).message;
+          throw e;
+        }
+        result.applied = true;
+      }
+    }
+    for (const f of flows) {
+      if (!options.json) for (const line of formatWorkflowPlan(f.slug, f.space, f.plan, !!options.dryRun)) out(line);
+    }
+    if (!call || options.dryRun) return;
+    for (const f of flows) {
+      if (f.plan.action === "unchanged") continue;
+      try {
+        f.result = await callApplyWorkflow(call, { ...f.args, dry_run: false });
+      } catch (e) {
+        f.error = (e as Error).message;
+        throw e;
+      }
+      f.applied = true;
+      if (!options.json) out(`workflow ${f.slug}: ${f.result.status ?? "applied"}${f.result.link ? `  ${f.result.link}` : ""}`);
+    }
+  };
+  // A repository without workflows never opens an MCP connection. Either way a
+  // failure is reported, and under --json the report below still prints:
+  // earlier endpoints or workflows may already have been applied, and
+  // automation needs to see which.
+  try {
+    await (managed.length ? withMcp(write) : write());
+  } catch (e) {
+    if (!(e instanceof Error)) throw e;
+    err(e instanceof DittoConfigError ? e.message : `error: ${e.message}`);
+    process.exitCode = 1;
   }
   if (options.json) {
-    out(JSON.stringify(results.map(({ body: _body, ...r }) => r), null, 2));
+    out(JSON.stringify([
+      ...results.map(({ body: _body, ...r }) => r),
+      ...flows.map((f) => ({ workflow: f.slug, file: path.relative(dir, f.file), space: f.space ?? "personal", action: f.plan.action, changes: f.plan.changes ?? [], plan: f.plan, ...(f.result ? { result: f.result } : {}), applied: f.applied, ...(f.error ? { error: f.error } : {}) })),
+    ], null, 2));
   }
 }
 
