@@ -520,3 +520,34 @@ test("repo apply --json marks a failed endpoint write as failed, not applied", a
     stub.close();
   }
 });
+
+test("repo apply --json reports an endpoint-only write failure", async () => {
+  const stub = await startStub({ failEndpointWrite: true });
+  try {
+    const dir = await repo(baseFiles({ ".ditto/endpoints/dev.toml": "managed = true\ndescription = \"Dev\"\nmodel = \"anthropic/claude-sonnet-5-5\"\n" }));
+    const r = await run(["repo", "apply", "--json"], stub.base, dir);
+    assert.equal(r.status, 1, r.stdout);
+    const endpoint = JSON.parse(r.stdout).find((e) => e.profile === "dev");
+    assert.equal(endpoint?.applied, false);
+    assert.ok(endpoint?.error, "the failed endpoint carries its error");
+  } finally {
+    stub.close();
+  }
+});
+
+test("repo apply --json reports a workflow whose plan failed", async () => {
+  const stub = await startStub({
+    apply_workflow: (args) => args.slug === "feedback-triage" ? { error: "unknown tool feedback_triage_pending" } : applyTool()(args),
+  });
+  try {
+    const dir = await repo(baseFiles({ ".ditto/workflows/digest.toml": DIGEST_WORKFLOW, ".ditto/workflows/feedback-triage.toml": WORKFLOW }));
+    const r = await run(["repo", "apply", "--json"], stub.base, dir);
+    assert.equal(r.status, 1, r.stdout);
+    const triage = JSON.parse(r.stdout).find((e) => e.workflow === "feedback-triage");
+    assert.equal(triage?.action, "failed");
+    assert.match(triage?.error ?? "", /unknown tool/);
+    assert.equal(triage?.applied, false);
+  } finally {
+    stub.close();
+  }
+});

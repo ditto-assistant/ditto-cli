@@ -184,7 +184,13 @@ async function cmdApply(pathArg: string | undefined, options: ApplyOptions, with
       for (const w of managed) {
         const file = eff.sources[`workflows.${w.slug}`]?.path ?? path.join(dittoDir, WORKFLOWS_DIR, `${w.slug}.toml`);
         const args = await workflowApplyArgs(w, file, dittoDir, true);
-        flows.push({ slug: w.slug, file, space: w.space, args, plan: await callApplyWorkflow(call, args), applied: false });
+        try {
+          flows.push({ slug: w.slug, file, space: w.space, args, plan: await callApplyWorkflow(call, args), applied: false });
+        } catch (e) {
+          // Reported under --json as a failed plan, not as an absent workflow.
+          flows.push({ slug: w.slug, file, space: w.space, args, plan: { action: "failed" }, applied: false, error: (e as Error).message });
+          throw e;
+        }
       }
     }
     for (const result of results) {
@@ -223,19 +229,16 @@ async function cmdApply(pathArg: string | undefined, options: ApplyOptions, with
       if (!options.json) out(`workflow ${f.slug}: ${f.result.status ?? "applied"}${f.result.link ? `  ${f.result.link}` : ""}`);
     }
   };
-  // A repository without workflows never opens an MCP connection and behaves as before.
-  if (!managed.length) {
-    await write();
-  } else {
-    try {
-      await withMcp(write);
-    } catch (e) {
-      if (!(e instanceof Error)) throw e;
-      err(e instanceof DittoConfigError ? e.message : `error: ${e.message}`);
-      process.exitCode = 1;
-      // Still report under --json: earlier endpoints or workflows may already
-      // have been applied, and automation needs to see which.
-    }
+  // A repository without workflows never opens an MCP connection. Either way a
+  // failure is reported, and under --json the report below still prints:
+  // earlier endpoints or workflows may already have been applied, and
+  // automation needs to see which.
+  try {
+    await (managed.length ? withMcp(write) : write());
+  } catch (e) {
+    if (!(e instanceof Error)) throw e;
+    err(e instanceof DittoConfigError ? e.message : `error: ${e.message}`);
+    process.exitCode = 1;
   }
   if (options.json) {
     out(JSON.stringify([
