@@ -234,6 +234,10 @@ export async function workflowApplyArgs(decl: WorkflowDecl, file: string, dittoD
   // Only an explicit `enabled` is sent: a file that does not manage it must not
   // resume a workflow someone paused (the server keeps the current state).
   if (decl.enabled !== undefined) args.enabled = decl.enabled;
+  // The reviewed file is the consent for its own standing permissions: the
+  // server saves a newly auto-approved tool only when it is named here.
+  const unattended = [...new Set(decl.steps.flatMap((s) => s.auto_approve_tools ?? []))].sort();
+  if (unattended.length) args.allow_unattended_tools = unattended;
   args.dry_run = dryRun;
   return args;
 }

@@ -157,6 +157,7 @@ const EXPECTED_TRIAGE_ARGS = {
     { key: "notify", name: "Post summary", kind: "script", script: "echo done" },
   ],
   schedule: { cron: "0 * * * *", timezone: "UTC" },
+  allow_unattended_tools: ["feedback_triage_resolve"],
 };
 
 // ---------------------------------------------------------------------------
