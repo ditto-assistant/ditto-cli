@@ -92,6 +92,12 @@ export interface WorkflowStepDecl {
   /** Path relative to `.ditto/`; must resolve inside it. */
   goal_file?: string;
   script?: string;
+  /**
+   * Path relative to `.ditto/` (must resolve inside it): a `.js` file sent as
+   * `script` unchanged, or a `.ts` module whose default export is the step
+   * function, compiled to a script body.
+   */
+  script_file?: string;
   model?: string;
   allowed_tools?: string[];
   auto_approve_tools?: string[];

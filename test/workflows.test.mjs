@@ -551,3 +551,286 @@ test("repo apply --json reports a workflow whose plan failed", async () => {
     stub.close();
   }
 });
+
+// ---------------------------------------------------------------------------
+// script_file: JavaScript and TypeScript script steps
+
+const STEP_TS = `import type { Pending } from "./types";
+interface Ctx { limit: number }
+type Out = { resolved: number };
+function double(n: number): number { return n * 2; }
+export type { Out };
+export default function main(context: Ctx): Out {
+  const r = tools.feedback_triage_pending({ limit: context.limit }) as Pending;
+  console.log("pending", r.count);
+  return { resolved: double(r.count) };
+}
+`;
+
+// Type-only lines are blanked to spaces of the same length (positions are preserved).
+const blank = (i) => " ".repeat(STEP_TS.split("\n")[i].length);
+const EXPECTED_TS_SCRIPT = `${blank(0)}
+${blank(1)}
+${blank(2)}
+function double(n        )         { return n * 2; }
+${blank(4)}
+function main(context     )      {
+  const r = tools.feedback_triage_pending({ limit: context.limit })           ;
+  console.log("pending", r.count);
+  return { resolved: double(r.count) };
+}
+const __step = main;
+return __step(context);
+`;
+
+const scriptWorkflow = (step) => `name = "Scripted"\n[[steps]]\nkey = "s"\nname = "Script step"\nkind = "script"\n${step}\n`;
+
+/** Runs a compiled step body the way the sandbox does: a function body with tools and context bound. */
+function runStep(script, context, toolsImpl) {
+  const logs = [];
+  const fn = new Function("tools", "mcp", "context", "console", script);
+  return { out: fn(toolsImpl, toolsImpl, context, { log: (...a) => logs.push(a) }), logs };
+}
+
+async function planArgs(files) {
+  const stub = await startStub({ apply_workflow: applyTool() });
+  try {
+    const dir = await repo(baseFiles(files));
+    const r = await run(["repo", "apply", "--dry-run"], stub.base, dir);
+    return { r, calls: stub.calls, dir };
+  } finally {
+    stub.close();
+  }
+}
+
+test("script_file .js is sent unchanged as script", async () => {
+  const js = "const r = tools.feedback_triage_pending({ limit: 5 });\nreturn r.count;\n";
+  const { r, calls } = await planArgs({ ".ditto/workflows/w.toml": scriptWorkflow('script_file = "workflows/step.js"'), ".ditto/workflows/step.js": js });
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(calls[0].arguments.steps, [{ key: "s", name: "Script step", kind: "script", script: js }]);
+});
+
+test("script_file .ts is stripped and its default export becomes the step body", async () => {
+  const { r, calls } = await planArgs({ ".ditto/workflows/w.toml": scriptWorkflow('script_file = "workflows/step.ts"'), ".ditto/workflows/step.ts": STEP_TS });
+  assert.equal(r.status, 0, r.stderr);
+  assert.doesNotMatch(r.stderr, /ExperimentalWarning/, "the stripTypeScriptTypes warning is not shown");
+  const script = calls[0].arguments.steps[0].script;
+  assert.equal(script, EXPECTED_TS_SCRIPT);
+  // Lines are preserved, so a runtime error's line number points into the .ts file.
+  assert.equal(script.split("\n").indexOf("function main(context     )      {"), STEP_TS.split("\n").findIndex((l) => l.startsWith("export default")));
+  const seen = [];
+  const { out, logs } = runStep(script, { limit: 7 }, { feedback_triage_pending: (a) => (seen.push(a), { count: 3 }) });
+  assert.deepEqual(out, { resolved: 6 });
+  assert.deepEqual(seen, [{ limit: 7 }]);
+  assert.deepEqual(logs, [["pending", 3]]);
+});
+
+test("a .ts default export may be an arrow function or an anonymous function", async () => {
+  const { compileTsStepScript } = await import(path.join(root, "dist/dittoconfig/workflow-script.js"));
+  const arrow = compileTsStepScript("export default (context: { a: number }): number => tools.add({ a: context.a });\n");
+  assert.equal(arrow.script, "const __step = (context: { a: number }): number => tools.add({ a: context.a });\n".replace(": { a: number }", " ".repeat(15)).replace("): number", ")        ") + ";\nreturn __step(context);\n");
+  assert.equal(runStep(arrow.script, { a: 2 }, { add: ({ a }) => a + 1 }).out, 3);
+  const anon = compileTsStepScript("export default function (context: number) {\n  return context * 10;\n}\n");
+  assert.equal(anon.script, "function __step(context        ) {\n  return context * 10;\n}\nreturn __step(context);\n");
+  assert.equal(runStep(anon.script, 4, {}).out, 40);
+});
+
+const badScripts = [
+  ["a runtime import", 'import { helper } from "./lib";\nexport default () => helper();\n', /cannot import modules/],
+  ["no default export", "const x: number = 1;\n", /must `export default` the step function/],
+  ["a non-type named export", "export const limit = 5;\nexport default () => limit;\n", /may export only its default step function/],
+  ["an exported helper function", "export function helper() { return 1; }\nexport default () => helper();\n", /may export only its default step function/],
+  ["an enum", "enum E { A }\nexport default () => E.A;\n", /enum is not supported in strip-only mode/],
+  ["an async step", "export default async function main() { return 1; }\n", /must be synchronous/],
+];
+
+for (const [label, body, want] of badScripts) {
+  test(`script_file .ts refused: ${label}`, async () => {
+    const dir = await repo(baseFiles({ ".ditto/workflows/w.toml": scriptWorkflow('script_file = "workflows/step.ts"'), ".ditto/workflows/step.ts": body }));
+    await assert.rejects(loadDittoConfig(dir), (e) => {
+      assert.ok(e instanceof DittoConfigError, e.message);
+      assert.match(e.message, /w\.toml: steps\[s\]\.script_file: workflows\/step\.ts: /);
+      assert.match(e.message, want);
+      return true;
+    });
+  });
+}
+
+const badScriptFiles = [
+  ["script and script_file", 'script = "return 1"\nscript_file = "workflows/step.js"', /steps\[s\]: set exactly one of script or script_file/],
+  ["escape with ..", 'script_file = "../outside.js"', /steps\[s\]\.script_file: must stay inside \.ditto\//],
+  ["another extension", 'script_file = "workflows/step.py"', /steps\[s\]\.script_file: must be a \.js or \.ts file/],
+  ["neither script nor script_file", "", /steps\[s\]\.script: required/],
+];
+
+for (const [label, step, want] of badScriptFiles) {
+  test(`invalid script step: ${label}`, async () => {
+    const dir = await repo(baseFiles({ ".ditto/workflows/w.toml": scriptWorkflow(step), ".ditto/workflows/step.js": "return 1;\n", ".ditto/workflows/step.py": "x", "outside.js": "return 'secret';\n" }));
+    await assert.rejects(loadDittoConfig(dir), want);
+  });
+}
+
+test("script_file on an agentic step and a symlink out of .ditto/ are refused", async () => {
+  let dir = await repo(baseFiles({ ".ditto/workflows/w.toml": DIGEST_WORKFLOW.replace('goal = "Summarise the week."', 'goal = "x"\nscript_file = "workflows/step.js"') }));
+  await assert.rejects(loadDittoConfig(dir), /steps\[write\]\.script_file: only for kind = "script"/);
+  dir = await repo(baseFiles({ "secret.js": "return 1;\n", ".ditto/workflows/w.toml": scriptWorkflow('script_file = "workflows/link.js"') }));
+  await symlink(path.join(dir, "secret.js"), path.join(dir, ".ditto/workflows/link.js"));
+  await assert.rejects(loadDittoConfig(dir), /script_file: must stay inside \.ditto\/ \(symlinks included\)/);
+});
+
+test("repo show lists a step's script_file", async () => {
+  const stub = await startStub();
+  try {
+    const dir = await repo(baseFiles({ ".ditto/workflows/w.toml": scriptWorkflow('script_file = "workflows/step.ts"'), ".ditto/workflows/step.ts": STEP_TS }));
+    const r = await run(["repo", "show"], stub.base, dir);
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout, /^ {4}step s: script_file workflows\/step\.ts$/m);
+  } finally {
+    stub.close();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// heyditto workflows types
+
+const TOOL_LIST = {
+  tools: [
+    {
+      name: "feedback_triage_resolve", label: "Resolve feedback", group: "feedback", description: "Resolve a feedback report.",
+      returns: "The updated report.", requiresApproval: true, tier: "write",
+      parameters: {
+        type: "object",
+        properties: {
+          id: { type: "string", description: "Report id" },
+          status: { type: "string", enum: ["fixed", "duplicate"] },
+          links: { type: "array", items: { type: "object", properties: { url: { type: "string" }, note: { type: "string" } }, required: ["url"] } },
+          target: { oneOf: [{ type: "string" }, { type: "integer" }, { $ref: "#/defs/x" }] },
+          kind: { const: "report" },
+          extra: { type: "object", additionalProperties: { type: "number" } },
+          anything: {},
+        },
+        required: ["id", "status"],
+      },
+    },
+    { name: "feedback_triage_pending", description: "List pending reports.", returns: "{count, reports}", parameters: { type: "object", properties: { limit: { type: "integer", default: 10 } } } },
+    { name: "jira.create-issue", description: "Create a Jira issue.", parameters: { type: "object", properties: { summary: { type: ["string", "null"] } }, required: ["summary"], additionalProperties: true } },
+  ],
+  unknown: [],
+};
+
+const EXPECTED_DTS = `// Generated by \`heyditto workflows types\`. Do not edit; regenerate it instead.
+// Tool declarations for Ditto workflow script steps in space omniaura/x.
+// A step module default-exports its step function; \`context\` is that function's parameter.
+
+interface DittoToolArgs {
+  "feedback_triage_pending": {
+    /** @default 10 */
+    limit?: number;
+  };
+  /** Resolve feedback */
+  "feedback_triage_resolve": {
+    /** Report id */
+    id: string;
+    status: "fixed" | "duplicate";
+    links?: Array<{
+      url: string;
+      note?: string;
+    }>;
+    target?: unknown;
+    kind?: "report";
+    extra?: Record<string, number>;
+    anything?: unknown;
+  };
+  "jira.create-issue": {
+    summary: string | null;
+    [key: string]: unknown;
+  };
+}
+
+interface DittoWorkflowTools {
+  /**
+   * List pending reports.
+   * @returns {count, reports}
+   */
+  feedback_triage_pending(args?: DittoToolArgs["feedback_triage_pending"]): any;
+  /**
+   * Resolve a feedback report.
+   *
+   * Group: feedback. Tier: write.
+   *
+   * Requires approval: list it in the step's auto_approve_tools for unattended runs.
+   * @returns The updated report.
+   */
+  feedback_triage_resolve(args: DittoToolArgs["feedback_triage_resolve"]): any;
+  /** Create a Jira issue. */
+  "jira.create-issue"(args: DittoToolArgs["jira.create-issue"]): any;
+  /** Calls any tool by name, e.g. tools.call("feedback_triage_pending", { ... }). */
+  call<K extends keyof DittoToolArgs>(name: K, args: DittoToolArgs[K]): any;
+}
+
+/** The tools this step may call (its allowed_tools). Calls are synchronous. */
+declare const tools: DittoWorkflowTools;
+/** Alias of \`tools\`. */
+declare const mcp: DittoWorkflowTools;
+/** Writes to the step's run log. */
+declare const console: { log(...args: unknown[]): void };
+`;
+
+test("schemaToTs maps unions, arrays and nullable types", async () => {
+  const { schemaToTs } = await import(path.join(root, "dist/workflow-types.js"));
+  assert.equal(schemaToTs({ oneOf: [{ type: "string" }, { type: "integer" }] }), "string | number");
+  assert.equal(schemaToTs({ anyOf: [{ type: "string" }, { type: "null" }] }), "string | null");
+  assert.equal(schemaToTs({ type: "array", items: { enum: ["a", "b"] } }), 'Array<"a" | "b">');
+  assert.equal(schemaToTs({ type: "array", items: { type: "boolean" } }), "boolean[]");
+  assert.equal(schemaToTs({ type: "array" }), "unknown[]");
+  assert.equal(schemaToTs({ type: "string", nullable: true }), "string | null");
+  assert.equal(schemaToTs({ $ref: "#/x" }), "unknown");
+  assert.equal(schemaToTs({}), "unknown");
+  assert.equal(schemaToTs({ type: "object" }), "Record<string, unknown>");
+});
+
+test("workflows types prints declarations to stdout, writes --out, and passes --names and --space", async () => {
+  const stub = await startStub({
+    list_workflow_tools: (args) => ({ ...TOOL_LIST, unknown: (args.names ?? []).filter((n) => !TOOL_LIST.tools.some((t) => t.name === n)) }),
+  });
+  try {
+    const dir = await repo(baseFiles({}));
+    let r = await run(["workflows", "types", "--space", "omniaura/x"], stub.base, dir);
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(stub.calls.at(-1).name, "list_workflow_tools");
+    assert.deepEqual(stub.calls.at(-1).arguments, { space: "omniaura/x" });
+    assert.equal(r.stdout, EXPECTED_DTS);
+
+    r = await run(["workflows", "types", "--space", "omniaura/x", "--out", ".ditto/workflows/ditto-tools.d.ts"], stub.base, dir);
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.stdout, "");
+    assert.match(r.stderr, /wrote 3 tool declaration\(s\) to \.ditto\/workflows\/ditto-tools\.d\.ts/);
+    const { readFile } = await import("node:fs/promises");
+    assert.equal(await readFile(path.join(dir, ".ditto/workflows/ditto-tools.d.ts"), "utf8"), EXPECTED_DTS, "regenerating is diff-free");
+
+    r = await run(["workflows", "types", "--names", "feedback_triage_pending, nope"], stub.base, dir);
+    assert.deepEqual(stub.calls.at(-1).arguments, { names: ["feedback_triage_pending", "nope"] });
+    assert.equal(r.status, 1);
+    assert.match(r.stderr, /unknown tool\(s\): nope/);
+  } finally {
+    stub.close();
+  }
+});
+
+test("a .ts step typechecks against generated declarations, and a wrong argument fails", async () => {
+  const { generateWorkflowTypes } = await import(path.join(root, "dist/workflow-types.js"));
+  const { execFile } = await import("node:child_process");
+  const dir = await repo({
+    ".ditto/workflows/ditto-tools.d.ts": generateWorkflowTypes(TOOL_LIST.tools),
+    ".ditto/workflows/good.ts": `export default function main(context: { limit: number }): number {\n  tools.feedback_triage_resolve({ id: "r1", status: "fixed", links: [{ url: "u" }] });\n  mcp.call("jira.create-issue", { summary: null });\n  console.log(context.limit);\n  return tools.feedback_triage_pending({ limit: context.limit }).count;\n}\n`,
+    "tsconfig.json": JSON.stringify({ compilerOptions: { noEmit: true, strict: true, target: "es2022", module: "es2022", lib: ["es2022"], types: [] }, include: [".ditto/workflows/**/*.ts"] }),
+  });
+  const tsc = path.join(root, "node_modules/typescript/bin/tsc");
+  const check = () => new Promise((resolve) => execFile(process.execPath, [tsc, "-p", dir], (err, stdout) => resolve({ code: err ? err.code : 0, stdout })));
+  let r = await check();
+  assert.equal(r.code, 0, r.stdout);
+  await writeFile(path.join(dir, ".ditto/workflows/bad.ts"), `export default () => tools.feedback_triage_resolve({ id: "r1", status: "wontfix" });\n`);
+  r = await check();
+  assert.notEqual(r.code, 0);
+  assert.match(r.stdout, /bad\.ts.*"wontfix"/);
+});
