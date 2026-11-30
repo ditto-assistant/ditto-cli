@@ -834,3 +834,86 @@ test("a .ts step typechecks against generated declarations, and a wrong argument
   assert.notEqual(r.code, 0);
   assert.match(r.stdout, /bad\.ts.*"wontfix"/);
 });
+
+// ---------------------------------------------------------------------------
+// Review hardening (ditto-cli#177)
+
+test("a .ts default export refuses parenthesized async, classes and plain values", async () => {
+  const { compileTsStepScript } = await import(path.join(root, "dist/dittoconfig/workflow-script.js"));
+  assert.match(compileTsStepScript("export default (async () => 1);\n").problem, /must be synchronous/);
+  assert.match(compileTsStepScript("export default class Step {}\n").problem, /not a class/);
+  assert.match(compileTsStepScript("export default (class {});\n").problem, /not a class/);
+  for (const v of ["42", "{ a: 1 }", '"main"', "[1]", "null"]) {
+    assert.match(compileTsStepScript(`export default ${v};\n`).problem ?? "", /must be the step function, not a value/, v);
+  }
+  // A destructured arrow and an identifier are still functions.
+  const destructured = compileTsStepScript("export default ({ a }: { a: number }) => a + 1;\n");
+  assert.equal(runStep(destructured.script, { a: 1 }, {}).out, 2);
+  const ident = compileTsStepScript("function main() { return 5; }\nexport default main;\n");
+  assert.equal(runStep(ident.script, {}, {}).out, 5);
+});
+
+test("a .ts step function named __step compiles", async () => {
+  const { compileTsStepScript } = await import(path.join(root, "dist/dittoconfig/workflow-script.js"));
+  const r = compileTsStepScript("export default function __step(context: number) {\n  return context + 1;\n}\n");
+  assert.equal(r.problem, undefined);
+  assert.equal(runStep(r.script, 1, {}).out, 2);
+});
+
+test("a .ts step may contain import- and export-like lines inside a template literal", async () => {
+  const { compileTsStepScript } = await import(path.join(root, "dist/dittoconfig/workflow-script.js"));
+  const src = "export default function main(): string {\n  return `\nimport { a } from \"b\";\nexport const c = 1;\n`;\n}\n";
+  const r = compileTsStepScript(src);
+  assert.equal(r.problem, undefined);
+  assert.equal(runStep(r.script, {}, {}).out, '\nimport { a } from "b";\nexport const c = 1;\n');
+});
+
+test("script_file .ts with a token only in a type is refused", async () => {
+  const body = 'type K = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";\nexport default () => 1;\n';
+  const dir = await repo(baseFiles({ ".ditto/workflows/w.toml": scriptWorkflow('script_file = "workflows/step.ts"'), ".ditto/workflows/step.ts": body }));
+  await assert.rejects(loadDittoConfig(dir), /steps\[s\]\.script_file: contains what looks like a credential/);
+});
+
+test("workflowApplyArgs rescans a script_file that changed after validation", async () => {
+  const { parseWorkflowFile, workflowApplyArgs } = await import(path.join(root, "dist/dittoconfig/workflows.js"));
+  const dir = await repo(baseFiles({ ".ditto/workflows/w.toml": scriptWorkflow('script_file = "workflows/step.js"'), ".ditto/workflows/step.js": "return 1;\n" }));
+  const file = path.join(dir, ".ditto/workflows/w.toml");
+  const decl = await parseWorkflowFile(file, path.join(dir, ".ditto"));
+  await writeFile(path.join(dir, ".ditto/workflows/step.js"), 'return "ghp_abcdefghijklmnopqrstuvwxyz0123456789";\n');
+  await assert.rejects(workflowApplyArgs(decl, file, path.join(dir, ".ditto"), true), /contains what looks like a credential/);
+});
+
+test("generated types: closed empty objects, composed required args and a */ tool name", async () => {
+  const { schemaToTs, generateWorkflowTypes } = await import(path.join(root, "dist/workflow-types.js"));
+  assert.equal(schemaToTs({ type: "object", additionalProperties: false }), "Record<string, never>");
+  const req = (p) => ({ type: "object", properties: { [p]: { type: "string" } }, required: [p] });
+  const dts = generateWorkflowTypes([
+    { name: "any_req", parameters: { anyOf: [req("a"), req("b")] } },
+    { name: "any_opt", parameters: { anyOf: [req("a"), { type: "object" }] } },
+    { name: "all_req", parameters: { allOf: [{ type: "object" }, req("a")] } },
+    { name: "a*/b", parameters: { type: "object" } },
+  ]);
+  assert.match(dts, /^ {2}any_req\(args: /m);
+  assert.match(dts, /^ {2}any_opt\(args\?: /m);
+  assert.match(dts, /^ {2}all_req\(args: /m);
+  assert.match(dts, /tools\.call\("a\*\\\/b", \{ \.\.\. \}\)\. \*\/$/m);
+  // The whole file must still be valid TypeScript.
+  const ts = (await import(path.join(root, "node_modules/typescript/lib/typescript.js"))).default;
+  const out = ts.transpileModule(dts, { reportDiagnostics: true, fileName: "x.ts" });
+  assert.deepEqual(out.diagnostics.map((d) => d.messageText), []);
+});
+
+test("workflows types with an unknown name fails without overwriting --out", async () => {
+  const stub = await startStub({ list_workflow_tools: () => ({ tools: [TOOL_LIST.tools[1]], unknown: ["nope"] }) });
+  try {
+    const dir = await repo(baseFiles({ ".ditto/workflows/ditto-tools.d.ts": "// good\n" }));
+    const r = await run(["workflows", "types", "--names", "feedback_triage_pending,nope", "--out", ".ditto/workflows/ditto-tools.d.ts"], stub.base, dir);
+    assert.equal(r.status, 1);
+    assert.match(r.stderr, /unknown tool\(s\): nope/);
+    assert.doesNotMatch(r.stderr, /wrote/);
+    const { readFile } = await import("node:fs/promises");
+    assert.equal(await readFile(path.join(dir, ".ditto/workflows/ditto-tools.d.ts"), "utf8"), "// good\n");
+  } finally {
+    stub.close();
+  }
+});

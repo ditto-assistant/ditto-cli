@@ -146,9 +146,9 @@ export async function parseWorkflowFile(file: string, dittoDir: string | undefin
       if (step.script !== undefined && step.script_file !== undefined) fail(sf, "set exactly one of script or script_file");
       if (step.script_file !== undefined) {
         if (typeof step.script_file !== "string" || !step.script_file) fail(`${sf}.script_file`, "must be a path relative to .ditto/");
-        // Read and compiled here so validate catches a bad file; the apply args read it again.
-        const script = await readScriptFile(file, dittoDir, sf, step.script_file as string);
-        checkSecretText(file, `${sf}.script_file`, script);
+        // Read and compiled here so validate catches a bad file; the apply args
+        // read it again, and readScriptFile scans every read for credentials.
+        await readScriptFile(file, dittoDir, sf, step.script_file as string);
       } else {
         if (typeof step.script !== "string" || !step.script.trim()) fail(`${sf}.script`, "required for kind = \"script\" (or script_file)");
         checkSecretText(file, `${sf}.script`, step.script as string);
@@ -204,6 +204,8 @@ async function readScriptFile(file: string, dittoDir: string | undefined, sf: st
   const ext = path.extname(rel).toLowerCase();
   if (!(SCRIPT_FILE_EXTENSIONS as readonly string[]).includes(ext)) throw new DittoConfigError(`must be a .js or .ts file: ${rel}`, file, field);
   const source = await readDittoText(file, dittoDir, field, rel, "script_file needs the workflow to live under a .ditto/ directory; use script = \"...\" instead");
+  // The raw source, before type stripping could erase a literal in a type.
+  checkSecretText(file, field, source);
   if (ext === ".js") {
     if (!source.trim()) throw new DittoConfigError(`is empty: ${rel}`, file, field);
     return source;

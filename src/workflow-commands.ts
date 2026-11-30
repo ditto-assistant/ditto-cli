@@ -329,6 +329,11 @@ export function registerWorkflowCommands(
         const names = parseToolNames(options.names);
         if (names) args.names = names;
         await callRendered<WorkflowToolsResult>("list_workflow_tools", args, undefined, (r) => {
+          // Refuse before writing: a failed run must not overwrite a good --out file.
+          if (r.unknown?.length) {
+            process.stderr.write(`error: unknown tool(s): ${r.unknown.join(", ")}\n`);
+            return 1;
+          }
           const tools = Array.isArray(r.tools) ? r.tools : [];
           const dts = generateWorkflowTypes(tools, { space: options.space });
           if (options.out) {
@@ -337,10 +342,6 @@ export function registerWorkflowCommands(
             process.stderr.write(`wrote ${tools.length} tool declaration(s) to ${options.out}\n`);
           } else {
             process.stdout.write(dts);
-          }
-          if (r.unknown?.length) {
-            process.stderr.write(`error: unknown tool(s): ${r.unknown.join(", ")}\n`);
-            return 1;
           }
         });
       }),

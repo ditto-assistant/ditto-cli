@@ -123,6 +123,7 @@ function objectType(s: Schema, depth: number): string {
   const hasExtra = extra === true || isObj(extra);
   if (names.length === 0) {
     if (isObj(extra)) return `Record<string, ${schemaToTs(extra, depth)}>`;
+    if (extra === false) return "Record<string, never>";
     return "Record<string, unknown>";
   }
   const pad = INDENT.repeat(depth + 1);
@@ -143,7 +144,14 @@ function objectType(s: Schema, depth: number): string {
 /** True when a call can omit its arguments object (no required properties). */
 function argsOptional(schema: unknown): boolean {
   if (!isObj(schema)) return true;
-  return !(Array.isArray(schema.required) && schema.required.length > 0);
+  if (Array.isArray(schema.required) && schema.required.length > 0) return false;
+  // `{}` must satisfy a composed schema: some alternative, and every conjunct.
+  for (const k of ["anyOf", "oneOf"] as const) {
+    const alts = schema[k];
+    if (Array.isArray(alts) && alts.length > 0 && alts.every((a: unknown) => !argsOptional(a))) return false;
+  }
+  if (Array.isArray(schema.allOf) && schema.allOf.some((a: unknown) => !argsOptional(a))) return false;
+  return true;
 }
 
 /** Generates the `.d.ts` text for `tools`. */
@@ -177,7 +185,7 @@ export function generateWorkflowTypes(tools: WorkflowToolInfo[], opts: { space?:
     lines.push(`${INDENT}${propKey(t.name)}(args${argsOptional(t.parameters) ? "?" : ""}: DittoToolArgs[${key}]): any;`);
   }
   lines.push(
-    `${INDENT}/** Calls any tool by name, e.g. tools.call("${sorted[0]?.name ?? "tool_name"}", { ... }). */`,
+    `${INDENT}/** Calls any tool by name, e.g. tools.call("${(sorted[0]?.name ?? "tool_name").replace(/\*\//g, "*\\/")}", { ... }). */`,
     `${INDENT}call<K extends keyof DittoToolArgs>(name: K, args: DittoToolArgs[K]): any;`,
     "}",
     "",

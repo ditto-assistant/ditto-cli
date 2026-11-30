@@ -69,25 +69,25 @@ export function compileTsStepScript(source: string): { script: string } | { prob
   const defaults = [...js.matchAll(EXPORT_DEFAULT_RE)];
   if (defaults.length === 0) return { problem: "a .ts script must `export default` the step function: export default function main(context: Ctx) { ... }" };
   if (defaults.length > 1) return { problem: "a .ts script may have only one `export default`" };
-  if (IMPORT_RE.test(js)) return { problem: "a .ts script cannot import modules (workflow scripts have no module system); `import type` is fine" };
 
   const m = defaults[0];
   const at = m.index;
   const head = js.slice(0, at);
   const rest = js.slice(at + m[0].length);
-  if (EXPORT_RE.test(head) || EXPORT_RE.test(rest)) {
-    return { problem: "a .ts script may export only its default step function (and types); move helpers into the file without `export`" };
-  }
 
   let body: string;
   let trailer: string;
   const fn = /^function\b\s*(\*?)\s*([A-Za-z_$][\w$]*)?/.exec(rest);
-  if (/^async\b/.test(rest)) return { problem: "the step function must be synchronous: workflow scripts cannot await" };
+  // `(?:\(\s*)*` also sees through parentheses: export default (async () => …).
+  if (/^(?:\(\s*)*async\b/.test(rest)) return { problem: "the step function must be synchronous: workflow scripts cannot await" };
+  if (/^(?:\(\s*)*class\b/.test(rest)) return { problem: "the step function must be a plain synchronous function, not a class" };
+  // A literal is not callable (no paren skipping: `({ a }) => …` is an arrow).
+  if (/^(?:[-+]?\d|["'`{[]|(?:null|true|false|undefined)\b)/.test(rest)) return { problem: "the default export must be the step function, not a value" };
   if (fn?.[1]) return { problem: "the step function cannot be a generator" };
   if (fn && fn[2]) {
     // A named declaration stays a hoisted declaration.
     body = `${head}${m[1]}${rest}`;
-    trailer = `const __step = ${fn[2]};\nreturn __step(context);`;
+    trailer = fn[2] === "__step" ? "return __step(context);" : `const __step = ${fn[2]};\nreturn __step(context);`;
   } else if (fn) {
     // `export default function (…)`: name it so it stays a declaration.
     body = `${head}${m[1]}function __step${rest.slice(fn[0].length)}`;
@@ -99,11 +99,16 @@ export function compileTsStepScript(source: string): { script: string } | { prob
   }
   const script = `${body.replace(/\s*$/, "")}\n${trailer}\n`;
 
-  // The result must parse as a function body; anything the line checks above
-  // missed (an export inside a construct, a stray `import`) fails here.
+  // The result must parse as a function body. A real import or extra export
+  // fails here; the line checks only pick the message, so import- or
+  // export-like text inside a template literal is not refused.
   try {
     new Function(...STEP_GLOBALS, script);
   } catch (e) {
+    if (IMPORT_RE.test(js)) return { problem: "a .ts script cannot import modules (workflow scripts have no module system); `import type` is fine" };
+    if (EXPORT_RE.test(head) || EXPORT_RE.test(rest)) {
+      return { problem: "a .ts script may export only its default step function (and types); move helpers into the file without `export`" };
+    }
     return { problem: `the compiled script does not parse as a step body: ${(e as Error).message}` };
   }
   return { script };
