@@ -101,6 +101,9 @@ const BEARER_KEY_RULES = [
   // are reachable for writes without opening its siblings.
   { prefix: "/api/v5/companies/*/mcp-servers", methods: null },
   { prefix: "/api/v2/mcp/servers/", methods: ["GET", "POST"] },
+  // Personal custom MCP summary + on-demand refresh (secret-safe v5 routes).
+  { prefix: "/api/v5/mcp-servers", methods: ["GET"], exact: true },
+  { prefix: "/api/v5/mcp-servers/*/refresh", methods: ["POST"], exact: true },
 ];
 
 /** Whether a ditto_mcp_ key is accepted on this method+path at all. */
@@ -136,9 +139,25 @@ const ENDPOINTS = [
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-function startStub({ companies = [OMNI, KLYRO], endpoints = ENDPOINTS, canManage = true, canDecide = true, directorySize = 1, allowanceError = false } = {}) {
+function startStub({ companies = [OMNI, KLYRO], endpoints = ENDPOINTS, canManage = true, canDecide = true, directorySize = 1, allowanceError = false, personalConnections = undefined, refreshStatusById = {} } = {}) {
   const calls = [];
   const connections = [structuredClone(LINEAR), structuredClone(INTERNAL)];
+  const personalServers = structuredClone(
+    personalConnections ?? [
+      {
+        id: "pers-backroom",
+        name: "sn118_backroom",
+        prefix: "sn118_backroom",
+        transport: "streamable_http",
+        enabled: true,
+        config: {
+          url: "https://backroom.dittobench.ai/mcp",
+          authType: "headers",
+          headerNames: ["Authorization"],
+        },
+      },
+    ],
+  );
   const approvals = structuredClone(APPROVALS);
   const members = Array.from({length:directorySize},(_,i)=>({id:i===0?"member-one":`member-${i}`,userUid:`user-${i}`,handle:i===0?"Teammate":`member-${i}`,email:i===0?"teammate@example.com":"",role:"viewer",status:"active"}));
   const server = http.createServer((req, res) => {
@@ -236,6 +255,47 @@ function startStub({ companies = [OMNI, KLYRO], endpoints = ENDPOINTS, canManage
         const found = connections.find((c) => c.id === one[2]);
         if (found && parsed.enabled !== undefined) found.enabled = parsed.enabled;
         return json(200, found);
+      }
+      const orgRefresh = req.url.match(/^\/api\/v5\/companies\/([^/]+)\/mcp-servers\/([^/]+)\/refresh$/);
+      if (orgRefresh && req.method === "POST") {
+        if (!canManage) return json(403, { message: "this action requires the owner or admin role" });
+        const found = connections.find((c) => c.id === orgRefresh[2]);
+        if (!found) return json(404, { message: "MCP connection not found" });
+        const customStatus = refreshStatusById[found.id];
+        if (customStatus) return json(customStatus.status, customStatus.body);
+        return json(200, {
+          serverId: found.id,
+          serverName: found.name,
+          prefix: found.prefix,
+          scope: "organization",
+          companyId: orgRefresh[1],
+          added: ["new_org_tool"],
+          updated: [],
+          removed: [],
+          total: 4,
+          refreshedAt: "2026-11-29T19:00:00Z",
+        });
+      }
+      if (req.url === "/api/v5/mcp-servers" && req.method === "GET") {
+        return json(200, { servers: personalServers });
+      }
+      const personalRefresh = req.url.match(/^\/api\/v5\/mcp-servers\/([^/]+)\/refresh$/);
+      if (personalRefresh && req.method === "POST") {
+        const found = personalServers.find((c) => c.id === personalRefresh[1]);
+        if (!found) return json(404, { message: "MCP connection not found" });
+        const customStatus = refreshStatusById[found.id];
+        if (customStatus) return json(customStatus.status, customStatus.body);
+        return json(200, {
+          serverId: found.id,
+          serverName: found.name,
+          prefix: found.prefix,
+          scope: "personal",
+          added: ["list_new_jobs", "score_miner"],
+          updated: ["get_leaderboard"],
+          removed: ["deprecated_ping"],
+          total: 7,
+          refreshedAt: "2026-11-29T19:00:00Z",
+        });
       }
       if (req.url.startsWith("/api/v5/tool-approvals") && req.method === "GET") {
         return json(200, {
@@ -573,6 +633,9 @@ test("every route the org commands call accepts a first-party CLI key", () => {
     ["POST", `/api/v5/companies/${OMNI.id}/mcp-servers`],
     ["PATCH", `/api/v5/companies/${OMNI.id}/mcp-servers/conn-linear`],
     ["DELETE", `/api/v5/companies/${OMNI.id}/mcp-servers/conn-linear`],
+    ["POST", `/api/v5/companies/${OMNI.id}/mcp-servers/conn-linear/refresh`],
+    ["GET", "/api/v5/mcp-servers"],
+    ["POST", "/api/v5/mcp-servers/pers-backroom/refresh"],
     ["GET", "/api/v5/tool-approvals"],
     ["GET", `/api/v5/tool-approvals?company=${OMNI.id}`],
     ["POST", "/api/v5/tool-approvals/approval-1/approve"],
@@ -742,6 +805,87 @@ test("mcp tools resolves endpoint slugs, display names, and --org instead of sen
       !stub.calls.some((c) => c.url.includes("does-not-exist/tools")),
       "must not send unresolved slug to /tools",
     );
+  } finally {
+    stub.close();
+  }
+});
+
+test("mcp refresh and tools refresh cover personal and organization servers with human and JSON output", async () => {
+  const stub = await startStub();
+  try {
+    // Personal server via `heyditto mcp refresh`
+    const personalHuman = await run(stub.base, ["mcp", "refresh", "sn118_backroom"]);
+    assert.equal(personalHuman.status, 0, personalHuman.stderr);
+    assert.match(personalHuman.stdout, /Refreshed sn118_backroom \(personal\): 7 tools \(\+2 added, ~1 updated, -1 removed\)/);
+    assert.match(personalHuman.stdout, /added: list_new_jobs, score_miner/);
+    assert.match(personalHuman.stdout, /updated: get_leaderboard/);
+    assert.match(personalHuman.stdout, /removed: deprecated_ping/);
+
+    // Personal server via `heyditto tools refresh --json` (accepts normalized ditto- alias)
+    const toolsJson = await run(stub.base, ["tools", "refresh", "ditto-sn118-backroom", "--json"]);
+    assert.equal(toolsJson.status, 0, toolsJson.stderr);
+    const parsedPersonal = JSON.parse(toolsJson.stdout);
+    assert.equal(parsedPersonal.serverId, "pers-backroom");
+    assert.equal(parsedPersonal.scope, "personal");
+    assert.equal(parsedPersonal.total, 7);
+    assert.deepEqual(parsedPersonal.added, ["list_new_jobs", "score_miner"]);
+
+    // Organization server with explicit --org
+    const orgJson = await run(stub.base, ["mcp", "refresh", "Linear", "--org", "omni-aura", "--output", "json"]);
+    assert.equal(orgJson.status, 0, orgJson.stderr);
+    const parsedOrg = JSON.parse(orgJson.stdout);
+    assert.equal(parsedOrg.serverId, LINEAR.id);
+    assert.equal(parsedOrg.scope, "organization");
+    assert.equal(parsedOrg.companyId, OMNI.id);
+    assert.deepEqual(parsedOrg.added, ["new_org_tool"]);
+
+    // --all --personal refreshes personal enabled servers
+    const allPersonal = await run(stub.base, ["mcp", "refresh", "--all", "--personal", "--json"]);
+    assert.equal(allPersonal.status, 0, allPersonal.stderr);
+    const parsedBatch = JSON.parse(allPersonal.stdout);
+    assert.equal(parsedBatch.refreshedCount, 1);
+    assert.equal(parsedBatch.failedCount, 0);
+    assert.equal(parsedBatch.servers[0].serverName, "sn118_backroom");
+
+    // Missing server without --all errors clearly
+    const missing = await run(stub.base, ["mcp", "refresh"]);
+    assert.notEqual(missing.status, 0);
+    assert.match(missing.stderr, /provide a custom MCP server name/);
+
+    // Unknown server errors with available servers list
+    const unknown = await run(stub.base, ["mcp", "refresh", "does-not-exist", "--personal"]);
+    assert.notEqual(unknown.status, 0);
+    assert.match(unknown.stderr, /no custom MCP server called "does-not-exist"/);
+    assert.match(unknown.stderr, /sn118_backroom/);
+  } finally {
+    stub.close();
+  }
+});
+
+test("mcp refresh surfaces 409 reconnect-required errors and rejects conflicting scope flags", async () => {
+  const stub = await startStub({
+    refreshStatusById: {
+      "pers-backroom": {
+        status: 409,
+        body: {
+          code: "mcp_oauth_reconnect_required",
+          message: "This MCP server needs to be reconnected before its tools can be refreshed.",
+        },
+      },
+    },
+  });
+  try {
+    const conflict = await run(stub.base, ["mcp", "refresh", "sn118_backroom", "--personal", "--org", "omni-aura"]);
+    assert.notEqual(conflict.status, 0);
+    assert.match(conflict.stderr, /cannot combine --personal and --org/);
+
+    const allWithServer = await run(stub.base, ["mcp", "refresh", "sn118_backroom", "--all"]);
+    assert.notEqual(allWithServer.status, 0);
+    assert.match(allWithServer.stderr, /cannot combine a server name with --all/);
+
+    const reconnect = await run(stub.base, ["mcp", "refresh", "sn118_backroom", "--personal"]);
+    assert.notEqual(reconnect.status, 0);
+    assert.match(reconnect.stderr, /reconnected/i);
   } finally {
     stub.close();
   }

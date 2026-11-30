@@ -24,6 +24,7 @@ import {
 import { clientHeaders, packageName, packageVersion } from "./config.js";
 import { findProfileEndpoint, repoDefaultProfile } from "./dittoconfig/profiles.js";
 import { SESSION_ID_PATTERN, resolveActiveSession } from "./mcp-session.js";
+import { cmdMCPRefresh } from "./mcp-refresh-command.js";
 import { addProfileOption, explicitProfileEndpoint, readDefaultEndpoint } from "./profiles.js";
 
 const DEFAULT_CALL_TIMEOUT_SECONDS = 120;
@@ -1303,5 +1304,24 @@ aliases (\`googledrive\`, \`google-drive\`, \`gmail\`, \`ditto\`).`,
   heyditto tools call gmail search_messages --json '{"query":"from:alice"}' --output json
   echo '{"query":"roadmap"}' | heyditto tools call googledrive search_files --stdin --output json
   heyditto tools call jira create_issue @issue.json --output json`,
+  );
+
+  const refreshCmd = addProfileOption(
+    tools
+      .command("refresh")
+      .description("re-query tools/list on one or all custom MCP servers (personal or organization)")
+      .argument("[server]", "custom MCP server name, prefix, or id (omit with --all)")
+      .option("--all", "refresh all enabled custom MCP servers in scope")
+      .option("--personal", "limit to your personal custom MCP servers")
+      .option("--org <org>", "organization slug or id")
+      .option("--json", "print machine-readable JSON output")
+      .addOption(outputOption())
+      .action(cmdMCPRefresh),
+  );
+  addExamples(
+    refreshCmd,
+    `  heyditto tools refresh sn118_backroom
+  heyditto tools refresh Linear --org omni-aura
+  heyditto tools refresh --all --json`,
   );
 }
