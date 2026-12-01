@@ -31,7 +31,7 @@ export function workflowRef(ref: string, space?: string): Record<string, unknown
 }
 
 function spaceOption(): Option {
-  return new Option("--space <alias>", "space the workflow lives in, e.g. omniaura/feedback-triager-51e1d2 (heyditto knowledge-graphs lists them); default: personal");
+  return new Option("--space <alias>", "space the workflow lives in, e.g. acme/research (heyditto knowledge-graphs lists them); default: personal");
 }
 
 function collect(value: string, prev: string[] = []): string[] {
@@ -188,29 +188,29 @@ export function printPaused(out: { workflow?: string; state?: string; schedule?:
 export const WORKFLOW_TOML_HELP = `
 Workflow file (.ditto/workflows/<slug>.toml; snake_case, unknown keys fail):
   managed = true                  # default true; false = skipped by repo apply
-  name = "Feedback triage"        # required, 1-120 chars
-  slug = "feedback-triage"        # default: file basename; ^[a-z0-9][a-z0-9-]{0,62}$
+  name = "Weekly digest"          # required, 1-120 chars
+  slug = "weekly-digest"          # default: file basename; ^[a-z0-9][a-z0-9-]{0,62}$
   description = "..."
-  space = "omniaura/feedback-triager-51e1d2"   # omit for personal; cannot change later
+  # space = "acme/research"       # omit for personal; cannot change later
   enabled = true                  # false = saved but paused
 
   [schedule]                      # omit the table for manual-only
-  cron = "0 * * * *"              # required in [schedule]
+  cron = "0 9 * * 1"              # required in [schedule]
   timezone = "UTC"
 
   [[steps]]                       # 1-20 steps, run in order
-  key = "triage"                  # ^[a-z0-9_-]{1,40}$, unique
-  name = "Triage pending feedback"
+  key = "digest"                  # ^[a-z0-9_-]{1,40}$, unique
+  name = "Write the digest"
   kind = "agentic"                # agentic (default) | script
-  goal_file = "prompts/feedback-triage.md"   # OR goal = "..." (exactly one; <= 32 KiB)
+  goal_file = "prompts/weekly-digest.md"     # OR goal = "..." (exactly one; <= 32 KiB)
                                   # goal_file is relative to .ditto/ and must stay inside it
   # script = "..."                # kind = "script" only; OR script_file = "workflows/notify.ts"
                                   # script_file: .js sent as is, .ts module with
                                   # export default function main(context) { ... }
                                   # (types stripped; no imports; heyditto workflows types)
   model = "claude-sonnet-5-5"
-  allowed_tools = ["feedback_triage_pending", "feedback_triage_resolve"]
-  auto_approve_tools = ["feedback_triage_resolve"]   # must be a subset of allowed_tools
+  allowed_tools = ["search_memories", "search_web", "notify_me"]   # heyditto workflows types lists yours
+  # auto_approve_tools = ["..."]   # tools that would wait for approval; subset of allowed_tools
   timeout_seconds = 1500
   max_tool_calls = 150
   max_turns = 30
@@ -224,7 +224,7 @@ credential-named keys and token-shaped text in goals and scripts.`;
 export function parseToolNames(value: string | undefined): string[] | undefined {
   if (value === undefined) return undefined;
   const names = value.split(",").map((n) => n.trim()).filter(Boolean);
-  if (names.length === 0) throw new Error("--names must list at least one tool name, e.g. --names feedback_triage_pending,notify_me");
+  if (names.length === 0) throw new Error("--names must list at least one tool name, e.g. --names search_memories,notify_me");
   return names;
 }
 
@@ -250,7 +250,7 @@ export function registerWorkflowCommands(
         await callRendered("list_workflows", options.space ? { space: options.space } : {}, options.output, printWorkflows);
       }),
     `  heyditto workflows
-  heyditto workflows list --space omniaura/feedback-triager-51e1d2 --output json`,
+  heyditto workflows list --space acme/research --output json`,
   );
 
   addExamples(
@@ -262,7 +262,7 @@ export function registerWorkflowCommands(
       .action(async (ref: string, options: WorkflowOptions) => {
         await callRendered("get_workflow", workflowRef(ref, options.space), options.output, printWorkflow);
       }),
-    `  heyditto workflows get "Feedback triage"`,
+    `  heyditto workflows get "Weekly digest"`,
   );
 
   addExamples(
@@ -281,7 +281,7 @@ export function registerWorkflowCommands(
         }
         await callRendered("list_workflow_runs", args, options.output, printWorkflowRuns);
       }),
-    `  heyditto workflows runs "Feedback triage" --limit 10`,
+    `  heyditto workflows runs "Weekly digest" --limit 10`,
   );
 
   addExamples(
@@ -298,7 +298,7 @@ export function registerWorkflowCommands(
         if (inputs) args.inputs = inputs;
         await callRendered("run_workflow", args, options.output, printRunStarted);
       }),
-    `  heyditto workflows run "Feedback triage"
+    `  heyditto workflows run "Weekly digest"
   heyditto workflows run digest --input topic=billing --input days=7`,
   );
 
@@ -312,7 +312,7 @@ export function registerWorkflowCommands(
         .action(async (ref: string, options: WorkflowOptions) => {
           await callRendered("set_workflow_paused", { ...workflowRef(ref, options.space), paused }, options.output, printPaused);
         }),
-      `  heyditto workflows ${verb} "Feedback triage"`,
+      `  heyditto workflows ${verb} "Weekly digest"`,
     );
   }
 
@@ -345,10 +345,10 @@ export function registerWorkflowCommands(
           }
         });
       }),
-    `  heyditto workflows types --space omniaura/feedback-triager-51e1d2 --out .ditto/workflows/ditto-tools.d.ts
-  heyditto workflows types --names feedback_triage_pending,feedback_triage_resolve
+    `  heyditto workflows types --space acme/research --out .ditto/workflows/ditto-tools.d.ts
+  heyditto workflows types --names search_memories,notify_me --out .ditto/workflows/ditto-tools.d.ts
 
-Script steps can be TypeScript: script_file = "workflows/triage.ts" pointing at
+Script steps can be TypeScript: script_file = "workflows/digest.ts" pointing at
 a module whose default export is the step function. Typecheck it with a
 tsconfig that includes the generated file (lib es2022, types [], noEmit).`,
   );
@@ -382,8 +382,8 @@ tsconfig that includes the generated file (lib es2022, types [], noEmit).`,
           if (r.status && r.status !== "planned" && r.status !== "unchanged") process.stdout.write(`${r.status}${r.link ? `: ${r.link}` : ""}\n`);
         });
       }),
-    `  heyditto workflows apply .ditto/workflows/feedback-triage.toml --dry-run
-  heyditto workflows apply .ditto/workflows/feedback-triage.toml
+    `  heyditto workflows apply .ditto/workflows/weekly-digest.toml --dry-run
+  heyditto workflows apply .ditto/workflows/weekly-digest.toml
 ${WORKFLOW_TOML_HELP}`,
   );
 }

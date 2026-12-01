@@ -915,7 +915,7 @@ export function registerReviewCommands(
       .addOption(orgOption())
       .addOption(outputOption())
       .action(cmdReviewRepos),
-    `  heyditto review repos --org omni-aura
+    `  heyditto review repos --org acme
   heyditto review repos --output json`,
   );
   const scoped = (command: Command): Command => command.addOption(orgOption()).addOption(outputOption());
@@ -934,7 +934,7 @@ export function registerReviewCommands(
     .option("--trace <file>", "the coding agent's session (Claude Code or Codex JSONL): its prompt and steps become review input, and its linked issue's written requirements are checked; read only, never deleted")
     .option("--issue <key>", "the Jira issue this change delivers (default: a [KEY-1] tag or tracker link in the trace prompt or context)"))
     .action(cmdReviewLocal),
-    `  heyditto review local --preview\n  heyditto review local --staged --profile quick --org omniaura\n  heyditto review local --base main --context-file .tmp/task.md --output json\n  heyditto review local --base main --trace ~/.claude/projects/<project>/<session>.jsonl --issue DITTO-2434\n\nExit status: 0 approved or no blocking issue, 1 incomplete or failed, ${REQUEST_CHANGES_EXIT} changes requested.`);
+    `  heyditto review local --preview\n  heyditto review local --staged --profile quick --org acme\n  heyditto review local --base main --context-file .tmp/task.md --output json\n  heyditto review local --base main --trace ~/.claude/projects/<project>/<session>.jsonl --issue DITTO-2434\n\nExit status: 0 approved or no blocking issue, 1 incomplete or failed, ${REQUEST_CHANGES_EXIT} changes requested.`);
   scoped(review.command("local-status").description("inspect a pre-PR review run without starting or retrying it")
     .argument("<run-id>", "local review run UUID")
     .option("--gate", "exit 0 only on approve (never, since status cannot verify the working tree), 2 on changes, 1 otherwise")).action(cmdReviewLocalStatus);
@@ -951,7 +951,7 @@ export function registerReviewCommands(
     watched(scoped(review.command("start").description("request a review of the current PR head (uses the repository's budget; re-reviews cost a new attempt)")
       .argument("<repository>", "owner/name").argument("<pr-number>", "open pull request number")
       .option("--watch", "follow the requested run until it finishes"))).action(cmdReviewStart),
-    `  heyditto review start ditto-assistant/console 88 --org omniaura --watch`,
+    `  heyditto review start acme/api 88 --org acme --watch`,
   );
   scoped(review.command("status").description("show run status; JSON includes results and prior attempts")
     .argument("<run-id>", "review run UUID")).action(cmdReviewStatus);
@@ -976,7 +976,7 @@ export function registerReviewCommands(
       .addOption(outputOption())
       .action(cmdReviewAccess),
     `  heyditto review access
-  heyditto review access ditto-assistant/homebrew-tap --open
+  heyditto review access acme/homebrew-tap --open
   heyditto review access acme/api acme/web --wait --output json
   heyditto review access acme/api --all --open`,
   );
@@ -994,7 +994,7 @@ export function registerReviewCommands(
       .addOption(orgOption())
       .addOption(outputOption())
       .action(cmdReviewAdd),
-    `  heyditto review add ditto-assistant/ditto-cli --org omniaura
+    `  heyditto review add acme/api --org acme
   heyditto review add acme/docs --verdicts off
   heyditto review add acme/api --budget-cents 300 --max-minutes 20 --endpoint 44444444-…`,
   );
@@ -1012,9 +1012,9 @@ export function registerReviewCommands(
       .addOption(orgOption())
       .addOption(outputOption())
       .action(cmdReviewSet),
-    `  heyditto review set ditto-assistant/console --max-minutes 20 --org omni-aura
+    `  heyditto review set acme/api --max-minutes 20 --org acme
   heyditto review set acme/api --budget-cents 300 --enabled on
-  heyditto review set acme/api --fast on --org omniaura`,
+  heyditto review set acme/api --fast on --org acme`,
   );
   registerReviewFindingCommands(review, addExamples, outputOption, orgOption);
 }

@@ -1320,8 +1320,8 @@ aliases (\`googledrive\`, \`google-drive\`, \`gmail\`, \`ditto\`).`,
   );
   addExamples(
     refreshCmd,
-    `  heyditto tools refresh sn118_backroom
-  heyditto tools refresh Linear --org omni-aura
+    `  heyditto tools refresh linear
+  heyditto tools refresh Linear --org acme
   heyditto tools refresh --all --json`,
   );
 }

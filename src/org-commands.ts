@@ -730,8 +730,8 @@ running. See \`heyditto approvals\`.`,
       .addOption(orgOption())
       .addOption(outputOption())
       .action(cmdMCPList),
-    `  heyditto mcp --org omni-aura
-  heyditto orgs use omni-aura && heyditto mcp`,
+    `  heyditto mcp --org acme
+  heyditto orgs use acme && heyditto mcp`,
   );
   addExamples(
     mcp
@@ -749,7 +749,7 @@ running. See \`heyditto approvals\`.`,
       .addOption(orgOption())
       .addOption(outputOption())
       .action(cmdMCPAdd),
-    `  heyditto mcp add Linear https://mcp.linear.app/mcp --org omni-aura
+    `  heyditto mcp add Linear https://mcp.linear.app/mcp --org acme
   # "-" reads the secret from stdin, keeping it out of shell history and out of
   # the process table. Prefer it for anything bearer-shaped.
   printf %s "$TOKEN" | heyditto mcp add Internal https://tools.internal/mcp --auth headers --header "Authorization: -"`,
@@ -763,7 +763,7 @@ running. See \`heyditto approvals\`.`,
       .addOption(orgOption())
       .addOption(outputOption())
       .action(cmdMCPConnect),
-    `  heyditto mcp connect Linear --org omni-aura
+    `  heyditto mcp connect Linear --org acme
   heyditto mcp connect Linear --no-browser`,
   );
   mcp
@@ -802,8 +802,8 @@ running. See \`heyditto approvals\`.`,
       .addOption(orgOption())
       .addOption(outputOption())
       .action(cmdMCPRefresh),
-    `  heyditto mcp refresh sn118_backroom
-  heyditto mcp refresh Linear --org omni-aura
+    `  heyditto mcp refresh linear
+  heyditto mcp refresh Linear --org acme
   heyditto mcp refresh --all --personal --json`,
   );
   addExamples(
@@ -846,7 +846,7 @@ sandboxed script that made the call.`,
       .addOption(outputOption())
       .action(cmdApprovals),
     `  heyditto approvals
-  heyditto approvals --org omni-aura
+  heyditto approvals --org acme
   heyditto approvals --endpoint 0f1e2d3c-... --output json`,
   );
   addExamples(
@@ -860,7 +860,7 @@ sandboxed script that made the call.`,
       .addOption(outputOption())
       .action(cmdApprovalAllow),
     `  heyditto approvals allow 6f0c...
-  heyditto approvals allow --request req-1 --org omni-aura`,
+  heyditto approvals allow --request req-1 --org acme`,
   );
   approvals
     .command("deny")

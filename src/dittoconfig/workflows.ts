@@ -94,7 +94,7 @@ export async function parseWorkflowFile(file: string, dittoDir: string | undefin
   }
   if (typeof decl.name !== "string" || !decl.name.trim() || [...decl.name].length > 120) fail("name", "required, 1-120 characters");
   if (decl.description !== undefined && typeof decl.description !== "string") fail("description", "must be a string");
-  if (decl.space !== undefined && (typeof decl.space !== "string" || !decl.space.trim())) fail("space", "must be a space alias or id, e.g. \"omniaura/feedback-triager-51e1d2\"; omit it for personal");
+  if (decl.space !== undefined && (typeof decl.space !== "string" || !decl.space.trim())) fail("space", "must be a space alias or id, e.g. \"acme/research\"; omit it for personal");
   if (decl.enabled !== undefined && typeof decl.enabled !== "boolean") fail("enabled", "must be true or false");
 
   if (decl.schedule !== undefined) {
