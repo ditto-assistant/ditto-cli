@@ -14,6 +14,7 @@ import path from "node:path";
 import { parse as parseToml } from "smol-toml";
 import { DittoConfigError, checkSecretLiterals } from "./load.js";
 import { resolveDittoFile } from "./paths.js";
+import { compileTsStepScript } from "./workflow-script.js";
 import { DITTO_DIR, type Source, WORKFLOWS_DIR, type WorkflowDecl, type WorkflowStepDecl } from "./types.js";
 
 export const WORKFLOW_SLUG_RE = /^[a-z0-9][a-z0-9-]{0,62}$/;
@@ -25,7 +26,7 @@ const MAX_GOAL_BYTES = 32 * 1024;
 const WORKFLOW_KEYS = new Set(["managed", "name", "slug", "description", "space", "enabled", "schedule", "steps"]);
 const SCHEDULE_KEYS = new Set(["cron", "timezone", "manual"]);
 const STEP_KEYS = new Set([
-  "key", "name", "kind", "goal", "goal_file", "script", "model", "allowed_tools", "auto_approve_tools",
+  "key", "name", "kind", "goal", "goal_file", "script", "script_file", "model", "allowed_tools", "auto_approve_tools",
   "timeout_seconds", "max_tool_calls", "max_turns", "budget_millicents",
 ]);
 const STEP_INT_KEYS = ["timeout_seconds", "max_tool_calls", "max_turns", "budget_millicents"] as const;
@@ -134,15 +135,24 @@ export async function parseWorkflowFile(file: string, dittoDir: string | undefin
     if (kind === "agentic") {
       if ((step.goal === undefined) === (step.goal_file === undefined)) fail(sf, "set exactly one of goal or goal_file");
       if (step.script !== undefined) fail(`${sf}.script`, "only for kind = \"script\"");
+      if (step.script_file !== undefined) fail(`${sf}.script_file`, "only for kind = \"script\"");
       if (step.goal !== undefined && (typeof step.goal !== "string" || !step.goal.trim())) fail(`${sf}.goal`, "must be non-empty text");
       if (step.goal_file !== undefined && (typeof step.goal_file !== "string" || !step.goal_file)) fail(`${sf}.goal_file`, "must be a path relative to .ditto/");
       const goal = step.goal ?? (await readGoalFile(file, dittoDir, sf, step.goal_file as string));
       if (Buffer.byteLength(goal, "utf8") > MAX_GOAL_BYTES) fail(`${sf}.goal${step.goal === undefined ? "_file" : ""}`, `goal is ${Buffer.byteLength(goal, "utf8")} bytes; the limit is ${MAX_GOAL_BYTES}`);
       checkSecretText(file, `${sf}.${step.goal === undefined ? "goal_file" : "goal"}`, goal);
     } else {
-      if (typeof step.script !== "string" || !step.script.trim()) fail(`${sf}.script`, "required for kind = \"script\"");
-      if (step.goal !== undefined || step.goal_file !== undefined) fail(sf, "a script step takes script, not goal or goal_file");
-      checkSecretText(file, `${sf}.script`, step.script as string);
+      if (step.goal !== undefined || step.goal_file !== undefined) fail(sf, "a script step takes script or script_file, not goal or goal_file");
+      if (step.script !== undefined && step.script_file !== undefined) fail(sf, "set exactly one of script or script_file");
+      if (step.script_file !== undefined) {
+        if (typeof step.script_file !== "string" || !step.script_file) fail(`${sf}.script_file`, "must be a path relative to .ditto/");
+        // Read and compiled here so validate catches a bad file; the apply args
+        // read it again, and readScriptFile scans every read for credentials.
+        await readScriptFile(file, dittoDir, sf, step.script_file as string);
+      } else {
+        if (typeof step.script !== "string" || !step.script.trim()) fail(`${sf}.script`, "required for kind = \"script\" (or script_file)");
+        checkSecretText(file, `${sf}.script`, step.script as string);
+      }
     }
     if (step.model !== undefined && (typeof step.model !== "string" || !step.model.trim())) fail(`${sf}.model`, "must be a model id");
     for (const list of ["allowed_tools", "auto_approve_tools"] as const) {
@@ -179,8 +189,34 @@ function checkSecretText(file: string, field: string, text: string): void {
 }
 
 async function readGoalFile(file: string, dittoDir: string | undefined, sf: string, rel: string): Promise<string> {
-  const field = `${sf}.goal_file`;
-  if (!dittoDir) throw new DittoConfigError("goal_file needs the workflow to live under a .ditto/ directory; use goal = \"...\" instead", file, field);
+  return readDittoText(file, dittoDir, `${sf}.goal_file`, rel, "goal_file needs the workflow to live under a .ditto/ directory; use goal = \"...\" instead");
+}
+
+/** Script file extensions: `.js` is sent as is, `.ts` is compiled by compileTsStepScript. */
+export const SCRIPT_FILE_EXTENSIONS = [".js", ".ts"] as const;
+
+/**
+ * Reads a step's `script_file` and returns the script body to send: a `.js`
+ * file unchanged, a `.ts` module compiled from its default export.
+ */
+async function readScriptFile(file: string, dittoDir: string | undefined, sf: string, rel: string): Promise<string> {
+  const field = `${sf}.script_file`;
+  const ext = path.extname(rel).toLowerCase();
+  if (!(SCRIPT_FILE_EXTENSIONS as readonly string[]).includes(ext)) throw new DittoConfigError(`must be a .js or .ts file: ${rel}`, file, field);
+  const source = await readDittoText(file, dittoDir, field, rel, "script_file needs the workflow to live under a .ditto/ directory; use script = \"...\" instead");
+  // The raw source, before type stripping could erase a literal in a type.
+  checkSecretText(file, field, source);
+  if (ext === ".js") {
+    if (!source.trim()) throw new DittoConfigError(`is empty: ${rel}`, file, field);
+    return source;
+  }
+  const r = compileTsStepScript(source);
+  if ("problem" in r) throw new DittoConfigError(`${rel}: ${r.problem}`, file, field);
+  return r.script;
+}
+
+async function readDittoText(file: string, dittoDir: string | undefined, field: string, rel: string, noDitto: string): Promise<string> {
+  if (!dittoDir) throw new DittoConfigError(noDitto, file, field);
   const r = await resolveDittoFile(dittoDir, dittoDir, rel);
   if ("problem" in r) {
     switch (r.problem.kind) {
@@ -215,7 +251,7 @@ export async function workflowApplyArgs(decl: WorkflowDecl, file: string, dittoD
     const kind = s.kind ?? "agentic";
     const step: Record<string, unknown> = { key: s.key, name: s.name, kind };
     if (kind === "agentic") step.goal = s.goal ?? (await readGoalFile(file, dittoDir, `steps[${s.key}]`, s.goal_file as string));
-    else step.script = s.script;
+    else step.script = s.script ?? (await readScriptFile(file, dittoDir, `steps[${s.key}]`, s.script_file as string));
     if (s.model !== undefined) step.model = s.model;
     if (s.allowed_tools !== undefined) step.allowed_tools = [...s.allowed_tools];
     if (s.auto_approve_tools !== undefined) step.auto_approve_tools = [...s.auto_approve_tools];

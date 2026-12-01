@@ -4,11 +4,13 @@
  * set_workflow_paused, apply_workflow). The capability lives in the MCP tool;
  * this file only maps flags to arguments and renders results as text.
  */
+import { mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { type Command, Option } from "commander";
 import { printTable } from "./commands.js";
 import { DittoConfigError } from "./dittoconfig/load.js";
 import { type WorkflowApplyResult, enclosingDittoDir, formatWorkflowPlan, parseWorkflowFile, workflowApplyArgs } from "./dittoconfig/workflows.js";
+import { type WorkflowToolsResult, generateWorkflowTypes } from "./workflow-types.js";
 
 /** callToolRendered from cli.ts with the --output value still unparsed. */
 export type CallRendered = <T>(name: string, args: Record<string, unknown>, output: string | undefined, render: (out: T) => number | void) => Promise<void>;
@@ -202,7 +204,10 @@ Workflow file (.ditto/workflows/<slug>.toml; snake_case, unknown keys fail):
   kind = "agentic"                # agentic (default) | script
   goal_file = "prompts/feedback-triage.md"   # OR goal = "..." (exactly one; <= 32 KiB)
                                   # goal_file is relative to .ditto/ and must stay inside it
-  # script = "..."                # kind = "script" only
+  # script = "..."                # kind = "script" only; OR script_file = "workflows/notify.ts"
+                                  # script_file: .js sent as is, .ts module with
+                                  # export default function main(context) { ... }
+                                  # (types stripped; no imports; heyditto workflows types)
   model = "claude-sonnet-5-5"
   allowed_tools = ["feedback_triage_pending", "feedback_triage_resolve"]
   auto_approve_tools = ["feedback_triage_resolve"]   # must be a subset of allowed_tools
@@ -215,7 +220,15 @@ auto_approve_tools in a reviewed definition is the consent for unattended
 runs. Credentials never belong in a workflow file: validation refuses
 credential-named keys and token-shaped text in goals and scripts.`;
 
-/** Registers `heyditto workflows list|get|runs|run|pause|resume|apply`. */
+/** --names a,b,c as a list (trimmed, empty entries dropped). */
+export function parseToolNames(value: string | undefined): string[] | undefined {
+  if (value === undefined) return undefined;
+  const names = value.split(",").map((n) => n.trim()).filter(Boolean);
+  if (names.length === 0) throw new Error("--names must list at least one tool name, e.g. --names feedback_triage_pending,notify_me");
+  return names;
+}
+
+/** Registers `heyditto workflows list|get|runs|run|pause|resume|apply|types`. */
 export function registerWorkflowCommands(
   program: Command,
   addExamples: (c: Command, ex: string) => Command,
@@ -302,6 +315,43 @@ export function registerWorkflowCommands(
       `  heyditto workflows ${verb} "Feedback triage"`,
     );
   }
+
+  addExamples(
+    workflows
+      .command("types")
+      .description("generate TypeScript declarations (.d.ts) of the tools a workflow script step can call")
+      .addOption(spaceOption())
+      .option("--out <file>", "write the declarations to this file (default: stdout)")
+      .option("--names <a,b>", "only these tools (comma-separated); default: every tool available to workflows")
+      .action(async (options: WorkflowOptions & { out?: string; names?: string }) => {
+        const args: Record<string, unknown> = {};
+        if (options.space) args.space = options.space;
+        const names = parseToolNames(options.names);
+        if (names) args.names = names;
+        await callRendered<WorkflowToolsResult>("list_workflow_tools", args, undefined, (r) => {
+          // Refuse before writing: a failed run must not overwrite a good --out file.
+          if (r.unknown?.length) {
+            process.stderr.write(`error: unknown tool(s): ${r.unknown.join(", ")}\n`);
+            return 1;
+          }
+          const tools = Array.isArray(r.tools) ? r.tools : [];
+          const dts = generateWorkflowTypes(tools, { space: options.space });
+          if (options.out) {
+            mkdirSync(path.dirname(path.resolve(options.out)), { recursive: true });
+            writeFileSync(options.out, dts);
+            process.stderr.write(`wrote ${tools.length} tool declaration(s) to ${options.out}\n`);
+          } else {
+            process.stdout.write(dts);
+          }
+        });
+      }),
+    `  heyditto workflows types --space omniaura/feedback-triager-51e1d2 --out .ditto/workflows/ditto-tools.d.ts
+  heyditto workflows types --names feedback_triage_pending,feedback_triage_resolve
+
+Script steps can be TypeScript: script_file = "workflows/triage.ts" pointing at
+a module whose default export is the step function. Typecheck it with a
+tsconfig that includes the generated file (lib es2022, types [], noEmit).`,
+  );
 
   addExamples(
     workflows

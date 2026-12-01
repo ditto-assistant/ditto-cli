@@ -96,6 +96,7 @@ heyditto workflows [list] [--space <alias>]              # NAME, SCHEDULE, STATE
 heyditto workflows get|runs|pause|resume <id|name> [--space <alias>]
 heyditto workflows run <id|name> [--input k=v ...] [--inputs-json '{"k":"v"}']
 heyditto workflows apply .ditto/workflows/<slug>.toml [--dry-run]
+heyditto workflows types [--space <alias>] [--names a,b] [--out <file>]   # .d.ts for script steps
 heyditto repo apply [--dry-run] [--json]                 # endpoints, then every workflow
 ```
 
@@ -128,6 +129,67 @@ max_turns = 30
 ```
 
 Unknown keys fail. `goal_file` is relative to `.ditto/` and must resolve (symlinks included) inside it; its contents are sent as the step's `goal`. `auto_approve_tools` in the reviewed file is the consent for unattended runs. Credential-named keys and token-shaped text in goals and scripts are refused.
+
+#### TypeScript script steps (`script_file`)
+
+A `kind = "script"` step runs synchronous JavaScript in Ditto's sandbox: tools are methods on the global `tools` (alias `mcp`), the step's input is the global `context`, and a top-level `return` sets the step's output. Instead of an inline `script = "..."`, a step can name a file with `script_file` (exactly one of the two). It resolves like `goal_file`: relative to `.ditto/`, and it must stay inside it.
+
+- A `.js` file is sent as `script` unchanged.
+- A `.ts` file is a module whose **default export is the step function**. `heyditto` erases the types with Node's built-in `stripTypeScriptTypes` and turns the default export into the step body. Type-only imports and exports (`import type`, `export type`, interfaces) are fine. A runtime `import`, any other `export`, a missing default export, an `async` step function, and TypeScript that needs code generation (`enum`, `namespace`, parameter properties) are validation errors. Types are replaced by whitespace, so a runtime error's line number points into the `.ts` file.
+
+```toml
+[[steps]]
+key = "count"
+name = "Count pending feedback"
+kind = "script"
+script_file = "workflows/count-pending.ts"
+allowed_tools = ["feedback_triage_pending"]
+```
+
+```ts
+// .ditto/workflows/count-pending.ts
+interface Ctx { limit?: number }
+
+export default function main(context: Ctx): { pending: number } {
+  const r = tools.feedback_triage_pending({ limit: context.limit ?? 5 });
+  console.log("pending", r.count);
+  return { pending: r.count };
+}
+```
+
+is sent as (spaces where the types were; the comment and the now-blank `interface` line stay too):
+
+```js
+function main(context     )                      {
+  const r = tools.feedback_triage_pending({ limit: context.limit ?? 5 });
+  console.log("pending", r.count);
+  return { pending: r.count };
+}
+const __step = main;
+return __step(context);
+```
+
+`heyditto workflows types` generates declarations for the tools those globals expose from the `list_workflow_tools` MCP tool: `declare const tools: DittoWorkflowTools` and `mcp`, one typed method per tool (JSON Schema parameters mapped to TypeScript, with the description, `@returns` and an approval note), a generic `tools.call(name, args)`, and `console.log`. `context` is not declared globally; type it as the step function's parameter. `--names` limits the output to some tools (an unknown name exits 1), `--space` lists the tools a space's workflows can use, and `--out` writes the file instead of stdout. The output has no timestamp, so regenerating it is diff-free. Typecheck the steps with a tsconfig that includes the generated file and leaves out DOM and Node types:
+
+```bash
+heyditto workflows types --space omniaura/feedback-triager-51e1d2 --out .ditto/workflows/ditto-tools.d.ts
+npx tsc -p .ditto/workflows
+```
+
+```jsonc
+// .ditto/workflows/tsconfig.json
+{
+  "compilerOptions": {
+    "noEmit": true,
+    "strict": true,
+    "target": "es2022",
+    "module": "es2022",
+    "lib": ["es2022"],
+    "types": []
+  },
+  "include": ["./**/*.ts", "./ditto-tools.d.ts"]
+}
+```
 
 ### Ditto Review (`review`)
 
