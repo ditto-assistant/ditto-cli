@@ -580,7 +580,7 @@ function main(context     )      {
   return { resolved: double(r.count) };
 }
 const __step = main;
-return __step(context);
+return __step(typeof context === 'undefined' ? undefined : context);
 `;
 
 const scriptWorkflow = (step) => `name = "Scripted"\n[[steps]]\nkey = "s"\nname = "Script step"\nkind = "script"\n${step}\n`;
@@ -628,10 +628,10 @@ test("script_file .ts is stripped and its default export becomes the step body",
 test("a .ts default export may be an arrow function or an anonymous function", async () => {
   const { compileTsStepScript } = await import(path.join(root, "dist/dittoconfig/workflow-script.js"));
   const arrow = compileTsStepScript("export default (context: { a: number }): number => tools.add({ a: context.a });\n");
-  assert.equal(arrow.script, "const __step = (context: { a: number }): number => tools.add({ a: context.a });\n".replace(": { a: number }", " ".repeat(15)).replace("): number", ")        ") + ";\nreturn __step(context);\n");
+  assert.equal(arrow.script, "const __step = (context: { a: number }): number => tools.add({ a: context.a });\n".replace(": { a: number }", " ".repeat(15)).replace("): number", ")        ") + ";\nreturn __step(typeof context === 'undefined' ? undefined : context);\n");
   assert.equal(runStep(arrow.script, { a: 2 }, { add: ({ a }) => a + 1 }).out, 3);
   const anon = compileTsStepScript("export default function (context: number) {\n  return context * 10;\n}\n");
-  assert.equal(anon.script, "function __step(context        ) {\n  return context * 10;\n}\nreturn __step(context);\n");
+  assert.equal(anon.script, "function __step(context        ) {\n  return context * 10;\n}\nreturn __step(typeof context === 'undefined' ? undefined : context);\n");
   assert.equal(runStep(anon.script, 4, {}).out, 40);
 });
 
@@ -916,4 +916,14 @@ test("workflows types with an unknown name fails without overwriting --out", asy
   } finally {
     stub.close();
   }
+});
+
+test("a .ts first step runs without a context binding", async () => {
+  // The executor binds `context` only for a step with input; the first step of
+  // a run has none, so the compiled script must not reference it bare.
+  const { compileTsStepScript } = await import("../dist/dittoconfig/workflow-script.js");
+  const res = compileTsStepScript("export default function fetchPending() {\n  return tools.feedback_triage_pending({ limit: 3 });\n}\n");
+  assert.ok("script" in res, JSON.stringify(res));
+  const fn = new Function("tools", "mcp", "console", res.script);
+  assert.deepEqual(fn({ feedback_triage_pending: (a) => ({ count: a.limit }) }, undefined, console), { count: 3 });
 });
