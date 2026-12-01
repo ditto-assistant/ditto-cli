@@ -12,7 +12,11 @@
  *
  *   function main(context    )      { ... }
  *   const __step = main;
- *   return __step(context);
+ *   return __step(typeof context === 'undefined' ? undefined : context);
+ *
+ * The executor binds `context` only when a step has input; the first step of a
+ * run has none, so the call reads it through `typeof` and passes `undefined`
+ * there instead of throwing a ReferenceError.
  *
  * Types are erased with Node's built-in `stripTypeScriptTypes`, which replaces
  * them with whitespace, so line and column numbers in a runtime error still
@@ -87,15 +91,15 @@ export function compileTsStepScript(source: string): { script: string } | { prob
   if (fn && fn[2]) {
     // A named declaration stays a hoisted declaration.
     body = `${head}${m[1]}${rest}`;
-    trailer = fn[2] === "__step" ? "return __step(context);" : `const __step = ${fn[2]};\nreturn __step(context);`;
+    trailer = fn[2] === "__step" ? "return __step(typeof context === 'undefined' ? undefined : context);" : `const __step = ${fn[2]};\nreturn __step(typeof context === 'undefined' ? undefined : context);`;
   } else if (fn) {
     // `export default function (…)`: name it so it stays a declaration.
     body = `${head}${m[1]}function __step${rest.slice(fn[0].length)}`;
-    trailer = "return __step(context);";
+    trailer = "return __step(typeof context === 'undefined' ? undefined : context);";
   } else {
     // `export default (context) => …` or any other expression.
     body = `${head}${m[1]}const __step = ${rest}`;
-    trailer = ";\nreturn __step(context);";
+    trailer = ";\nreturn __step(typeof context === 'undefined' ? undefined : context);";
   }
   const script = `${body.replace(/\s*$/, "")}\n${trailer}\n`;
 
