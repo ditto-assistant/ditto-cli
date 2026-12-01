@@ -802,7 +802,7 @@ running. See \`heyditto approvals\`.`,
       .addOption(orgOption())
       .addOption(outputOption())
       .action(cmdMCPRefresh),
-    `  heyditto mcp refresh sn118_backroom
+    `  heyditto mcp refresh linear
   heyditto mcp refresh Linear --org acme
   heyditto mcp refresh --all --personal --json`,
   );
