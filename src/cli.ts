@@ -1466,7 +1466,7 @@ your own workspace or an app workspace.`,
         await callToolRendered("list_agents", agentChatArgs(options), parseOutputFormat(options.output), printAgents);
       }),
     `  heyditto agents
-  heyditto agents --space omniaura/feedback-triager --output json`,
+  heyditto agents --space acme/research --output json`,
   );
   addExamples(
     agents
@@ -1495,7 +1495,7 @@ your own workspace or an app workspace.`,
         await callToolRendered<AgentMessageResult>("send_message_to_agent", args, parseOutputFormat(options.output), printAgentMessage);
       }),
     `  heyditto agents send "what should I work on today?"
-  heyditto agents send --space omniaura/feedback-triager --wait 300 "which GitHub issue has the most reporters?"`,
+  heyditto agents send --space acme/research --wait 300 "what changed this week?"`,
   );
   addExamples(
     agents

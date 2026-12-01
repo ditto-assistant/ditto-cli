@@ -450,6 +450,16 @@ test("workflows --help documents the TOML schema", async () => {
   assert.match(r.stdout, /goal_file/);
 });
 
+test("workflow help examples use only tools and spaces any account has", async () => {
+  // Public users copy --help examples; our own org's private tools and space
+  // would answer "unknown tool" or "permission denied" for everyone else.
+  for (const argv of [["workflows", "--help"], ["workflows", "apply", "--help"], ["workflows", "types", "--help"], ["workflows", "list", "--help"], ["agents", "--help"], ["agents", "send", "--help"]]) {
+    const r = await run(argv, "http://127.0.0.1:9", os.tmpdir());
+    assert.equal(r.status, 0, `${argv.join(" ")}: ${r.stderr}`);
+    assert.doesNotMatch(r.stdout, /feedback.triag|omniaura\//, argv.join(" "));
+  }
+});
+
 test("a workflow named like an id prefix is looked up by name; only a UUID is an id", async () => {
   const stub = await startStub({ get_workflow: (args) => ({ recipe_id: "x", name: args.name ?? "by id", state: "active", steps: [] }) });
   try {
