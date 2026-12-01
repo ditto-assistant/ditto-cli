@@ -1220,7 +1220,7 @@ through the gh CLI; the plaintext never reaches your terminal.`,
       .action(cmdEndpointCreate)),
     `  heyditto endpoints create
   heyditto endpoints create --name "Work laptop" --model anthropic/claude-sonnet-5 --default
-  heyditto endpoints create --org omniaura --billing-mode byok --provider-key <uuid>`,
+  heyditto endpoints create --org acme --billing-mode byok --provider-key <uuid>`,
   );
   addExamples(
     endpoints
@@ -1231,7 +1231,7 @@ through the gh CLI; the plaintext never reaches your terminal.`,
       .option("--personal", "move it back to your personal context")
       .addOption(outputOption())
       .action(cmdEndpointMove),
-    `  heyditto endpoints move my-endpoint --org omniaura
+    `  heyditto endpoints move my-endpoint --org acme
   heyditto endpoints move my-endpoint --personal`,
   );
   endpoints

@@ -104,24 +104,24 @@ Each command is a thin front end over a Ditto MCP tool (`list_workflows`, `get_w
 
 ```toml
 managed = true                      # default true; false = skipped by repo apply
-name = "Feedback triage"            # required, 1-120 chars
-slug = "feedback-triage"            # default: file basename; ^[a-z0-9][a-z0-9-]{0,62}$
-description = "Hourly triage of new feedback"
-space = "omniaura/feedback-triager-51e1d2"   # omit for personal; a workflow cannot move spaces
+name = "Weekly digest"              # required, 1-120 chars
+slug = "weekly-digest"              # default: file basename; ^[a-z0-9][a-z0-9-]{0,62}$
+description = "Monday-morning digest of last week"
+# space = "acme/research"          # omit for personal; a workflow cannot move spaces
 enabled = true                      # false = saved but paused
 
 [schedule]                          # omit the table for a manual-only workflow
-cron = "0 * * * *"                  # required when [schedule] is present
+cron = "0 9 * * 1"                  # required when [schedule] is present
 timezone = "UTC"
 
 [[steps]]                           # 1-20 steps, run in order
-key = "triage"                      # ^[a-z0-9_-]{1,40}$, unique
-name = "Triage pending feedback"
+key = "digest"                      # ^[a-z0-9_-]{1,40}$, unique
+name = "Write the digest"
 kind = "agentic"                    # agentic (default) | script (takes script = "...")
-goal_file = "prompts/feedback-triage.md"   # OR goal = "..."; exactly one, <= 32 KiB
+goal_file = "prompts/weekly-digest.md"     # OR goal = "..."; exactly one, <= 32 KiB
 model = "claude-sonnet-5-5"
-allowed_tools = ["feedback_triage_pending", "feedback_triage_resolve"]
-auto_approve_tools = ["feedback_triage_resolve"]   # must be a subset of allowed_tools
+allowed_tools = ["search_memories", "search_web", "notify_me"]   # `heyditto workflows types` lists yours
+# auto_approve_tools = ["..."]     # tools that would wait for approval; a subset of allowed_tools
 timeout_seconds = 1500
 max_tool_calls = 150
 max_turns = 30
@@ -139,40 +139,40 @@ A `kind = "script"` step runs synchronous JavaScript in Ditto's sandbox: tools a
 
 ```toml
 [[steps]]
-key = "count"
-name = "Count pending feedback"
+key = "recall"
+name = "Recall last week"
 kind = "script"
-script_file = "workflows/count-pending.ts"
-allowed_tools = ["feedback_triage_pending"]
+script_file = "workflows/recall-week.ts"
+allowed_tools = ["search_memories"]
 ```
 
 ```ts
-// .ditto/workflows/count-pending.ts
-interface Ctx { limit?: number }
+// .ditto/workflows/recall-week.ts
+interface Ctx { since?: string }
 
-export default function main(context: Ctx): { pending: number } {
-  const r = tools.feedback_triage_pending({ limit: context.limit ?? 5 });
-  console.log("pending", r.count);
-  return { pending: r.count };
+export default function main(context: Ctx) {
+  const r = tools.search_memories({ queries: ["what I worked on"], since: context?.since ?? "7 days ago" });
+  console.log("recalled");
+  return { memories: r };
 }
 ```
 
 is sent as (spaces where the types were; the comment and the now-blank `interface` line stay too):
 
 ```js
-function main(context     )                      {
-  const r = tools.feedback_triage_pending({ limit: context.limit ?? 5 });
-  console.log("pending", r.count);
-  return { pending: r.count };
+function main(context     ) {
+  const r = tools.search_memories({ queries: ["what I worked on"], since: context?.since ?? "7 days ago" });
+  console.log("recalled");
+  return { memories: r };
 }
 const __step = main;
-return __step(context);
+return __step(typeof context === 'undefined' ? undefined : context);
 ```
 
 `heyditto workflows types` generates declarations for the tools those globals expose from the `list_workflow_tools` MCP tool: `declare const tools: DittoWorkflowTools` and `mcp`, one typed method per tool (JSON Schema parameters mapped to TypeScript, with the description, `@returns` and an approval note), a generic `tools.call(name, args)`, and `console.log`. `context` is not declared globally; type it as the step function's parameter. `--names` limits the output to some tools (an unknown name exits 1), `--space` lists the tools a space's workflows can use, and `--out` writes the file instead of stdout. The output has no timestamp, so regenerating it is diff-free. Typecheck the steps with a tsconfig that includes the generated file and leaves out DOM and Node types:
 
 ```bash
-heyditto workflows types --space omniaura/feedback-triager-51e1d2 --out .ditto/workflows/ditto-tools.d.ts
+heyditto workflows types --names search_memories,search_web,notify_me --out .ditto/workflows/ditto-tools.d.ts
 npx tsc -p .ditto/workflows
 ```
 
@@ -197,10 +197,10 @@ npx tsc -p .ditto/workflows
 
 ```bash
 heyditto review local --preview                                    # offline: changedPaths, byte/file counts, digest
-heyditto review local --base origin/main --profile standard --org omniaura --gate --output json
-heyditto review local --staged --profile quick --org omniaura
-heyditto review local-status <run-id> --org omniaura
-heyditto review local-cancel <run-id> --org omniaura
+heyditto review local --base origin/main --profile standard --org acme --gate --output json
+heyditto review local --staged --profile quick --org acme
+heyditto review local-status <run-id> --org acme
+heyditto review local-cancel <run-id> --org acme
 ```
 
 - Snapshots are bounded to 16 MiB decoded source / 4,096 files per tree, post nothing to GitHub, and never mutate git state.
@@ -214,12 +214,12 @@ heyditto review local-cancel <run-id> --org omniaura
 #### Hosted PR review management
 
 ```bash
-heyditto review repos --org omniaura
-heyditto review pulls owner/repo --org omniaura
-heyditto review start owner/repo <pr> --org omniaura --watch
-heyditto review runs owner/repo --org omniaura --output json
-heyditto review status|watch|retry|cancel <run-id> --org omniaura
-heyditto review set owner/repo --max-minutes 20 --skip-rules-file rules.json --org omniaura
+heyditto review repos --org acme
+heyditto review pulls owner/repo --org acme
+heyditto review start owner/repo <pr> --org acme --watch
+heyditto review runs owner/repo --org acme --output json
+heyditto review status|watch|retry|cancel <run-id> --org acme
+heyditto review set owner/repo --max-minutes 20 --skip-rules-file rules.json --org acme
 ```
 
 ### Tools, Apps, Teleport, Storage & Feedback
