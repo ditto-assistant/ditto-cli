@@ -915,7 +915,7 @@ export function registerReviewCommands(
       .addOption(orgOption())
       .addOption(outputOption())
       .action(cmdReviewRepos),
-    `  heyditto review repos --org omni-aura
+    `  heyditto review repos --org acme
   heyditto review repos --output json`,
   );
   const scoped = (command: Command): Command => command.addOption(orgOption()).addOption(outputOption());
