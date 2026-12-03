@@ -137,13 +137,19 @@ export interface HotkeyLoginOptions {
   bind?: boolean;
   coldkey?: string;
   acceptTerms?: boolean;
+  allowUntrustedOrigin?: boolean;
 }
 
 /** `<wallet>/<hotkey>` (or a bare hotkey name in the default wallet) to the saved reference. */
 export function hotkeyReference(o: HotkeyLoginOptions, env: NodeJS.ProcessEnv = process.env): { stored: Omit<StoredHotkey, "address" | "scheme">; options: HotkeyOptions } {
   const sources = [o.hotkey !== undefined, o.hotkeyFile !== undefined, Boolean(o.hotkeyEnv)].filter(Boolean).length;
   if (sources !== 1) throw new Error("pass exactly one of --hotkey <wallet>/<hotkey>, --hotkey-file <path> or --hotkey-env");
-  const extra = { ...(o.services ? { servicesUrl: o.services } : {}), ...(o.receiver ? { receiver: o.receiver } : {}) };
+  if (o.allowUntrustedOrigin && !o.services) throw new Error("--allow-untrusted-origin goes with --services <url>, the host you run");
+  const extra = {
+    ...(o.services ? { servicesUrl: o.services } : {}),
+    ...(o.services && o.allowUntrustedOrigin ? { allowUntrustedOrigin: true } : {}),
+    ...(o.receiver ? { receiver: o.receiver } : {}),
+  };
   if (o.hotkeyFile !== undefined) {
     const file = path.resolve(o.hotkeyFile.replace(/^~(?=$|[\\/])/, os.homedir()));
     return { stored: { source: "file", hotkeyFile: file, ...extra }, options: { hotkeyFile: file } };
@@ -172,14 +178,14 @@ function describeAccount(a: HotkeyAccount, self: string): string {
 }
 
 export async function cmdHotkeyLogin(o: HotkeyLoginOptions, io: PromptIO = processIO(), env: NodeJS.ProcessEnv = process.env): Promise<void> {
-  if (o.bind === false && o.coldkey) throw new Error("--coldkey names the coldkey to bind to; drop --no-bind");
+  if (o.coldkey && o.bind !== true) throw new Error("--coldkey names the coldkey to bind to and goes with --bind");
   const ref = hotkeyReference(o, env);
   const { loadHotkey, isAddress, normalizeAddress } = await import("./hotkey.js");
   if (o.coldkey && !isAddress(o.coldkey)) throw new Error("--coldkey must be an SS58 address");
   const key = await loadHotkey(ref.options, true, env);
   const stored: StoredHotkey = { ...ref.stored, address: key.address, scheme: key.scheme };
   const { discover } = await import("./client.js");
-  const discovery = await discover({ servicesUrl: stored.servicesUrl, receiver: stored.receiver }, env);
+  const discovery = await discover({ servicesUrl: stored.servicesUrl, receiver: stored.receiver, allowUntrustedOrigin: stored.allowUntrustedOrigin }, env);
   const api = new HotkeyAccountAPI({ discovery, signer: key.signer!, hotkeyName: key.btcliName?.hotkey ?? key.address });
 
   let account: HotkeyAccount | undefined;
@@ -228,6 +234,11 @@ export async function cmdHotkeyLogin(o: HotkeyLoginOptions, io: PromptIO = proce
 // ---------------------------------------------------------------------------
 // login --approve, login-link, claim-link, logout --all-sessions
 
+/** A requester-chosen field on one line, so it cannot draw fake lines above the prompt. */
+function oneLine(value: unknown, max: number): string {
+  return terminalSafe(value, max).replace(/\s+/g, " ").trim() || "unknown";
+}
+
 function when(iso: string | null | undefined): string {
   if (!iso) return "unknown";
   const t = Date.parse(iso);
@@ -249,8 +260,8 @@ export async function cmdApproveLoginCode(rawCode: string, o: { yes?: boolean; e
     "A browser asked to sign in to this Ditto account:",
     `  Code:      ${terminalSafe(info.code ?? code, 20)}`,
     `  Started:   ${when(info.createdAt)}`,
-    `  Browser:   ${terminalSafe(info.userAgent, 300) || "unknown"}`,
-    `  Location:  ${terminalSafe(info.approxLocation, 200) || "unknown"}`,
+    `  Browser:   ${oneLine(info.userAgent, 300)}`,
+    `  Location:  ${oneLine(info.approxLocation, 200)}`,
     `  Expires:   ${when(info.expiresAt)}`,
     "Approve only a code you started yourself and can see in your own browser right now.",
     "",

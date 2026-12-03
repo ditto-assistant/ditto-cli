@@ -64,7 +64,7 @@ export async function loadStoredHotkey(h: StoredHotkey, needSigner = true, env: 
 export async function storedHotkeyClient(h: StoredHotkey, env: NodeJS.ProcessEnv = process.env): Promise<SignedClient> {
   const key = await loadStoredHotkey(h, true, env);
   const { discover } = await import("./client.js");
-  const discovery = await discover({ servicesUrl: h.servicesUrl, receiver: h.receiver }, env);
+  const discovery = await discover({ servicesUrl: h.servicesUrl, receiver: h.receiver, allowUntrustedOrigin: Boolean(h.servicesUrl && h.allowUntrustedOrigin) }, env);
   return { discovery, signer: key.signer!, hotkeyName: key.btcliName?.hotkey ?? h.hotkey ?? h.address };
 }
 

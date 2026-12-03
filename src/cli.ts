@@ -465,7 +465,7 @@ async function cmdLogin(keyArg: string | undefined, options: LoginOptions): Prom
   parseOutputFormat(options.output); // validate but ignored: login is interactive
 
   const hotkeyFlags = options.hotkey !== undefined || options.hotkeyFile !== undefined || options.hotkeyEnv === true;
-  const hotkeyOnly = options.bind !== undefined || options.coldkey !== undefined || options.acceptTerms || options.walletPath !== undefined || options.services !== undefined || options.receiver !== undefined || options.crypto !== undefined;
+  const hotkeyOnly = options.bind !== undefined || options.coldkey !== undefined || options.acceptTerms || options.walletPath !== undefined || options.services !== undefined || options.receiver !== undefined || options.crypto !== undefined || options.allowUntrustedOrigin === true;
   if (options.approve !== undefined) {
     if (keyArg || hotkeyFlags || hotkeyOnly || options.paste || options.stdin || options.keys) {
       throw new Error("--approve approves a browser code with the login you already have; drop the other login options");
@@ -481,7 +481,7 @@ async function cmdLogin(keyArg: string | undefined, options: LoginOptions): Prom
     await cmdHotkeyLogin(options);
     return;
   }
-  if (hotkeyOnly) throw new Error("--bind, --coldkey, --accept-terms, --wallet-path, --services, --receiver and --crypto go with --hotkey, --hotkey-file or --hotkey-env");
+  if (hotkeyOnly) throw new Error("--bind, --coldkey, --accept-terms, --wallet-path, --services, --receiver, --crypto and --allow-untrusted-origin go with --hotkey, --hotkey-file or --hotkey-env");
 
   let key = keyArg?.trim();
   let viaDevice = false;
@@ -711,7 +711,10 @@ async function cmdLogout(options: CommonOptions & { allSessions?: boolean }): Pr
     try {
       await revokeAllSessions();
     } catch (error) {
-      if ((error as { status?: unknown }).status !== 401) throw error;
+      // Only a refusal of the credential itself: a btauth/1 refusal such as
+      // stale_request or wrong_receiver is fixable and keeps the login.
+      const e = error as { status?: unknown; code?: unknown };
+      if (e.status !== 401 || (typeof e.code === "string" && e.code !== "unauthorized" && e.code !== "hotkey_linked")) throw error;
       process.stderr.write(`warning: browser sessions were not revoked: the saved login is no longer accepted (${error instanceof Error ? error.message : String(error)}). Revoke them from the app or another login.\n`);
     }
   }
@@ -1470,6 +1473,7 @@ your own workspace or an app workspace.`,
     .option("--accept-terms", "accept Ditto's terms without the I agree prompt (recorded as a flag acceptance)")
     .addOption(new Option("--services <url>", "services document URL for a hotkey login").hideHelp())
     .addOption(new Option("--receiver <ss58>", "publisher hotkey to sign for (hotkey login)").hideHelp())
+    .addOption(new Option("--allow-untrusted-origin", "with --services: sign for an API host outside heyditto.ai that you run (saved with this login)").hideHelp())
     .option("--approve <code>", "approve a browser sign-in code (ABCD-EFGH) with the login you already have")
     .option("--yes", "with --approve: skip the confirmation")
     .option("--expires <duration>", "with --approve: how long that browser stays signed in (e.g. 24h, max 7d)")

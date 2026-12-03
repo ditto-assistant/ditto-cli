@@ -84,7 +84,10 @@ async function api<T>(path: string, init: { method?: string; body?: unknown; aut
   } catch (error) {
     if (error instanceof ApiError) {
       const code = codeFromBody(error.body);
-      throw new AccountHTTPError(`${error.message}${accountErrorHint(code)}`, error.status, code, init.auth === false);
+      const unknownRoute = error.status === 401 && code === "unauthorized" && init.auth !== false
+        ? " If your key works for other commands (`heyditto status`), this Ditto server may not offer this feature yet."
+        : "";
+      throw new AccountHTTPError(`${error.message}${accountErrorHint(code)}${unknownRoute}`, error.status, code, init.auth === false);
     }
     throw error;
   }
@@ -133,10 +136,12 @@ export class HotkeyAccountAPI implements AccountAPI {
       const code = codeFromBody(text);
       throw new AccountHTTPError(`GET /v1/gamma/terms: HTTP ${res.status}${code ? ` ${code}` : ""}.${accountErrorHint(code)}`, res.status, code, true);
     }
-    return JSON.parse(text) as TermsDocument;
+    try { return JSON.parse(text) as TermsDocument; } catch {
+      throw new AccountHTTPError("GET /v1/gamma/terms: the server answered with something other than JSON", res.status, undefined, true);
+    }
   }
 
-  async termsStatus(): Promise<TermsStatus> { return (await this.account()).terms; }
+  async termsStatus(): Promise<TermsStatus> { return (await this.account())?.terms; }
   acceptTerms(input: { tosId: string; aiConsentVersion: string; method: AcceptMethod }) { return signed<{ accepted: boolean; acceptedAt?: string }>(this.client, "POST", "/v1/gamma/account/terms/accept", input); }
   createLoginLink(expiresInSeconds?: number): Promise<LoginLink> { return signed(this.client, "POST", "/v1/gamma/account/login-links", seconds(expiresInSeconds)); }
   getLoginCode(code: string): Promise<LoginCodeInfo> { return signed(this.client, "GET", `/v1/gamma/account/login-codes/${encodeURIComponent(code)}`); }

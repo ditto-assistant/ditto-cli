@@ -22,6 +22,8 @@ export interface StoredHotkey {
   envVar?: string;
   /** Services document URL given at login (default: discovery's default). */
   servicesUrl?: string;
+  /** --allow-untrusted-origin given at login, for this servicesUrl only. */
+  allowUntrustedOrigin?: boolean;
   /** Publisher hotkey given at login with --receiver. */
   receiver?: string;
   createdAt?: string;
