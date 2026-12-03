@@ -50,6 +50,21 @@ export function processIO(): PromptIO {
   };
 }
 
+/**
+ * Applies raw terminal input to a hidden line: Enter ends it, Ctrl-C/Ctrl-D
+ * cancel, Backspace removes one whole character (never half a surrogate
+ * pair), other control characters are dropped.
+ */
+export function hiddenInput(value: string, chunk: string): { value: string; end?: "enter" | "cancel" } {
+  for (const ch of chunk) {
+    if (ch === "\r" || ch === "\n") return { value, end: "enter" };
+    if (ch === "\u0003" || ch === "\u0004") return { value, end: "cancel" };
+    if (ch === "\u007f" || ch === "\b") value = Array.from(value).slice(0, -1).join("");
+    else if (ch >= " ") value += ch;
+  }
+  return { value };
+}
+
 /** One line from the terminal with echo off; Ctrl-C or Ctrl-D cancels. */
 function readHidden(question: string): Promise<string> {
   const stdin = process.stdin;
@@ -66,12 +81,10 @@ function readHidden(question: string): Promise<string> {
       if (error) reject(error); else resolve(value);
     };
     const onData = (chunk: Buffer | string) => {
-      for (const ch of String(chunk)) {
-        if (ch === "\r" || ch === "\n") return done();
-        if (ch === "\u0003" || ch === "\u0004") return done(new Error("cancelled"));
-        if (ch === "\u007f" || ch === "\b") value = value.slice(0, -1);
-        else if (ch >= " ") value += ch;
-      }
+      const step = hiddenInput(value, String(chunk));
+      value = step.value;
+      if (step.end === "enter") done();
+      else if (step.end === "cancel") done(new Error("cancelled"));
     };
     stdin.setRawMode(true);
     stdin.setEncoding("utf8");
@@ -176,6 +189,8 @@ export interface HotkeyLoginOptions {
   coldkeyWallet?: string;
   /** A coldkey signature made elsewhere over the challenge named by bindChallenge. */
   coldkeySignature?: string;
+  /** The scheme of coldkeySignature (default sr25519, what btcli coldkeys use). */
+  coldkeyCrypto?: string;
   bindChallenge?: string;
   acceptTerms?: boolean;
   allowUntrustedOrigin?: boolean;
@@ -260,7 +275,8 @@ async function bindWithColdkey(
 
   // (a) a signature produced elsewhere, for a challenge an earlier run printed.
   if (o.bindChallenge !== undefined) {
-    return send(o.bindChallenge.trim(), parseColdkeySignature(o.coldkeySignature ?? ""), "sr25519");
+    // Without the challenge text here the scheme cannot be checked locally; the server verifies it.
+    return send(o.bindChallenge.trim(), parseColdkeySignature(o.coldkeySignature ?? ""), o.coldkeyCrypto === "ed25519" ? "ed25519" : "sr25519");
   }
 
   if (!target) throw new Error("--bind: name the coldkey with --coldkey <ss58> or --coldkey-wallet <name>");
@@ -316,6 +332,7 @@ async function bindWithColdkey(
     throw new ExitError([
       `Sign it with the coldkey, for example:\n  ${signCommand}`,
       `then run:\n  ${loginCommand(o)} --bind --bind-challenge ${challenge.challengeId} --coldkey-signature <SIGNATURE>`,
+      "(add --coldkey-crypto ed25519 if that coldkey is an ed25519 key)",
       `(or ${loginCommand(o)} --bind --coldkey-wallet <wallet> to sign with the btcli coldkey file here, at a terminal). Nothing was bound.`,
     ].join("\n"), EXIT_BIND_NEEDS_SIGNATURE);
   }
@@ -345,6 +362,7 @@ export async function cmdHotkeyLogin(o: HotkeyLoginOptions, io: PromptIO = proce
     throw new Error("--coldkey-signature and --bind-challenge go together: the signature is over the challenge an earlier `heyditto login --bind` printed");
   }
   if (o.coldkeySignature !== undefined && o.coldkeyWallet !== undefined) throw new Error("pass --coldkey-signature or --coldkey-wallet, not both");
+  if (o.coldkeyCrypto !== undefined && o.coldkeySignature === undefined) throw new Error("--coldkey-crypto names the scheme of --coldkey-signature and goes with it");
   const ref = hotkeyReference(o, env);
   const { loadHotkey, isAddress, normalizeAddress } = await import("./hotkey.js");
   if (o.coldkey && !isAddress(o.coldkey)) throw new Error("--coldkey must be an SS58 address");

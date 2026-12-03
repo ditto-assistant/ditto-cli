@@ -465,7 +465,7 @@ async function cmdLogin(keyArg: string | undefined, options: LoginOptions): Prom
   parseOutputFormat(options.output); // validate but ignored: login is interactive
 
   const hotkeyFlags = options.hotkey !== undefined || options.hotkeyFile !== undefined || options.hotkeyEnv === true;
-  const hotkeyOnly = options.bind !== undefined || options.coldkey !== undefined || options.coldkeyWallet !== undefined || options.coldkeySignature !== undefined || options.bindChallenge !== undefined || options.acceptTerms || options.walletPath !== undefined || options.services !== undefined || options.receiver !== undefined || options.crypto !== undefined || options.allowUntrustedOrigin === true;
+  const hotkeyOnly = options.bind !== undefined || options.coldkey !== undefined || options.coldkeyWallet !== undefined || options.coldkeySignature !== undefined || options.bindChallenge !== undefined || options.coldkeyCrypto !== undefined || options.acceptTerms || options.walletPath !== undefined || options.services !== undefined || options.receiver !== undefined || options.crypto !== undefined || options.allowUntrustedOrigin === true;
   if (options.approve !== undefined) {
     if (keyArg || hotkeyFlags || hotkeyOnly || options.paste || options.stdin || options.keys) {
       throw new Error("--approve approves a browser code with the login you already have; drop the other login options");
@@ -481,7 +481,7 @@ async function cmdLogin(keyArg: string | undefined, options: LoginOptions): Prom
     await cmdHotkeyLogin(options);
     return;
   }
-  if (hotkeyOnly) throw new Error("--bind, --coldkey, --coldkey-wallet, --coldkey-signature, --bind-challenge, --accept-terms, --wallet-path, --services, --receiver, --crypto and --allow-untrusted-origin go with --hotkey, --hotkey-file or --hotkey-env");
+  if (hotkeyOnly) throw new Error("--bind, --coldkey, --coldkey-wallet, --coldkey-signature, --bind-challenge, --coldkey-crypto, --accept-terms, --wallet-path, --services, --receiver, --crypto and --allow-untrusted-origin go with --hotkey, --hotkey-file or --hotkey-env");
 
   let key = keyArg?.trim();
   let viaDevice = false;
@@ -1492,6 +1492,7 @@ your own workspace or an app workspace.`,
     .option("--coldkey-wallet <name>", "with --bind: sign the challenge here with this btcli wallet's coldkey file (password typed at the terminal, or DITTO_COLDKEY_PASSWORD; never saved)")
     .option("--coldkey-signature <hex>", "with --bind and --bind-challenge: the coldkey's signature over a challenge an earlier run printed (btcli wallet sign output)")
     .option("--bind-challenge <id>", "with --coldkey-signature: the challenge id that signature is for")
+    .addOption(new Option("--coldkey-crypto <scheme>", "with --coldkey-signature: the coldkey's key scheme (default sr25519)").choices(["sr25519", "ed25519"]))
     .option("--accept-terms", "accept Ditto's terms without the I agree prompt (recorded as a flag acceptance)")
     .addOption(new Option("--services <url>", "services document URL for a hotkey login").hideHelp())
     .addOption(new Option("--receiver <ss58>", "publisher hotkey to sign for (hotkey login)").hideHelp())

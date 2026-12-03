@@ -16,7 +16,7 @@ import { cryptoWaitReady, signatureVerify } from "@polkadot/util-crypto";
 import { verifyRequest } from "../dist/gamma/btauth.js";
 import { accountErrorHint, memoryOffNote } from "../dist/gamma/client.js";
 import { normalizeLoginCode, parseExpires, readCapped, terminalSafe } from "../dist/gamma/account.js";
-import { acceptTermsFlow, cmdApproveLoginCode, cmdHotkeyLogin, termsNotice } from "../dist/gamma/account-commands.js";
+import { acceptTermsFlow, cmdApproveLoginCode, cmdHotkeyLogin, hiddenInput, termsNotice } from "../dist/gamma/account-commands.js";
 import { btcliSignCommand, canDecryptColdkey, checkChallenge, parseColdkeySignature } from "../dist/gamma/coldkey.js";
 
 const cliPath = fileURLToPath(new URL("../dist/cli.js", import.meta.url));
@@ -887,6 +887,30 @@ test("bind v2 without a terminal or a signature prints the challenge and the btc
   assertNoApiKey(m.state.requests);
 });
 
+test("bind v2: a signature made elsewhere by an ed25519 coldkey is sent as ed25519 with --coldkey-crypto", async (t) => {
+  await cryptoWaitReady();
+  const ed = new Keyring({ type: "ed25519", ss58Format: 42 }).addFromUri("//Dave");
+  const m = await mockDitto(t, { termsAccepted: true, derivedColdkey: null });
+  const { home, wallets, r } = await hotkeyLogin(t, m, ["--bind", "--coldkey", ed.address]);
+  assert.equal(r.status, 3, r.stderr);
+  assert.match(r.stderr, /add --coldkey-crypto ed25519/);
+  const signed = (text) => {
+    const { message, id } = printedChallenge(text);
+    return ["login", "--hotkey", "w/h", "--wallet-path", wallets, "--bind", "--bind-challenge", id, "--coldkey-signature", u8aToHex(ed.sign(new TextEncoder().encode(message)))];
+  };
+  // Labelled sr25519 (the default), the server refuses it.
+  const asSr = await runIn(home, m, signed(r.stderr));
+  assert.equal(asSr.status, 1);
+  assert.match(asSr.stderr, /coldkey_signature_invalid/);
+  const fresh = await runIn(home, m, ["login", "--hotkey", "w/h", "--wallet-path", wallets, "--bind", "--coldkey", ed.address]);
+  const asEd = await runIn(home, m, [...signed(fresh.stderr), "--coldkey-crypto", "ed25519"]);
+  assert.equal(asEd.status, 0, asEd.stderr);
+  assert.equal(m.state.bindAttempts.at(-1).cryptoType, "ed25519");
+  assert.deepEqual(m.state.binds, [{ hotkey: BOB_SR, coldkey: ed.address }]);
+  const lone = await runIn(home, m, ["login", "--hotkey", "w/h", "--wallet-path", wallets, "--bind", "--coldkey-crypto", "ed25519"]);
+  assert.match(lone.stderr, /--coldkey-crypto names the scheme of --coldkey-signature/);
+});
+
 test("bind v2: a used challenge is gone; a changed target and a refused old body are explained", async (t) => {
   const m = await mockDitto(t, { termsAccepted: true });
   const { home, wallets, r } = await hotkeyLogin(t, m, ["--bind"]);
@@ -1019,6 +1043,11 @@ test("bind v2 at a terminal with --coldkey-wallet: the password is asked without
 });
 
 test("coldkey units: signatures, the btcli command and challenge checks", () => {
+  // Hidden password input: backspace removes a whole astral character, not half of it.
+  assert.deepEqual(hiddenInput("", "pa\u{1F511}\u007f\u007fs\r"), { value: "ps", end: "enter" });
+  assert.deepEqual(hiddenInput("x", "\u{1F511}\u007f"), { value: "x" });
+  assert.deepEqual(hiddenInput("x", "y\u0003z"), { value: "xy", end: "cancel" });
+  assert.deepEqual(hiddenInput("", "a\u001b[Ab"), { value: "a[Ab" });
   const sig = "ab".repeat(64);
   assert.equal(parseColdkeySignature(sig), `0x${sig}`);
   assert.equal(parseColdkeySignature(` 0X${sig.toUpperCase()} `), `0x${sig}`);
