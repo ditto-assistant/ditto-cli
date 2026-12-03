@@ -911,6 +911,22 @@ test("bind v2: a signature made elsewhere by an ed25519 coldkey is sent as ed255
   assert.match(lone.stderr, /--coldkey-crypto names the scheme of --coldkey-signature/);
 });
 
+test("bind v2: the printed retry keeps the server and publisher the challenge came from, and it binds", async (t) => {
+  const m = await mockDitto(t, { termsAccepted: true });
+  const home = tmpdir();
+  const wallets = bobWallet(home);
+  const login = ["login", "--hotkey", "w/h", "--wallet-path", wallets, "--services", m.services, "--allow-untrusted-origin", "--receiver", ALICE_SR];
+  const env = { DITTO_GAMMA_SERVICES_URL: "", DITTO_GAMMA_ALLOW_UNTRUSTED_ORIGIN: "" };
+  const r = await runIn(home, m, [...login, "--bind"], env);
+  assert.equal(r.status, 3, r.stderr);
+  const { message, id } = printedChallenge(r.stderr);
+  const expected = `heyditto login --hotkey 'w/h' --wallet-path '${wallets}' --services '${m.services}' --allow-untrusted-origin --receiver '${ALICE_SR}' --bind --bind-challenge ${id} --coldkey-signature <SIGNATURE>`;
+  assert.ok(r.stderr.includes(expected), r.stderr);
+  const again = await runIn(home, m, [...login, "--bind", "--bind-challenge", id, "--coldkey-signature", await btcliSign(CHARLIE_URI, message)], env);
+  assert.equal(again.status, 0, again.stderr);
+  assert.deepEqual(m.state.binds, [{ hotkey: BOB_SR, coldkey: CHARLIE_SR }]);
+});
+
 test("bind v2: a used challenge is gone; a changed target and a refused old body are explained", async (t) => {
   const m = await mockDitto(t, { termsAccepted: true });
   const { home, wallets, r } = await hotkeyLogin(t, m, ["--bind"]);
@@ -1044,10 +1060,13 @@ test("bind v2 at a terminal with --coldkey-wallet: the password is asked without
 
 test("coldkey units: signatures, the btcli command and challenge checks", () => {
   // Hidden password input: backspace removes a whole astral character, not half of it.
-  assert.deepEqual(hiddenInput("", "pa\u{1F511}\u007f\u007fs\r"), { value: "ps", end: "enter" });
-  assert.deepEqual(hiddenInput("x", "\u{1F511}\u007f"), { value: "x" });
-  assert.deepEqual(hiddenInput("x", "y\u0003z"), { value: "xy", end: "cancel" });
-  assert.deepEqual(hiddenInput("", "a\u001b[Ab"), { value: "a[Ab" });
+  assert.deepEqual(hiddenInput({ value: "" }, "pa\u{1F511}\u007f\u007fs\r"), { value: "ps", end: "enter" });
+  assert.deepEqual(hiddenInput({ value: "x" }, "\u{1F511}\u007f"), { value: "x", esc: undefined });
+  assert.deepEqual(hiddenInput({ value: "x" }, "y\u0003z"), { value: "xy", end: "cancel" });
+  // Arrow keys, F-keys and C1 controls never reach the password, even split across reads.
+  assert.deepEqual(hiddenInput({ value: "" }, "a\u001b[Ab\u001bOPc\u001b[1;5Dd\u009be\r"), { value: "abcde", end: "enter" });
+  const split = hiddenInput(hiddenInput({ value: "a" }, "\u001b["), "1;5Db\r");
+  assert.deepEqual(split, { value: "ab", end: "enter" });
   const sig = "ab".repeat(64);
   assert.equal(parseColdkeySignature(sig), `0x${sig}`);
   assert.equal(parseColdkeySignature(` 0X${sig.toUpperCase()} `), `0x${sig}`);

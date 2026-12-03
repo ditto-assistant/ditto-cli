@@ -50,19 +50,29 @@ export function processIO(): PromptIO {
   };
 }
 
+/** Hidden-line input state: the text so far and where an escape sequence stands. */
+export interface HiddenInput { value: string; esc?: "start" | "csi" | "ss3"; end?: "enter" | "cancel" }
+
 /**
  * Applies raw terminal input to a hidden line: Enter ends it, Ctrl-C/Ctrl-D
  * cancel, Backspace removes one whole character (never half a surrogate
- * pair), other control characters are dropped.
+ * pair). Escape sequences (arrow keys and the like, possibly split across
+ * reads) and every other control character, C1 included, are dropped.
  */
-export function hiddenInput(value: string, chunk: string): { value: string; end?: "enter" | "cancel" } {
+export function hiddenInput(state: HiddenInput, chunk: string): HiddenInput {
+  let { value, esc } = state;
   for (const ch of chunk) {
+    const code = ch.codePointAt(0)!;
+    if (esc === "start") { esc = ch === "[" ? "csi" : ch === "O" ? "ss3" : undefined; continue; }
+    if (esc === "csi") { if (code >= 0x40 && code <= 0x7e) esc = undefined; continue; }
+    if (esc === "ss3") { esc = undefined; continue; }
     if (ch === "\r" || ch === "\n") return { value, end: "enter" };
     if (ch === "\u0003" || ch === "\u0004") return { value, end: "cancel" };
-    if (ch === "\u007f" || ch === "\b") value = Array.from(value).slice(0, -1).join("");
-    else if (ch >= " ") value += ch;
+    if (ch === "\u001b") esc = "start";
+    else if (ch === "\u007f" || ch === "\b") value = Array.from(value).slice(0, -1).join("");
+    else if (code >= 0x20 && !(code >= 0x7f && code <= 0x9f)) value += ch;
   }
-  return { value };
+  return { value, esc };
 }
 
 /** One line from the terminal with echo off; Ctrl-C or Ctrl-D cancels. */
@@ -71,20 +81,19 @@ function readHidden(question: string): Promise<string> {
   if (!stdin.isTTY || typeof stdin.setRawMode !== "function") return Promise.reject(new Error("no terminal to read a password from"));
   process.stderr.write(question);
   return new Promise((resolve, reject) => {
-    let value = "";
+    let state: HiddenInput = { value: "" };
     const wasRaw = stdin.isRaw;
     const done = (error?: Error) => {
       stdin.off("data", onData);
       stdin.setRawMode(wasRaw);
       stdin.pause();
       process.stderr.write("\n");
-      if (error) reject(error); else resolve(value);
+      if (error) reject(error); else resolve(state.value);
     };
     const onData = (chunk: Buffer | string) => {
-      const step = hiddenInput(value, String(chunk));
-      value = step.value;
-      if (step.end === "enter") done();
-      else if (step.end === "cancel") done(new Error("cancelled"));
+      state = hiddenInput(state, String(chunk));
+      if (state.end === "enter") done();
+      else if (state.end === "cancel") done(new Error("cancelled"));
     };
     stdin.setRawMode(true);
     stdin.setEncoding("utf8");
@@ -244,8 +253,17 @@ function loginCommand(o: HotkeyLoginOptions): string {
   const parts = ["heyditto login"];
   if (o.hotkey !== undefined) parts.push("--hotkey", shellQuote(o.hotkey));
   else if (o.hotkeyFile !== undefined) parts.push("--hotkey-file", shellQuote(o.hotkeyFile));
-  else parts.push("--hotkey-env");
+  else {
+    parts.push("--hotkey-env");
+    if (o.crypto !== undefined) parts.push("--crypto", shellQuote(o.crypto));
+  }
   if (o.walletPath) parts.push("--wallet-path", shellQuote(o.walletPath));
+  // The same hotkey and the same server, or the challenge and signature do not match.
+  if (o.services !== undefined) {
+    parts.push("--services", shellQuote(o.services));
+    if (o.allowUntrustedOrigin) parts.push("--allow-untrusted-origin");
+  }
+  if (o.receiver !== undefined) parts.push("--receiver", shellQuote(o.receiver));
   return parts.join(" ");
 }
 
