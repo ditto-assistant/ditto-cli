@@ -8,8 +8,9 @@
  *   heyditto terms [accept]                     read or accept Ditto's terms
  *   heyditto logout --all-sessions              revoke browser sessions, then log out
  *
- * Everything works for a hotkey login (Router, btauth/1) and an API-key login
- * (API host); see account.ts. The server routes sit behind a feature flag and
+ * Terms and revoking sessions work for a hotkey login (Router, btauth/1) and
+ * an API-key login (API host); signing a browser in (login-link, --approve)
+ * needs a hotkey login, and claim-link moves a hotkey account; see account.ts. The server routes sit behind a feature flag and
  * answer 404 while it is off, which these commands report instead of failing
  * opaquely; `login --hotkey` then saves the login and skips bind and terms.
  */
@@ -396,7 +397,7 @@ export function registerAccountCommands(program: Command, addExamples: AddExampl
   addExamples(
     program
       .command("login-link")
-      .description("print a one-time link that signs a browser in to this account (hotkey or API-key login)")
+      .description("print a one-time link that signs a browser in to this account (hotkey login only)")
       .option("--expires <duration>", "how long the browser session lasts, e.g. 30m, 24h, 7d (default 24h, max 7d)")
       .addOption(outputOption())
       .action((o) => cmdLoginLink(o)),

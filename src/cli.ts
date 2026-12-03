@@ -1474,7 +1474,7 @@ your own workspace or an app workspace.`,
     .addOption(new Option("--services <url>", "services document URL for a hotkey login").hideHelp())
     .addOption(new Option("--receiver <ss58>", "publisher hotkey to sign for (hotkey login)").hideHelp())
     .addOption(new Option("--allow-untrusted-origin", "with --services: sign for an API host outside heyditto.ai that you run (saved with this login)").hideHelp())
-    .option("--approve <code>", "approve a browser sign-in code (ABCD-EFGH) with the login you already have")
+    .option("--approve <code>", "approve a browser sign-in code (ABCD-EFGH) with the hotkey login you already have; asks at a terminal")
     .option("--yes", "with --approve: skip the confirmation")
     .option("--expires <duration>", "with --approve: how long that browser stays signed in (e.g. 24h, max 7d)")
     .addOption(hiddenOutputOption())
