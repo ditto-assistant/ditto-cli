@@ -63,6 +63,8 @@ export function hiddenInput(state: HiddenInput, chunk: string): HiddenInput {
   let { value, esc } = state;
   for (const ch of chunk) {
     const code = ch.codePointAt(0)!;
+    // A new ESC always starts a new sequence, even inside an unfinished one.
+    if (esc && ch === "\u001b") { esc = "start"; continue; }
     if (esc === "start") { esc = ch === "[" ? "csi" : ch === "O" ? "ss3" : undefined; continue; }
     if (esc === "csi") { if (code >= 0x40 && code <= 0x7e) esc = undefined; continue; }
     if (esc === "ss3") { esc = undefined; continue; }

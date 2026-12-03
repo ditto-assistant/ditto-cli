@@ -1067,6 +1067,8 @@ test("coldkey units: signatures, the btcli command and challenge checks", () => 
   assert.deepEqual(hiddenInput({ value: "" }, "a\u001b[Ab\u001bOPc\u001b[1;5Dd\u009be\r"), { value: "abcde", end: "enter" });
   const split = hiddenInput(hiddenInput({ value: "a" }, "\u001b["), "1;5Db\r");
   assert.deepEqual(split, { value: "ab", end: "enter" });
+  // An ESC inside an unfinished sequence starts a new one.
+  assert.deepEqual(hiddenInput({ value: "" }, "a\u001b[\u001b[Bb\u001b\u001b[Cc\r"), { value: "abc", end: "enter" });
   const sig = "ab".repeat(64);
   assert.equal(parseColdkeySignature(sig), `0x${sig}`);
   assert.equal(parseColdkeySignature(` 0X${sig.toUpperCase()} `), `0x${sig}`);
