@@ -714,7 +714,9 @@ async function cmdLogout(options: CommonOptions & { allSessions?: boolean }): Pr
       // Only a refusal of the credential itself: a btauth/1 refusal such as
       // stale_request or wrong_receiver is fixable and keeps the login.
       const e = error as { status?: unknown; code?: unknown };
-      if (e.status !== 401 || (typeof e.code === "string" && e.code !== "unauthorized" && e.code !== "hotkey_linked")) throw error;
+      // Only a hotkey login reaches the server here (an API-key login revokes
+      // nothing), so the refusal must name itself; an uncoded 401 keeps it.
+      if (e.status !== 401 || (e.code !== "unauthorized" && e.code !== "hotkey_linked")) throw error;
       process.stderr.write(`warning: browser sessions were not revoked: the saved login is no longer accepted (${error instanceof Error ? error.message : String(error)}). Revoke them from the app or another login.\n`);
     }
   }

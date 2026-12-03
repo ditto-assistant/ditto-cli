@@ -38,7 +38,7 @@ function bobWallet(home) {
 
 /** One server playing the services document, the Router (btauth/1) and the API host (Bearer). */
 async function mockDitto(t, opts = {}) {
-  const { routes = true, emptyBind = false, revokeError, refuseAccount, approveResult, apiKeyRevoked = false, bindError, termsAccepted = false, derivedColdkey = CHARLIE_SR, coldkeyProof = "owner", memoryOff = false, toolError = false, revokeBody, otherHotkey, hugeTerms = false } = opts;
+  const { routes = true, emptyBind = false, revokeError, refuseAccount, approveResult, apiKeyRevoked = false, bindError, termsAccepted = false, derivedColdkey = CHARLIE_SR, coldkeyProof = "owner", memoryOff = false, toolError = false, revokeBody, otherHotkey, hugeTerms = false, hugeTermsStatus = 200, revokeUncoded = false } = opts;
   const state = {
     requests: [], bound: false, coldkey: null, accepted: termsAccepted, accepts: [], binds: [], revoked: 0,
     approvals: [], links: [], apiAccepted: termsAccepted,
@@ -71,7 +71,7 @@ async function mockDitto(t, opts = {}) {
 
       // ---- API host (Bearer API key) ----
       if (p.startsWith("/api/v5/") || p === "/mcp") {
-        if (hugeTerms && p === "/api/v5/terms/current") { res.writeHead(200, { "content-type": "application/json" }); return res.end("x".repeat((1 << 20) + 1)); }
+        if (hugeTerms && p === "/api/v5/terms/current") { res.writeHead(hugeTermsStatus, { "content-type": "application/json" }); return res.end("x".repeat((1 << 20) + 1)); }
         if (p === "/api/v5/terms/current" && req.method === "GET") return routes === true ? json(200, TERMS) : missing();
         if (req.headers.authorization !== `Bearer ${API_KEY}` || apiKeyRevoked) return json(401, { error: "unauthorized" });
         if (p === "/mcp") {
@@ -157,6 +157,7 @@ async function mockDitto(t, opts = {}) {
       if (p === "/v1/gamma/account/claim-links" && req.method === "POST") return json(200, { url: "https://app.heyditto.ai/claim/wallet#t=claimtoken", expiresAt: "2026-12-02T13:00:00Z" });
       if (p === "/v1/gamma/account/sessions/revoke-all" && req.method === "POST") {
         if (revokeError) return json(401, { error: { code: revokeError, message: "refused" } });
+        if (revokeUncoded) return json(401, { message: "refused by a proxy" });
         state.revoked += 1; return json(200, revokeBody ?? { revoked: 1 });
       }
       const code = /^\/v1\/gamma\/account\/login-codes\/([^/]+)(\/approve)?$/.exec(p);
@@ -772,4 +773,17 @@ test("review fixes: status flags a saved hotkey that no longer loads; the API-ho
   const terms = await runIn(apiHome, m, ["terms"]);
   assert.equal(terms.status, 1);
   assert.match(terms.stderr, /larger than 1048576 bytes/);
+});
+
+test("review fixes: an uncoded 401 on revoke keeps the hotkey login; an oversized error page still reports its status", async (t) => {
+  const m = await mockDitto(t, { termsAccepted: true, revokeUncoded: true, hugeTerms: true, hugeTermsStatus: 502 });
+  const { home } = await hotkeyLogin(t, m, ["--no-bind"]);
+  const out = await runIn(home, m, ["logout", "--all-sessions"]);
+  assert.equal(out.status, 1);
+  assert.equal(config(home).hotkey.address, BOB_SR, "the login stays so the user can retry");
+  const apiHome = tmpdir();
+  saveApiKey(apiHome);
+  const terms = await runIn(apiHome, m, ["terms"]);
+  assert.equal(terms.status, 1);
+  assert.match(terms.stderr, /HTTP 502/);
 });

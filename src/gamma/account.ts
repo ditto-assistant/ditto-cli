@@ -43,11 +43,11 @@ async function fetchTermsCapped(url: URL, label: string): Promise<TermsDocument>
   try { text = await readCapped(res, TERMS_MAX_BYTES); } catch (error) {
     throw new Error(`GET ${url.href} failed: ${error instanceof Error ? error.message : String(error)}`);
   }
-  if (text === undefined) throw new AccountHTTPError(`GET ${label}: the response is larger than ${TERMS_MAX_BYTES} bytes`, res.status, undefined, true);
   if (!res.ok) {
-    const code = codeFromBody(text);
+    const code = text === undefined ? undefined : codeFromBody(text);
     throw new AccountHTTPError(`GET ${label}: HTTP ${res.status}${code ? ` ${code}` : ""}.${accountErrorHint(code)}`, res.status, code, true);
   }
+  if (text === undefined) throw new AccountHTTPError(`GET ${label}: the response is larger than ${TERMS_MAX_BYTES} bytes`, res.status, undefined, true);
   try { return JSON.parse(text) as TermsDocument; } catch {
     throw new AccountHTTPError(`GET ${label}: the server answered with something other than JSON`, res.status, undefined, true);
   }
