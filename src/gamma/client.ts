@@ -281,6 +281,16 @@ export function accountErrorHint(code: string | undefined): string {
       return " That sign-in session expired or was revoked. Create a new one with `heyditto login-link` or approve a new browser code with `heyditto login --approve <CODE>`.";
     case "coldkey_not_proven":
       return " Ditto could not prove on chain that this coldkey controls the hotkey: the hotkey must be registered to the coldkey (SubtensorModule.Owner) or hold a gamma deposit on SN118 opened by it, at a finalized block. Register or fund the hotkey from that coldkey and try again, or log in without --bind.";
+    case "coldkey_signature_invalid":
+      return " The coldkey signature did not verify: it must be the coldkey named in the bind, signing the exact challenge text (`btcli wallet sign --no-use-hotkey`). Run `heyditto login --hotkey … --bind` again for a fresh challenge.";
+    case "bind_challenge_gone":
+      return " That bind challenge expired (they last 10 minutes), was already used, or belongs to another hotkey. Run `heyditto login --hotkey … --bind` again for a fresh one.";
+    case "coldkey_signature_required":
+      return " This Ditto server needs the coldkey's signature to bind a hotkey; update heyditto (`npm i -g @heyditto/cli`) and bind again.";
+    case "bind_target_changed":
+      return " The coldkey's Ditto account changed after the challenge was issued. Run `heyditto login --hotkey … --bind` again and sign the new challenge.";
+    case "coldkey_in_use":
+      return " That coldkey is registered on Ditto as a payment key, not an account, so hotkeys cannot bind to it.";
     case "already_bound_elsewhere":
       return " This hotkey is already bound to a different coldkey account. Revoke it there first (`heyditto` from a hotkey of that account, or the app), then bind again.";
     case "hotkey_linked":

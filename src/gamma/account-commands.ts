@@ -31,6 +31,8 @@ import type { HotkeyOptions } from "./hotkey.js";
 export interface PromptIO {
   isTTY: boolean;
   ask(question: string): Promise<string>;
+  /** Reads a line without echoing it (a password); only called when isTTY. */
+  askSecret?(question: string): Promise<string>;
   out(text: string): void;
   err(text: string): void;
 }
@@ -42,13 +44,46 @@ export function processIO(): PromptIO {
       const rl = createInterface({ input: process.stdin, output: process.stderr });
       try { return await rl.question(question); } finally { rl.close(); }
     },
+    askSecret: readHidden,
     out: (t) => process.stdout.write(t),
     err: (t) => process.stderr.write(t),
   };
 }
 
+/** One line from the terminal with echo off; Ctrl-C or Ctrl-D cancels. */
+function readHidden(question: string): Promise<string> {
+  const stdin = process.stdin;
+  if (!stdin.isTTY || typeof stdin.setRawMode !== "function") return Promise.reject(new Error("no terminal to read a password from"));
+  process.stderr.write(question);
+  return new Promise((resolve, reject) => {
+    let value = "";
+    const wasRaw = stdin.isRaw;
+    const done = (error?: Error) => {
+      stdin.off("data", onData);
+      stdin.setRawMode(wasRaw);
+      stdin.pause();
+      process.stderr.write("\n");
+      if (error) reject(error); else resolve(value);
+    };
+    const onData = (chunk: Buffer | string) => {
+      for (const ch of String(chunk)) {
+        if (ch === "\r" || ch === "\n") return done();
+        if (ch === "\u0003" || ch === "\u0004") return done(new Error("cancelled"));
+        if (ch === "\u007f" || ch === "\b") value = value.slice(0, -1);
+        else if (ch >= " ") value += ch;
+      }
+    };
+    stdin.setRawMode(true);
+    stdin.setEncoding("utf8");
+    stdin.on("data", onData);
+    stdin.resume();
+  });
+}
+
 /** Exit status when the account still has to accept the terms. */
 export const EXIT_TERMS_NOT_ACCEPTED = 2;
+/** Exit status when a bind waits for the coldkey's signature. */
+export const EXIT_BIND_NEEDS_SIGNATURE = 3;
 
 class ExitError extends Error {
   constructor(message: string, readonly exitCode: number) { super(message); }
@@ -137,6 +172,11 @@ export interface HotkeyLoginOptions {
   receiver?: string;
   bind?: boolean;
   coldkey?: string;
+  /** btcli wallet whose coldkey file signs the bind challenge locally (password from a prompt or DITTO_COLDKEY_PASSWORD). */
+  coldkeyWallet?: string;
+  /** A coldkey signature made elsewhere over the challenge named by bindChallenge. */
+  coldkeySignature?: string;
+  bindChallenge?: string;
   acceptTerms?: boolean;
   allowUntrustedOrigin?: boolean;
 }
@@ -179,11 +219,145 @@ function describeAccount(a: HotkeyAccount, self: string, normalize: (address: st
   return `${lines.join("\n")}\n`;
 }
 
+/** POSIX single-quoting for a printed command (polkadot-free twin of coldkey.ts's shellQuote). */
+function shellQuote(value: string): string {
+  return `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
+/** The login command again, with the same hotkey source, for a printed next step. */
+function loginCommand(o: HotkeyLoginOptions): string {
+  const parts = ["heyditto login"];
+  if (o.hotkey !== undefined) parts.push("--hotkey", shellQuote(o.hotkey));
+  else if (o.hotkeyFile !== undefined) parts.push("--hotkey-file", shellQuote(o.hotkeyFile));
+  else parts.push("--hotkey-env");
+  if (o.walletPath) parts.push("--wallet-path", shellQuote(o.walletPath));
+  return parts.join(" ");
+}
+
+const MAX_TRIES = 3;
+
+/**
+ * The coldkey's consent to a bind: a signature over a fresh server challenge.
+ * In order: a signature made elsewhere (`--bind-challenge` +
+ * `--coldkey-signature`, from an earlier run's instructions); the btcli
+ * coldkey file of `--coldkey-wallet`, decrypted with a password typed at the
+ * terminal or DITTO_COLDKEY_PASSWORD; a signature pasted at the terminal.
+ * Without any of them and without a terminal, prints the challenge, the
+ * btcli command and the follow-up command, and exits non-zero unbound.
+ * Returns undefined when the person declined at the terminal.
+ */
+async function bindWithColdkey(
+  api: HotkeyAccountAPI, o: HotkeyLoginOptions, io: PromptIO, env: NodeJS.ProcessEnv,
+  hotkey: string, target: string | undefined, walletDir: string | undefined,
+): Promise<HotkeyAccount | undefined> {
+  const { checkChallenge, btcliSignCommand, parseColdkeySignature, verifyColdkeySignature, signWithColdkeyFile, WrongColdkeyPasswordError } = await import("./coldkey.js");
+  const send = async (challengeId: string, coldkeySignature: string, cryptoType: "sr25519" | "ed25519") => {
+    try { return await api.bind({ challengeId, coldkeySignature, cryptoType }); } catch (error) {
+      if (isRouteMissing(error)) throw notEnabled("Binding a hotkey to a coldkey");
+      throw error;
+    }
+  };
+
+  // (a) a signature produced elsewhere, for a challenge an earlier run printed.
+  if (o.bindChallenge !== undefined) {
+    return send(o.bindChallenge.trim(), parseColdkeySignature(o.coldkeySignature ?? ""), "sr25519");
+  }
+
+  if (!target) throw new Error("--bind: name the coldkey with --coldkey <ss58> or --coldkey-wallet <name>");
+  let challenge;
+  try { challenge = checkChallenge(await api.bindChallenge(target), hotkey, target); } catch (error) {
+    if (isRouteMissing(error)) throw notEnabled("Binding a hotkey with a coldkey signature");
+    throw error;
+  }
+  const message = challenge.message;
+  io.err([
+    `To bind hotkey ${hotkey} to coldkey ${target}, that coldkey signs this one-time challenge${challenge.expiresAt ? ` (valid until ${when(challenge.expiresAt)})` : ""}:`,
+    "",
+    `  ${message}`,
+    "",
+  ].join("\n"));
+  const wallet = o.coldkeyWallet;
+  const signCommand = btcliSignCommand(message, wallet);
+
+  // (b) the btcli coldkey file, signed here. The password is asked for only
+  // when the file is encrypted.
+  if (walletDir) {
+    const fromEnv = env.DITTO_COLDKEY_PASSWORD;
+    let noPassword = false;
+    const password = async () => {
+      if (fromEnv !== undefined) return fromEnv;
+      if (io.isTTY && io.askSecret) return io.askSecret(`Password for the coldkey of wallet ${terminalSafe(wallet, 100)} (not shown, never saved): `);
+      noPassword = true;
+      throw new Error("no password");
+    };
+    for (let attempt = 1; ; attempt++) {
+      let signed;
+      try {
+        signed = await signWithColdkeyFile(walletDir, target, message, password);
+      } catch (error) {
+        if (noPassword) {
+          throw new ExitError([
+            "The coldkey file is encrypted: run this at a terminal to type its password, or set DITTO_COLDKEY_PASSWORD for a script.",
+            `Or sign elsewhere with:\n  ${signCommand}`,
+            `then run:\n  ${loginCommand(o)} --bind --bind-challenge ${challenge.challengeId} --coldkey-signature <SIGNATURE>`,
+            "Nothing was bound.",
+          ].join("\n"), EXIT_BIND_NEEDS_SIGNATURE);
+        }
+        if (!(error instanceof WrongColdkeyPasswordError) || fromEnv !== undefined || attempt >= MAX_TRIES) throw error;
+        io.err(`${error.message}; try again.\n`);
+        continue;
+      }
+      return send(challenge.challengeId, signed.signature, signed.cryptoType);
+    }
+  }
+
+  // (c) no way to sign here: print what to run and stop unbound.
+  if (!io.isTTY) {
+    throw new ExitError([
+      `Sign it with the coldkey, for example:\n  ${signCommand}`,
+      `then run:\n  ${loginCommand(o)} --bind --bind-challenge ${challenge.challengeId} --coldkey-signature <SIGNATURE>`,
+      `(or ${loginCommand(o)} --bind --coldkey-wallet <wallet> to sign with the btcli coldkey file here, at a terminal). Nothing was bound.`,
+    ].join("\n"), EXIT_BIND_NEEDS_SIGNATURE);
+  }
+  io.err(`Sign it with the coldkey, for example in another terminal:\n  ${signCommand}\n`);
+  for (let attempt = 1; ; attempt++) {
+    const raw = (await io.ask("Paste the signature (Enter alone cancels): ")).trim();
+    if (!raw) return undefined;
+    let signature: string;
+    try { signature = parseColdkeySignature(raw); } catch (error) {
+      if (attempt >= MAX_TRIES) throw error;
+      io.err(`${error instanceof Error ? error.message : String(error)}\n`);
+      continue;
+    }
+    const scheme = await verifyColdkeySignature(message, signature, target);
+    if (scheme) return send(challenge.challengeId, signature, scheme);
+    const why = `that signature is not coldkey ${target} signing this challenge`;
+    if (attempt >= MAX_TRIES) throw new Error(`${why}; nothing was bound`);
+    io.err(`${why}; check the wallet and that the message was copied exactly.\n`);
+  }
+}
+
 export async function cmdHotkeyLogin(o: HotkeyLoginOptions, io: PromptIO = processIO(), env: NodeJS.ProcessEnv = process.env): Promise<void> {
-  if (o.coldkey && o.bind !== true) throw new Error("--coldkey names the coldkey to bind to and goes with --bind");
+  for (const [flag, set] of [["--coldkey", o.coldkey], ["--coldkey-wallet", o.coldkeyWallet], ["--coldkey-signature", o.coldkeySignature], ["--bind-challenge", o.bindChallenge]] as const) {
+    if (set !== undefined && o.bind !== true) throw new Error(`${flag} ${flag === "--coldkey" ? "names the coldkey to bind to and goes" : "goes"} with --bind`);
+  }
+  if ((o.coldkeySignature === undefined) !== (o.bindChallenge === undefined)) {
+    throw new Error("--coldkey-signature and --bind-challenge go together: the signature is over the challenge an earlier `heyditto login --bind` printed");
+  }
+  if (o.coldkeySignature !== undefined && o.coldkeyWallet !== undefined) throw new Error("pass --coldkey-signature or --coldkey-wallet, not both");
   const ref = hotkeyReference(o, env);
   const { loadHotkey, isAddress, normalizeAddress } = await import("./hotkey.js");
   if (o.coldkey && !isAddress(o.coldkey)) throw new Error("--coldkey must be an SS58 address");
+  let walletDir: string | undefined;
+  let walletColdkey: string | undefined;
+  if (o.coldkeyWallet !== undefined) {
+    const { coldkeyWalletDir, coldkeyAddress } = await import("./coldkey.js");
+    walletDir = coldkeyWalletDir(o.coldkeyWallet, o.walletPath, env);
+    walletColdkey = await coldkeyAddress(walletDir);
+    if (o.coldkey && normalizeAddress(o.coldkey) !== walletColdkey) {
+      throw new Error(`--coldkey ${o.coldkey} is not the coldkey of wallet ${o.coldkeyWallet} (${walletColdkey})`);
+    }
+  }
   const key = await loadHotkey(ref.options, true, env);
   const stored: StoredHotkey = { ...ref.stored, address: key.address, scheme: key.scheme };
   const { discover } = await import("./client.js");
@@ -204,12 +378,13 @@ export async function cmdHotkeyLogin(o: HotkeyLoginOptions, io: PromptIO = proce
     return;
   }
 
-  // Bind to the coldkey: the hotkey consents by signing; the server checks the coldkey on chain.
+  // Bind to the coldkey's account: the hotkey consents by signing the
+  // requests, the coldkey by signing the server's challenge.
+  const named = o.coldkey ? normalizeAddress(o.coldkey) : walletColdkey;
   if (account.bound && o.bind === true) {
     const normalize = (address: string) => { try { return normalizeAddress(address); } catch { return address; } };
-    const asked = o.coldkey ? normalize(o.coldkey) : undefined;
     const current = account.coldkey ? normalize(account.coldkey) : undefined;
-    if (!asked || asked !== current) {
+    if (!named || named !== current) {
       io.err(`warning: this hotkey is already bound to coldkey ${terminalSafe(account.coldkey ?? "?", 64)}, so --bind changed nothing. To move it, revoke it from that account first (\`heyditto\` from another of its hotkeys, or the app).\n`);
     }
   }
@@ -217,29 +392,35 @@ export async function cmdHotkeyLogin(o: HotkeyLoginOptions, io: PromptIO = proce
     // Only a coldkey that owns the hotkey on chain is ever suggested. A coldkey
     // that merely opened a gamma deposit on it could be anyone (subtensor lets
     // any coldkey fund an unregistered hotkey), so binding to it must be named
-    // explicitly with --coldkey.
-    const owner = account.coldkeyProof === "owner" && account.coldkey ? account.coldkey : undefined;
+    // explicitly with --coldkey. Either way the coldkey must sign.
+    const owner = account.coldkeyProof === "owner" && account.coldkey && isAddress(account.coldkey) ? normalizeAddress(account.coldkey) : undefined;
     const funder = account.coldkeyProof === "deposit" && account.coldkey ? account.coldkey : undefined;
-    const target = o.coldkey ? normalizeAddress(o.coldkey) : owner;
+    const target = named ?? owner;
     let bind = false;
     if (o.bind === true) {
-      if (!target) throw new Error(funder
+      if (!target && o.bindChallenge === undefined) throw new Error(funder
         ? `--bind: no coldkey owns this hotkey on chain. Coldkey ${terminalSafe(funder, 64)} funded its gamma deposit, but anyone can fund a hotkey; if that coldkey is yours, pass --coldkey ${terminalSafe(funder, 64)}`
         : "--bind: Ditto found no coldkey that owns this hotkey on chain. Pass --coldkey <ss58> to name yours");
       bind = true;
     } else if (o.bind === undefined && target) {
       if (io.isTTY) {
-        const answer = (await io.ask(`This hotkey is registered to coldkey ${terminalSafe(target, 64)} on chain. Bind it to that coldkey's Ditto account (its balance and memories move there)? [y/N] `)).trim().toLowerCase();
+        const answer = (await io.ask(`This hotkey is registered to coldkey ${terminalSafe(target, 64)} on chain. Bind it to that coldkey's Ditto account (its balance and memories move there; the coldkey signs to agree)? [y/N] `)).trim().toLowerCase();
         bind = answer === "y" || answer === "yes";
       } else {
-        io.err(`note: this hotkey is registered to coldkey ${terminalSafe(target, 64)} on chain. Pass --bind to bind it to that coldkey's account, or --no-bind to keep it separate.\n`);
+        io.err(`note: this hotkey is registered to coldkey ${terminalSafe(target, 64)} on chain. Pass --bind to bind it to that coldkey's account (the coldkey signs a challenge), or --no-bind to keep it separate.\n`);
       }
     } else if (o.bind === undefined && funder) {
       io.err(`note: coldkey ${terminalSafe(funder, 64)} funded this hotkey's gamma deposit but does not own it on chain, and anyone can fund a hotkey. If that coldkey is yours, bind with \`heyditto login --hotkey … --bind --coldkey ${terminalSafe(funder, 64)}\`.\n`);
     }
     if (bind) {
-      account = await api.bind(target!);
-      io.err(`Bound to coldkey ${terminalSafe(target, 64)}.\n`);
+      const bound = await bindWithColdkey(api, o, io, env, key.address, target, walletDir);
+      if (bound) {
+        account = bound;
+        io.err(`Bound to coldkey ${terminalSafe(bound.coldkey ?? target, 64)}.\n`);
+      } else {
+        io.err("Not bound; this hotkey stays its own account.\n");
+        if (o.bind === true) throw new ExitError("Logged in, but the hotkey was not bound: no coldkey signature was given.", EXIT_BIND_NEEDS_SIGNATURE);
+      }
     }
   }
   io.out(describeAccount(account, key.address, normalizeAddress));

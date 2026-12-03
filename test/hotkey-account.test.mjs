@@ -10,10 +10,14 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { Keyring } from "@polkadot/keyring";
+import { u8aToHex } from "@polkadot/util";
+import { cryptoWaitReady, signatureVerify } from "@polkadot/util-crypto";
 import { verifyRequest } from "../dist/gamma/btauth.js";
 import { accountErrorHint, memoryOffNote } from "../dist/gamma/client.js";
 import { normalizeLoginCode, parseExpires, readCapped, terminalSafe } from "../dist/gamma/account.js";
-import { acceptTermsFlow, cmdApproveLoginCode, termsNotice } from "../dist/gamma/account-commands.js";
+import { acceptTermsFlow, cmdApproveLoginCode, cmdHotkeyLogin, termsNotice } from "../dist/gamma/account-commands.js";
+import { btcliSignCommand, canDecryptColdkey, checkChallenge, parseColdkeySignature } from "../dist/gamma/coldkey.js";
 
 const cliPath = fileURLToPath(new URL("../dist/cli.js", import.meta.url));
 
@@ -28,20 +32,54 @@ const TERMS = {
 
 function tmpdir() { return mkdtempSync(path.join(os.tmpdir(), "heyditto-hk-")); }
 
+const ALICE_URI = "//Alice";
+const CHARLIE_URI = "//Charlie";
+
+/** Bob's hotkey in wallet "w", and an unencrypted btcli coldkey for //Charlie in wallet "ck". */
 function bobWallet(home) {
   const wallets = path.join(home, "wallets");
   const dir = path.join(wallets, "w", "hotkeys");
   mkdirSync(dir, { recursive: true });
   writeFileSync(path.join(dir, "h"), JSON.stringify({ secretPhrase: "//Bob", ss58Address: BOB_SR }));
+  coldWallet(wallets, "ck", CHARLIE_URI, CHARLIE_SR);
   return wallets;
+}
+
+function coldWallet(wallets, name, uri, address) {
+  mkdirSync(path.join(wallets, name), { recursive: true });
+  writeFileSync(path.join(wallets, name, "coldkey"), JSON.stringify({ secretPhrase: uri, ss58Address: address }));
+  writeFileSync(path.join(wallets, name, "coldkeypub.txt"), JSON.stringify({ ss58Address: address }));
+}
+
+/** The real btcli-encrypted //Charlie coldkey (test/fixtures/btcli-coldkey-charlie), copied in as wallet `name`. */
+const ENCRYPTED_PASSWORD = "correct horse battery staple";
+function encryptedColdWallet(wallets, name) {
+  const fixture = fileURLToPath(new URL("./fixtures/btcli-coldkey-charlie/", import.meta.url));
+  mkdirSync(path.join(wallets, name), { recursive: true });
+  for (const f of ["coldkey", "coldkeypub.txt"]) writeFileSync(path.join(wallets, name, f), readFileSync(path.join(fixture, f)));
+}
+
+/** What `btcli wallet sign --no-use-hotkey` prints for `message`: the raw bytes signed, bare hex. */
+async function btcliSign(uri, message) {
+  await cryptoWaitReady();
+  const pair = new Keyring({ type: "sr25519", ss58Format: 42 }).addFromUri(uri);
+  return u8aToHex(pair.sign(new TextEncoder().encode(message))).slice(2);
+}
+
+/** The challenge text and id a non-TTY `login --bind` printed. */
+function printedChallenge(stderr) {
+  const message = /^ {2}(heyditto\.ai wants you to .*)$/m.exec(stderr)?.[1];
+  const id = /--bind-challenge (\S+) --coldkey-signature/.exec(stderr)?.[1];
+  assert.ok(message && id, `no challenge printed:\n${stderr}`);
+  return { message, id };
 }
 
 /** One server playing the services document, the Router (btauth/1) and the API host (Bearer). */
 async function mockDitto(t, opts = {}) {
-  const { routes = true, emptyBind = false, revokeError, refuseAccount, approveResult, apiKeyRevoked = false, bindError, termsAccepted = false, derivedColdkey = CHARLIE_SR, coldkeyProof = "owner", memoryOff = false, toolError = false, revokeBody, otherHotkey, hugeTerms = false, hugeTermsStatus = 200, revokeUncoded = false } = opts;
+  const { routes = true, emptyBind = false, revokeError, refuseAccount, approveResult, apiKeyRevoked = false, bindError, termsAccepted = false, derivedColdkey = CHARLIE_SR, coldkeyProof = "owner", memoryOff = false, toolError = false, revokeBody, otherHotkey, hugeTerms = false, hugeTermsStatus = 200, revokeUncoded = false, challengeMessage, targetChanged = false } = opts;
   const state = {
     requests: [], bound: false, coldkey: null, accepted: termsAccepted, accepts: [], binds: [], revoked: 0,
-    approvals: [], links: [], apiAccepted: termsAccepted,
+    approvals: [], links: [], apiAccepted: termsAccepted, challenges: new Map(), bindAttempts: [],
   };
   const seen = new Set();
   let mcpInitialized = false;
@@ -139,11 +177,32 @@ async function mockDitto(t, opts = {}) {
         if (refuseAccount) return json(401, { error: { code: refuseAccount, message: "refused" } });
         return json(200, account());
       }
+      // Bind v2: the coldkey signs a single-use challenge bound to (hotkey, coldkey); verified
+      // like walletsig.Verify (raw bytes or the polkadot.js <Bytes> wrapping), consumed on use.
+      if (p === "/v1/gamma/account/bind-challenges" && req.method === "POST") {
+        const b = JSON.parse(text);
+        if (typeof b.coldkey !== "string") return json(400, { error: { code: "invalid_request", message: "coldkey" } });
+        const challengeId = `ch-${state.challenges.size + 1}-${Math.random().toString(16).slice(2, 10)}`;
+        const expiresAt = new Date(Date.now() + 600_000).toISOString();
+        const message = challengeMessage ?? `heyditto.ai wants you to add hotkey ${caller.hotkey} to the Ditto account of coldkey ${b.coldkey} (a new Ditto account). Nonce: ${challengeId}. Expires: ${expiresAt}. Chain: 0x2f0555cc76fc2840a25a6ea3b9637146806f1f44b090c175ffde2a7e5ab36c03`;
+        state.challenges.set(challengeId, { hotkey: caller.hotkey, coldkey: b.coldkey, message, used: false });
+        return json(200, { challengeId, message, expiresAt });
+      }
       if (p === "/v1/gamma/account/bind" && req.method === "POST") {
         const b = JSON.parse(text);
-        state.binds.push({ hotkey: caller.hotkey, ...b });
+        state.bindAttempts.push({ hotkey: caller.hotkey, ...b });
+        if (!b.challengeId) return json(400, { error: { code: "coldkey_signature_required", message: "sign a bind challenge" } });
+        const c = state.challenges.get(b.challengeId);
+        if (!c || c.used || c.hotkey !== caller.hotkey) return json(410, { error: { code: "bind_challenge_gone", message: "gone" } });
+        const valid = [c.message, `<Bytes>${c.message}</Bytes>`].some((form) => {
+          try { const r = signatureVerify(new TextEncoder().encode(form), b.coldkeySignature, c.coldkey); return r.isValid && r.crypto === b.cryptoType; } catch { return false; }
+        });
+        if (!valid) return json(401, { error: { code: "coldkey_signature_invalid", message: "bad coldkey signature" } });
+        c.used = true;
+        if (targetChanged) return json(409, { error: { code: "bind_target_changed", message: "changed" } });
         if (bindError) return json(bindError.status, { error: { code: bindError.code, message: "refused" } });
-        state.bound = true; state.coldkey = b.coldkey;
+        state.binds.push({ hotkey: caller.hotkey, coldkey: c.coldkey });
+        state.bound = true; state.coldkey = c.coldkey;
         if (emptyBind) { res.writeHead(200); return res.end(); }
         return json(200, account());
       }
@@ -258,11 +317,13 @@ test("non-TTY login: bind is offered as a flag, terms need --accept-terms, exit 
   assertNoApiKey(m.state.requests);
 });
 
-test("login --hotkey --bind --accept-terms binds to the derived coldkey and records a cli-flag acceptance", async (t) => {
+test("login --hotkey --bind --coldkey-wallet --accept-terms binds to the derived coldkey and records a cli-flag acceptance", async (t) => {
   const m = await mockDitto(t);
-  const { r } = await hotkeyLogin(t, m, ["--bind", "--accept-terms"]);
+  const { r } = await hotkeyLogin(t, m, ["--bind", "--coldkey-wallet", "ck", "--accept-terms"]);
   assert.equal(r.status, 0, r.stderr);
   assert.deepEqual(m.state.binds, [{ hotkey: BOB_SR, coldkey: CHARLIE_SR }]);
+  assert.match(r.stderr, /that coldkey signs this one-time challenge/);
+  assert.doesNotMatch(r.stderr, /Password/, "an unencrypted coldkey file needs no password");
   assert.deepEqual(m.state.accepts, [{ via: "router", hotkey: BOB_SR, tosId: TERMS.tosId, aiConsentVersion: "v4", method: "cli-flag" }]);
   assert.match(r.stdout, new RegExp(`Coldkey:\\s+${CHARLIE_SR} \\(this hotkey is bound`));
   // Every account call was signed by the hotkey for the publisher.
@@ -282,15 +343,15 @@ test("login --no-bind never binds; --bind without a provable coldkey asks for --
   const { r: n } = await hotkeyLogin(t, none, ["--bind"]);
   assert.equal(n.status, 1);
   assert.match(n.stderr, /Pass --coldkey <ss58>/);
-  const explicit = await hotkeyLogin(t, none, ["--bind", "--coldkey", CHARLIE_SR]);
+  const explicit = await hotkeyLogin(t, none, ["--bind", "--coldkey", CHARLIE_SR, "--coldkey-wallet", "ck"]);
   assert.equal(explicit.r.status, 0, explicit.r.stderr);
   assert.deepEqual(none.state.binds.map((b) => b.coldkey), [CHARLIE_SR]);
 });
 
-test("a refused bind explains coldkey_not_proven and already_bound_elsewhere", async (t) => {
-  for (const [code, status, re] of [["coldkey_not_proven", 403, /could not prove on chain that this coldkey controls the hotkey/], ["already_bound_elsewhere", 409, /already bound to a different coldkey account/]]) {
+test("a refused bind explains already_bound_elsewhere and coldkey_in_use", async (t) => {
+  for (const [code, status, re] of [["coldkey_in_use", 409, /registered on Ditto as a payment key/], ["already_bound_elsewhere", 409, /already bound to a different coldkey account/]]) {
     const m = await mockDitto(t, { termsAccepted: true, bindError: { status, code } });
-    const { r } = await hotkeyLogin(t, m, ["--bind"]);
+    const { r } = await hotkeyLogin(t, m, ["--bind", "--coldkey-wallet", "ck"]);
     assert.equal(r.status, 1, code);
     assert.match(r.stderr, new RegExp(`HTTP ${status} ${code}`));
     assert.match(r.stderr, re);
@@ -394,7 +455,7 @@ test("bind suggests only an on-chain owner; a coldkey that only funded the depos
   assert.equal(blind.r.status, 1);
   assert.match(blind.r.stderr, new RegExp(`no coldkey owns this hotkey on chain.*pass --coldkey ${CHARLIE_SR}`));
   assert.equal(m.state.binds.length, 0, "--bind alone never binds to a mere depositor");
-  const named = await hotkeyLogin(t, m, ["--bind", "--coldkey", CHARLIE_SR]);
+  const named = await hotkeyLogin(t, m, ["--bind", "--coldkey", CHARLIE_SR, "--coldkey-wallet", "ck"]);
   assert.equal(named.r.status, 0, named.r.stderr);
   assert.deepEqual(m.state.binds.map((b) => b.coldkey), [CHARLIE_SR]);
 });
@@ -646,7 +707,7 @@ test("review fixes: a fixable btauth refusal keeps the login; --coldkey needs --
 
 test("review fixes: an empty success body from a signed account route is an error, not a crash", async (t) => {
   const m = await mockDitto(t, { termsAccepted: true, emptyBind: true });
-  const { r } = await hotkeyLogin(t, m, ["--bind"]);
+  const { r } = await hotkeyLogin(t, m, ["--bind", "--coldkey-wallet", "ck"]);
   assert.equal(r.status, 1);
   assert.match(r.stderr, /POST \/v1\/gamma\/account\/bind: the server answered with an empty body/);
   assert.doesNotMatch(r.stderr, /TypeError/);
@@ -692,7 +753,7 @@ test("units: durations, codes, terminal-safe text, error hints, memory header", 
   assert.equal(normalizeLoginCode(" ab cd ef gh "), "ABCD-EFGH");
   for (const bad of ["ABC-EFGH", "ABCD-EFGH-I", "ABCD/EFGH"]) assert.throws(() => normalizeLoginCode(bad), undefined, bad);
   assert.equal(terminalSafe("a\u001b[31mb\u202ec\nd\te\r"), "a[31mbc\nd\te");
-  for (const code of ["terms_not_accepted", "session_expired", "coldkey_not_proven", "terms_version_stale"]) assert.notEqual(accountErrorHint(code), "", code);
+  for (const code of ["terms_not_accepted", "session_expired", "coldkey_not_proven", "terms_version_stale", "coldkey_signature_invalid", "bind_challenge_gone", "coldkey_signature_required", "bind_target_changed", "coldkey_in_use"]) assert.notEqual(accountErrorHint(code), "", code);
   assert.match(accountErrorHint("session_expired"), /heyditto login-link/);
   assert.equal(accountErrorHint("other"), "");
   assert.match(memoryOffNote(new Headers({ "X-Ditto-Memory": "off; reason=terms_not_accepted" })), /heyditto terms accept/);
@@ -753,7 +814,7 @@ test("review fixes: hotkey-only commands use the saved hotkey even with DITTO_AP
 
 test("review fixes: --bind on an already-bound hotkey warns that nothing changed", async (t) => {
   const m = await mockDitto(t, { termsAccepted: true });
-  const first = await hotkeyLogin(t, m, ["--bind"]);
+  const first = await hotkeyLogin(t, m, ["--bind", "--coldkey-wallet", "ck"]);
   assert.equal(first.r.status, 0, first.r.stderr);
   const again = await runIn(first.home, m, ["login", "--hotkey", "w/h", "--wallet-path", first.wallets, "--bind", "--coldkey", BOB_SR]);
   assert.equal(again.status, 0, again.stderr);
@@ -786,4 +847,186 @@ test("review fixes: an uncoded 401 on revoke keeps the hotkey login; an oversize
   const terms = await runIn(apiHome, m, ["terms"]);
   assert.equal(terms.status, 1);
   assert.match(terms.stderr, /HTTP 502/);
+});
+
+// ---------------------------------------------------------------------------
+// Bind v2: the coldkey signs a server challenge (owner decision 2026-12-03)
+
+test("bind v2 without a terminal or a signature prints the challenge and the btcli command, binds nothing, exits 3; the signature made elsewhere then binds", async (t) => {
+  const m = await mockDitto(t, { termsAccepted: true });
+  const { home, wallets, r } = await hotkeyLogin(t, m, ["--bind"]);
+  assert.equal(r.status, 3, r.stderr);
+  assert.equal(m.state.binds.length + m.state.bindAttempts.length, 0, "nothing bound, no bind request");
+  assert.equal(config(home).hotkey.address, BOB_SR, "the login itself is saved");
+  const { message, id } = printedChallenge(r.stderr);
+  assert.ok(message.includes(BOB_SR) && message.includes(CHARLIE_SR));
+  // The exact btcli invocation, coldkey (not hotkey), message single-quoted.
+  assert.ok(r.stderr.includes(`btcli wallet sign --wallet-name <your-wallet> --no-use-hotkey --message '${message}'`), r.stderr);
+  assert.ok(r.stderr.includes(`heyditto login --hotkey 'w/h' --wallet-path '${wallets}' --bind --bind-challenge ${id} --coldkey-signature <SIGNATURE>`), r.stderr);
+
+  // Negative controls: the wrong coldkey, and the right coldkey over other text, are refused and bind nothing.
+  for (const sig of [await btcliSign(ALICE_URI, message), await btcliSign(CHARLIE_URI, `${message} `)]) {
+    const bad = await runIn(home, m, ["login", "--hotkey", "w/h", "--wallet-path", wallets, "--bind", "--bind-challenge", id, "--coldkey-signature", sig]);
+    assert.equal(bad.status, 1, bad.stderr);
+    assert.match(bad.stderr, /HTTP 401 coldkey_signature_invalid/);
+    assert.match(bad.stderr, /exact challenge text/);
+  }
+  assert.equal(m.state.binds.length, 0);
+
+  // btcli prints bare hex; it is sent as 0x hex with the hotkey's btauth/1 signature on the request.
+  const good = await runIn(home, m, ["login", "--hotkey", "w/h", "--wallet-path", wallets, "--bind", "--bind-challenge", id, "--coldkey-signature", await btcliSign(CHARLIE_URI, message)]);
+  assert.equal(good.status, 0, good.stderr);
+  assert.deepEqual(m.state.binds, [{ hotkey: BOB_SR, coldkey: CHARLIE_SR }]);
+  const sent = m.state.bindAttempts.at(-1);
+  assert.equal(sent.challengeId, id);
+  assert.match(sent.coldkeySignature, /^0x[0-9a-f]{128}$/);
+  assert.equal(sent.cryptoType, "sr25519");
+  assert.match(good.stdout, /this hotkey is bound/);
+  assertNoApiKey(m.state.requests);
+});
+
+test("bind v2: a used challenge is gone; a changed target and a refused old body are explained", async (t) => {
+  const m = await mockDitto(t, { termsAccepted: true });
+  const { home, wallets, r } = await hotkeyLogin(t, m, ["--bind"]);
+  const { message, id } = printedChallenge(r.stderr);
+  const sig = await btcliSign(CHARLIE_URI, message);
+  const args = ["login", "--hotkey", "w/h", "--wallet-path", wallets, "--bind", "--bind-challenge", id, "--coldkey-signature", `0x${sig}`];
+  assert.equal((await runIn(home, m, args)).status, 0);
+  // Unbound again server-side, the same signed challenge cannot be replayed.
+  m.state.bound = false;
+  const replay = await runIn(home, m, args);
+  assert.equal(replay.status, 1);
+  assert.match(replay.stderr, /HTTP 410 bind_challenge_gone/);
+  assert.match(replay.stderr, /expired \(they last 10 minutes\), was already used/);
+  assert.equal(m.state.binds.length, 1);
+
+  const moved = await mockDitto(t, { termsAccepted: true, targetChanged: true });
+  const mv = await hotkeyLogin(t, moved, ["--bind", "--coldkey-wallet", "ck"]);
+  assert.equal(mv.r.status, 1);
+  assert.match(mv.r.stderr, /HTTP 409 bind_target_changed.*account changed after the challenge/s);
+  assert.match(accountErrorHint("coldkey_signature_required"), /update heyditto/);
+});
+
+test("bind v2: a challenge that is not one line naming both keys is never signed", async (t) => {
+  for (const challengeMessage of [`heyditto.ai wants you to add hotkey ${BOB_SR} to coldkey ${ALICE_SR}`, `heyditto.ai ${BOB_SR} ${CHARLIE_SR}\nsecond line`, "\u0000\u0001binary"]) {
+    const m = await mockDitto(t, { termsAccepted: true, challengeMessage });
+    const { r } = await hotkeyLogin(t, m, ["--bind", "--coldkey-wallet", "ck"]);
+    assert.equal(r.status, 1, r.stderr);
+    assert.match(r.stderr, /refusing to sign/);
+    assert.equal(m.state.bindAttempts.length, 0);
+  }
+});
+
+test("bind v2 flag rules: signature and challenge go together and with --bind; the wallet must hold the named coldkey", async (t) => {
+  const m = await mockDitto(t, { termsAccepted: true });
+  const home = tmpdir();
+  const wallets = bobWallet(home);
+  coldWallet(wallets, "alice", ALICE_URI, ALICE_SR);
+  const base = ["login", "--hotkey", "w/h", "--wallet-path", wallets];
+  for (const [extra, re] of [
+    [["--coldkey-wallet", "ck"], /--coldkey-wallet goes with --bind/],
+    [["--bind", "--coldkey-signature", "00"], /go together/],
+    [["--bind", "--bind-challenge", "x"], /go together/],
+    [["--bind", "--coldkey-wallet", "ck", "--bind-challenge", "x", "--coldkey-signature", "00"], /not both/],
+    [["--bind", "--coldkey", CHARLIE_SR, "--coldkey-wallet", "alice"], /is not the coldkey of wallet alice/],
+    [["--bind", "--coldkey-wallet", "../ck"], /wallet name, not a path/],
+    [["--bind", "--coldkey-wallet", "missing"], /no btcli coldkey at/],
+    [["--bind", "--bind-challenge", "x", "--coldkey-signature", "abc"], /64 bytes of hex/],
+  ]) {
+    const r = await runIn(home, m, [...base, ...extra]);
+    assert.equal(r.status, 1, `${extra.join(" ")}: ${r.stderr}`);
+    assert.match(r.stderr, re, extra.join(" "));
+  }
+  assert.equal(m.state.bindAttempts.length, 0);
+  assert.equal((await runIn(home, m, ["login", API_KEY, "--coldkey-wallet", "ck"])).status, 1, "coldkey flags need a hotkey login");
+});
+
+test("bind v2 with btcli's encrypted coldkey file: DITTO_COLDKEY_PASSWORD signs; a wrong one, or none without a terminal, binds nothing", { skip: !canDecryptColdkey() && "needs Node 24.7+ crypto.argon2" }, async (t) => {
+  const m = await mockDitto(t, { termsAccepted: true });
+  const home = tmpdir();
+  const wallets = bobWallet(home);
+  encryptedColdWallet(wallets, "enc");
+  const args = ["login", "--hotkey", "w/h", "--wallet-path", wallets, "--bind", "--coldkey-wallet", "enc"];
+  const none = await runIn(home, m, args);
+  assert.equal(none.status, 3, none.stderr);
+  assert.match(none.stderr, /run this at a terminal to type its password, or set DITTO_COLDKEY_PASSWORD/);
+  assert.ok(none.stderr.includes("btcli wallet sign --wallet-name 'enc' --no-use-hotkey --message"), none.stderr);
+  const wrong = await runIn(home, m, args, { DITTO_COLDKEY_PASSWORD: "not it" });
+  assert.equal(wrong.status, 1);
+  assert.match(wrong.stderr, /wrong password for .*coldkey/);
+  assert.equal(m.state.bindAttempts.length, 0);
+  const right = await runIn(home, m, args, { DITTO_COLDKEY_PASSWORD: ENCRYPTED_PASSWORD });
+  assert.equal(right.status, 0, right.stderr);
+  assert.deepEqual(m.state.binds, [{ hotkey: BOB_SR, coldkey: CHARLIE_SR }]);
+  // Neither the password nor the secret is written or printed.
+  for (const out of [none, wrong, right]) assert.equal((out.stdout + out.stderr).includes(ENCRYPTED_PASSWORD), false);
+  const cfg = readFileSync(path.join(home, "cfg", "config.json"), "utf8");
+  assert.equal(cfg.includes(ENCRYPTED_PASSWORD) || /coldkey/i.test(cfg) || cfg.includes("Charlie"), false);
+});
+
+/** cmdHotkeyLogin in this process with a scripted terminal. */
+async function ttyLogin(t, m, o, { answers = [], secrets = [], env = {} } = {}) {
+  const home = tmpdir();
+  const wallets = bobWallet(home);
+  encryptedColdWallet(wallets, "enc");
+  const prev = process.env.DITTO_CONFIG_DIR;
+  process.env.DITTO_CONFIG_DIR = path.join(home, "cfg");
+  t.after(() => { if (prev === undefined) delete process.env.DITTO_CONFIG_DIR; else process.env.DITTO_CONFIG_DIR = prev; });
+  const err = [], asked = [], secretAsked = [];
+  const io = {
+    isTTY: true,
+    out: () => {},
+    err: (x) => err.push(x),
+    ask: async (q) => { asked.push(q); const a = answers.shift(); return typeof a === "function" ? a(err.join("")) : (a ?? ""); },
+    askSecret: async (q) => { secretAsked.push(q); return secrets.shift() ?? ""; },
+  };
+  const env2 = { DITTO_GAMMA_SERVICES_URL: m.services, DITTO_GAMMA_ALLOW_UNTRUSTED_ORIGIN: "1", ...env };
+  let error;
+  try { await cmdHotkeyLogin({ hotkey: "w/h", walletPath: wallets, ...o }, io, env2); } catch (e) { error = e; }
+  return { error, err: err.join(""), asked, secretAsked };
+}
+
+const challengeOf = (text) => /^ {2}(heyditto\.ai wants you to .*)$/m.exec(text)[1];
+
+test("bind v2 at a terminal: the prompt, then a pasted btcli signature binds; a bad paste is re-asked and never sent", async (t) => {
+  const m = await mockDitto(t, { termsAccepted: true });
+  const r = await ttyLogin(t, m, {}, { answers: ["y", "nonsense", async (text) => btcliSign(ALICE_URI, challengeOf(text)), async (text) => btcliSign(CHARLIE_URI, challengeOf(text))] });
+  assert.equal(r.error, undefined, r.err);
+  assert.match(r.asked[0], /Bind it to that coldkey's Ditto account .*the coldkey signs to agree/);
+  assert.equal(r.asked.filter((q) => /Paste the signature/.test(q)).length, 3);
+  assert.match(r.err, /64 bytes of hex/);
+  assert.match(r.err, new RegExp(`not coldkey ${CHARLIE_SR} signing this challenge`));
+  assert.equal(m.state.bindAttempts.length, 1, "only the verified signature is sent");
+  assert.deepEqual(m.state.binds, [{ hotkey: BOB_SR, coldkey: CHARLIE_SR }]);
+
+  const cancel = await mockDitto(t, { termsAccepted: true });
+  const c = await ttyLogin(t, cancel, { bind: true }, { answers: [""] });
+  assert.equal(c.error?.exitCode, 3, "an explicit --bind that ends unsigned exits 3");
+  assert.equal(cancel.state.bindAttempts.length, 0);
+});
+
+test("bind v2 at a terminal with --coldkey-wallet: the password is asked without echo, a wrong one is asked again", { skip: !canDecryptColdkey() && "needs Node 24.7+ crypto.argon2" }, async (t) => {
+  const m = await mockDitto(t, { termsAccepted: true });
+  const r = await ttyLogin(t, m, { bind: true, coldkeyWallet: "enc" }, { secrets: ["nope", ENCRYPTED_PASSWORD] });
+  assert.equal(r.error, undefined, r.err);
+  assert.equal(r.secretAsked.length, 2);
+  assert.match(r.secretAsked[0], /Password for the coldkey of wallet enc \(not shown, never saved\)/);
+  assert.match(r.err, /wrong password .*try again/);
+  assert.equal(r.err.includes(ENCRYPTED_PASSWORD), false);
+  assert.deepEqual(m.state.binds, [{ hotkey: BOB_SR, coldkey: CHARLIE_SR }]);
+});
+
+test("coldkey units: signatures, the btcli command and challenge checks", () => {
+  const sig = "ab".repeat(64);
+  assert.equal(parseColdkeySignature(sig), `0x${sig}`);
+  assert.equal(parseColdkeySignature(` 0X${sig.toUpperCase()} `), `0x${sig}`);
+  for (const bad of ["", "0x", "ab".repeat(63), `${"ab".repeat(64)}zz`]) assert.throws(() => parseColdkeySignature(bad), /64 bytes/, bad);
+  assert.equal(btcliSignCommand("it's", "w"), `btcli wallet sign --wallet-name 'w' --no-use-hotkey --message 'it'\\''s'`);
+  assert.match(btcliSignCommand("m", "../x"), /--wallet-name <your-wallet>/);
+  const ok = { challengeId: "c1", message: `heyditto.ai hotkey ${BOB_SR} coldkey ${CHARLIE_SR}` };
+  assert.equal(checkChallenge(ok, BOB_SR, CHARLIE_SR), ok);
+  for (const bad of [undefined, { ...ok, challengeId: "" }, { ...ok, challengeId: "a b" }, { ...ok, message: `${ok.message}‮` }, { ...ok, message: "x".repeat(1025) + BOB_SR + CHARLIE_SR }]) {
+    assert.throws(() => checkChallenge(bad, BOB_SR, CHARLIE_SR));
+  }
+  assert.throws(() => checkChallenge(ok, BOB_SR, ALICE_SR), /does not name this hotkey and coldkey/);
 });

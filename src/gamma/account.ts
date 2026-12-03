@@ -11,6 +11,7 @@
  */
 import { ApiError, apiBase, apiFetch } from "../api.js";
 import { type SignedClient, GammaHTTPError, accountErrorHint, apiURL, signedFetch } from "./client.js";
+import type { BindChallenge } from "./coldkey.js";
 
 /** The public terms document is fetched without a credential; never buffer more than this. */
 export const TERMS_MAX_BYTES = 1 << 20;
@@ -163,7 +164,12 @@ export class HotkeyAccountAPI implements AccountAPI {
   constructor(readonly client: SignedClient) {}
 
   account(): Promise<HotkeyAccount> { return signed(this.client, "GET", "/v1/gamma/account"); }
-  bind(coldkey: string): Promise<HotkeyAccount> { return signed(this.client, "POST", "/v1/gamma/account/bind", { coldkey }); }
+  /** A single-use challenge (10 minutes) the coldkey signs to consent to this hotkey's bind. */
+  bindChallenge(coldkey: string): Promise<BindChallenge> { return signed(this.client, "POST", "/v1/gamma/account/bind-challenges", { coldkey }); }
+  /** Binds with both consents: this request's hotkey signature and the coldkey's signature over the challenge. */
+  bind(input: { challengeId: string; coldkeySignature: string; cryptoType: "sr25519" | "ed25519" }): Promise<HotkeyAccount> {
+    return signed(this.client, "POST", "/v1/gamma/account/bind", input);
+  }
   createClaimLink(): Promise<ClaimLink> { return signed(this.client, "POST", "/v1/gamma/account/claim-links", {}); }
 
   currentTerms(): Promise<TermsDocument> {

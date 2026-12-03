@@ -39,6 +39,16 @@ export DITTO_API_KEY=ditto_mcp_...
 heyditto login --hotkey my_wallet/my_hotkey      # asks to bind to its coldkey, shows the terms
 heyditto chat "hello"
 
+# Binding the hotkey into its coldkey's Ditto account needs the COLDKEY's
+# signature over a one-time challenge (valid 10 minutes). Either sign here with
+# the btcli coldkey file (password typed at the terminal, never saved; scripts
+# may set DITTO_COLDKEY_PASSWORD; needs Node.js 24.7+ for an encrypted file):
+heyditto login --hotkey my_wallet/my_hotkey --bind --coldkey-wallet my_wallet
+# ...or sign elsewhere: without --coldkey-wallet, login prints the challenge and
+#   btcli wallet sign --wallet-name my_wallet --no-use-hotkey --message '<challenge>'
+# (at a terminal, paste the signature; otherwise it exits 3 and you run)
+heyditto login --hotkey my_wallet/my_hotkey --bind --bind-challenge <id> --coldkey-signature <hex>
+
 # Sign a browser in with a hotkey login (an API key cannot)
 heyditto login-link --expires 24h                # one-time link
 heyditto login --approve ABCD-EFGH               # a code shown on app.heyditto.ai; needs a terminal
