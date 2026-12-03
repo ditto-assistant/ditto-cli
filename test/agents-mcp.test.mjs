@@ -37,6 +37,10 @@ const replies = {
     : args.wait_seconds === 0
       ? { message_id: "m-1", status: "pending", url: "https://app.heyditto.ai/chat/agent-triage" }
       : { message_id: "m-1", status: "completed", answer: "ditto-app#2137 has the most reporters." },
+  update_agent: (args) => args.agent === "main"
+    ? null
+    : { id: args.agent, name: "Scratch", status: args.archived ? "archived" : "active",
+        note: args.agent === "agent-old" ? "It was already archived; nothing changed." : "Archived: it no longer appears in list_agents." },
   get_agent_message: (args) => args.message_id === "gone" ? null : args.message_id === "empty" ? { message_id: "empty", status: "completed" } : ({ message_id: "m-1", status: "completed", answer: "ditto-app#2137 has the most reporters." }),
 };
 
@@ -135,6 +139,35 @@ test("agents commands call the MCP agent-chat tools", async () => {
     r = await run(["agents", "message", "gone"], base, dir);
     assert.equal(r.code, 1);
     assert.match(r.stderr, /error: no message gone sent by you/);
+
+    // archive/restore call update_agent once per agent and keep going past a refusal.
+    let before = calls.length;
+    r = await run(["agents", "archive", "agent-scratch", "main", "agent-old"], base, dir);
+    assert.equal(r.code, 1, "a refused agent fails the command");
+    assert.deepEqual(calls.slice(before).map(c => [c.name, c.arguments]), [
+      ["update_agent", { agent: "agent-scratch", archived: true }],
+      ["update_agent", { agent: "main", archived: true }],
+      ["update_agent", { agent: "agent-old", archived: true }],
+    ]);
+    assert.match(r.stdout, /^archived\tagent-scratch\tScratch$/m);
+    assert.match(r.stdout, /^unchanged\tagent-old\tScratch$/m);
+    assert.match(r.stdout, /2 of 3 archived, 1 failed/);
+    assert.match(r.stderr, /error: main: /);
+
+    r = await run(["agents", "archive", "--space", "omniaura/feedback-triager", "--output", "json", "agent-scratch"], base, dir);
+    assert.equal(r.code, 0, r.stderr);
+    assert.deepEqual(last().arguments, { space: "omniaura/feedback-triager", agent: "agent-scratch", archived: true });
+    assert.deepEqual(JSON.parse(r.stdout), [{ agent: "agent-scratch", ok: true, name: "Scratch", status: "archived", note: "Archived: it no longer appears in list_agents." }]);
+
+    r = await run(["agents", "restore", "agent-scratch"], base, dir);
+    assert.equal(r.code, 0, r.stderr);
+    assert.deepEqual(last(), { name: "update_agent", arguments: { agent: "agent-scratch", archived: false } });
+    assert.match(r.stdout, /^restored\tagent-scratch\tScratch$/m);
+
+    before = calls.length;
+    r = await run(["agents", "archive"], base, dir);
+    assert.notEqual(r.code, 0);
+    assert.equal(calls.length, before, "archive with no agent called a tool");
 
     assert.deepEqual(rest, [], "agents must not call REST endpoints");
   } finally {

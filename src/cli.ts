@@ -21,6 +21,9 @@ import {
   printAgents,
   printAgentThreads,
   printAgentMessage,
+  agentStatusChange,
+  printAgentStatusChanges,
+  type AgentStatusChange,
   type AgentMessageResult,
   cmdSessions,
   cmdSessionsRm,
@@ -1511,6 +1514,38 @@ your own workspace or an app workspace.`,
       }),
     `  heyditto agents message 6f1c2a8e-3b4d-4e5f-8a9b-0c1d2e3f4a5b --wait 300`,
   );
+  for (const [verb, archived] of [["archive", true], ["restore", false]] as const) {
+    addExamples(
+      agents
+        .command(`${verb} <agent...>`)
+        .description(
+          archived
+            ? "archive Ditto agents: they leave heyditto agents and the app's agent list, and their conversations are kept (the Main Agent cannot be archived)"
+            : "restore archived Ditto agents to heyditto agents and the app's agent list",
+        )
+        .addOption(spaceOption())
+        .addOption(outputOption())
+        .action(async (ids: string[], options: AgentChatOptions) => {
+          const format = parseOutputFormat(options.output);
+          const results = await withMcp(async (call) => {
+            const out: AgentStatusChange[] = [];
+            // One call per agent: a refused or unknown id is reported and the rest still run.
+            for (const id of ids) {
+              const { isError, text } = await call("update_agent", { ...agentChatArgs(options), agent: id, archived });
+              out.push(agentStatusChange(id, isError, text));
+            }
+            return out;
+          });
+          if (format === "text") printAgentStatusChanges(verb, results);
+          else process.stdout.write(`${JSON.stringify(results, null, 2)}\n`);
+          if (results.some((r) => !r.ok)) process.exit(1);
+        }),
+      archived
+        ? `  heyditto agents archive agent-research agent-scratch
+  heyditto agents archive --space acme/research agent-old --output json`
+        : `  heyditto agents restore agent-research`,
+    );
+  }
 
   const sessions = program
     .command("sessions")
