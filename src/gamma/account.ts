@@ -95,7 +95,8 @@ async function api<T>(path: string, init: { method?: string; body?: unknown; aut
 
 async function signed<T>(c: SignedClient, method: string, path: string, body?: unknown): Promise<T> {
   const res = await signedFetch(c, method, apiURL(c.discovery, path), body);
-  if (!res.text.trim()) return undefined as T;
+  // Every account route answers a JSON object; an empty success is malformed.
+  if (!res.text.trim()) throw new Error(`${method} ${path}: the server answered with an empty body`);
   try { return JSON.parse(res.text) as T; } catch { throw new Error(`${method} ${path}: the server answered with something other than JSON`); }
 }
 

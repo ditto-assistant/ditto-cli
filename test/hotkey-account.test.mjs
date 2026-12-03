@@ -38,7 +38,7 @@ function bobWallet(home) {
 
 /** One server playing the services document, the Router (btauth/1) and the API host (Bearer). */
 async function mockDitto(t, opts = {}) {
-  const { routes = true, revokeError, refuseAccount, approveResult, apiKeyRevoked = false, bindError, termsAccepted = false, derivedColdkey = CHARLIE_SR, memoryOff = false } = opts;
+  const { routes = true, emptyBind = false, revokeError, refuseAccount, approveResult, apiKeyRevoked = false, bindError, termsAccepted = false, derivedColdkey = CHARLIE_SR, memoryOff = false } = opts;
   const state = {
     requests: [], bound: false, coldkey: null, accepted: termsAccepted, accepts: [], binds: [], revoked: 0,
     approvals: [], links: [], apiAccepted: termsAccepted,
@@ -143,6 +143,7 @@ async function mockDitto(t, opts = {}) {
         state.binds.push({ hotkey: caller.hotkey, ...b });
         if (bindError) return json(bindError.status, { error: { code: bindError.code, message: "refused" } });
         state.bound = true; state.coldkey = b.coldkey;
+        if (emptyBind) { res.writeHead(200); return res.end(); }
         return json(200, account());
       }
       if (p === "/v1/gamma/account/terms/accept" && req.method === "POST") {
@@ -586,6 +587,14 @@ test("review fixes: a fixable btauth refusal keeps the login; --coldkey needs --
   const c = await hotkeyLogin(t, m, ["--coldkey", CHARLIE_SR]);
   assert.equal(c.r.status, 1);
   assert.match(c.r.stderr, /goes with --bind/);
+});
+
+test("review fixes: an empty success body from a signed account route is an error, not a crash", async (t) => {
+  const m = await mockDitto(t, { termsAccepted: true, emptyBind: true });
+  const { r } = await hotkeyLogin(t, m, ["--bind"]);
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /POST \/v1\/gamma\/account\/bind: the server answered with an empty body/);
+  assert.doesNotMatch(r.stderr, /TypeError/);
 });
 
 // ---------------------------------------------------------------------------
