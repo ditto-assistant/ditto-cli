@@ -241,7 +241,7 @@ function parseError(text: string): { code?: string; message?: string } {
     const j = JSON.parse(text) as { error?: unknown; message?: unknown; code?: unknown };
     if (typeof j.error === "string") return { code: j.error, message: typeof j.message === "string" ? j.message : undefined };
     // Ditto's generic API errors: {"message": "...", "code": "..."}.
-    if (j.error === undefined && typeof j.code === "string") return { code: j.code, message: typeof j.message === "string" ? j.message : undefined };
+    if (j.error == null && typeof j.code === "string") return { code: j.code, message: typeof j.message === "string" ? j.message : undefined };
     if (j.error && typeof j.error === "object") {
       const e = j.error as { code?: unknown; type?: unknown; message?: unknown };
       return { code: typeof e.code === "string" ? e.code : typeof e.type === "string" ? e.type : undefined, message: typeof e.message === "string" ? e.message : undefined };

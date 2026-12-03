@@ -927,6 +927,7 @@ interface StatusReport {
   version: string;
   endpoint: string;
   apiKey: { present: boolean; source: ApiKeySource };
+  hotkey?: { address: string; source: string };
   agent?: {
     enabled: boolean;
     accountID?: string;
@@ -954,6 +955,8 @@ async function cmdStatus(options: CommonOptions): Promise<void> {
     apiKey: { present: !!key, source },
   };
   if (session) report.session = { id: session.id, name: session.name, source: session.source };
+  // A saved hotkey login is a login too: search, fetch and chat sign with it.
+  if (!key && stored?.hotkey?.address) report.hotkey = { address: stored.hotkey.address, source: stored.hotkey.source };
   const profile = await selectedProfile();
   if (profile.profile.endpoint) report.defaultEndpoint = profile.profile.endpoint;
   if (!profile.implicit || profile.source !== "active") {
@@ -990,7 +993,7 @@ async function cmdStatus(options: CommonOptions): Promise<void> {
       report.connect = { ok: false, error: err instanceof Error ? err.message : String(err) };
       process.exitCode = 1;
     }
-  } else {
+  } else if (!report.hotkey) {
     process.exitCode = 1;
   }
 
@@ -1004,7 +1007,9 @@ async function cmdStatus(options: CommonOptions): Promise<void> {
     `endpoint:  ${report.endpoint}`,
     `api key:   ${report.apiKey.present ? "set" : "MISSING"}  (source: ${report.apiKey.source})`,
   ];
-  if (!report.apiKey.present) {
+  if (report.hotkey) {
+    lines.push(`hotkey:    ${report.hotkey.address}  (source: ${report.hotkey.source}; search, fetch, chat and terms sign with it; API-key commands need 'heyditto login')`);
+  } else if (!report.apiKey.present) {
     lines.push(``, `Run 'heyditto login' to sign in through your browser, 'heyditto init --json' for no-human agent setup, or get a key at ${newKeyURL()} and run 'heyditto login <key>'.`);
   } else if (report.tools) {
     lines.push(`tools:     ${report.tools.join(", ")}`);

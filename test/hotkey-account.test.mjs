@@ -588,10 +588,20 @@ test("review fixes: logout --all-sessions with no login, and with a key the serv
   assert.match(none.stderr, /no browser sessions to revoke/);
   const home = tmpdir();
   saveApiKey(home);
-  const r = await runIn(home, m, ["logout", "--all-sessions"]);
+  const r = await runIn(home, m, ["logout", "--all-sessions"], { DITTO_API_KEY: "ditto_mcp_someone_else" });
   assert.equal(r.status, 0, r.stderr);
-  assert.match(r.stderr, /browser sessions were not revoked: the saved login is no longer accepted/);
+  assert.match(r.stderr, /An API-key login cannot sign browsers in, so it has no browser sessions to revoke/);
+  assert.equal(m.state.requests.filter((q) => q.url.startsWith("/api/v5/auth/login-sessions")).length, 0, "no key, saved or from the environment, is sent to revoke");
   assert.equal(existsSync(path.join(home, "cfg", "config.json")), false);
+});
+
+test("review fixes: status reports a saved hotkey login as a login", async (t) => {
+  const m = await mockDitto(t, { termsAccepted: true });
+  const { home } = await hotkeyLogin(t, m, ["--no-bind"]);
+  const s = await runIn(home, m, ["status"]);
+  assert.equal(s.status, 0, s.stderr);
+  assert.match(s.stdout, new RegExp(`hotkey:\\s+${BOB_SR}`));
+  assert.doesNotMatch(s.stdout, /Run 'heyditto login' to sign in/);
 });
 
 test("review fixes: an env login reads only the variable it recorded", async (t) => {

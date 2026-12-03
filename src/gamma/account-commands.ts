@@ -338,6 +338,10 @@ export async function revokeAllSessions(io: PromptIO = processIO()): Promise<num
   // revoke: an unrelated DITTO_API_KEY in the environment must not stand in.
   const credential = await resolveCredential({ ...process.env, DITTO_API_KEY: "" });
   if (credential.kind === "none") { io.err("Not logged in, so there are no browser sessions to revoke from here.\n"); return 0; }
+  // Only a hotkey login can sign a browser in (login-link, --approve), so an
+  // API-key login has no sessions of its own to revoke; the server refuses
+  // API keys here too. Revoke app sessions from the app.
+  if (credential.kind !== "hotkey") { io.err("An API-key login cannot sign browsers in, so it has no browser sessions to revoke. Sign out other browsers from the app.\n"); return 0; }
   const api = await accountAPIFor(credential);
   let res;
   try { res = await api.revokeAllSessions(); } catch (error) {
