@@ -56,7 +56,9 @@ const ENCRYPTED_PASSWORD = "correct horse battery staple";
 function encryptedColdWallet(wallets, name) {
   const fixture = fileURLToPath(new URL("./fixtures/btcli-coldkey-charlie/", import.meta.url));
   mkdirSync(path.join(wallets, name), { recursive: true });
-  for (const f of ["coldkey", "coldkeypub.txt"]) writeFileSync(path.join(wallets, name, f), readFileSync(path.join(fixture, f)));
+  // Stored as base64 so the binary file stays out of text diffs and reviews.
+  writeFileSync(path.join(wallets, name, "coldkey"), Buffer.from(readFileSync(path.join(fixture, "coldkey.base64"), "utf8"), "base64"));
+  writeFileSync(path.join(wallets, name, "coldkeypub.txt"), readFileSync(path.join(fixture, "coldkeypub.txt")));
 }
 
 /** What `btcli wallet sign --no-use-hotkey` prints for `message`: the raw bytes signed, bare hex. */
