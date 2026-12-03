@@ -13,6 +13,7 @@
  * answer 404 while it is off, which these commands report instead of failing
  * opaquely; `login --hotkey` then saves the login and skips bind and terms.
  */
+import os from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline/promises";
 import { Command, Option } from "commander";
@@ -65,16 +66,23 @@ export async function accountAPIFor(credential: Credential): Promise<AccountAPI>
 // ---------------------------------------------------------------------------
 // Terms
 
+const TERMS_TEXT_MAX = 4000;
+
 /** The notice shown before an acceptance: versions, links and the server's short text. */
 export function termsNotice(doc: TermsDocument): string {
   const lines = [
     `Ditto Terms of Service, version ${terminalSafe(doc.tosVersion, 100)}${doc.tosUrl ? `: ${terminalSafe(doc.tosUrl, 500)}` : ""}`,
     `AI processing notice, version ${terminalSafe(doc.aiConsentVersion, 100)}${doc.aiConsentUrl ? `: ${terminalSafe(doc.aiConsentUrl, 500)}` : ""}`,
   ];
-  const tos = terminalSafe(doc.tosText).trim();
-  const ai = terminalSafe(doc.aiConsentText).trim();
-  if (tos) lines.push("", tos);
-  if (ai) lines.push("", ai);
+  // Never let a cut-off text pass for the whole thing before an acceptance.
+  const body = (raw: string | undefined, url: string | undefined) => {
+    const safe = terminalSafe(raw, TERMS_TEXT_MAX).trim();
+    if (!safe) return;
+    lines.push("", safe);
+    if ((raw?.length ?? 0) > TERMS_TEXT_MAX) lines.push(url ? "[text shortened here; read the full text at the link above]" : "[text shortened here; the server gave no link to the full text]");
+  };
+  body(doc.tosText, doc.tosUrl);
+  body(doc.aiConsentText, doc.aiConsentUrl);
   return `${lines.join("\n")}\n`;
 }
 
@@ -137,7 +145,7 @@ export function hotkeyReference(o: HotkeyLoginOptions, env: NodeJS.ProcessEnv = 
   if (sources !== 1) throw new Error("pass exactly one of --hotkey <wallet>/<hotkey>, --hotkey-file <path> or --hotkey-env");
   const extra = { ...(o.services ? { servicesUrl: o.services } : {}), ...(o.receiver ? { receiver: o.receiver } : {}) };
   if (o.hotkeyFile !== undefined) {
-    const file = path.resolve(o.hotkeyFile.replace(/^~(?=$|\/)/, env.HOME ?? ""));
+    const file = path.resolve(o.hotkeyFile.replace(/^~(?=$|[\\/])/, os.homedir()));
     return { stored: { source: "file", hotkeyFile: file, ...extra }, options: { hotkeyFile: file } };
   }
   if (o.hotkeyEnv) {
@@ -150,7 +158,7 @@ export function hotkeyReference(o: HotkeyLoginOptions, env: NodeJS.ProcessEnv = 
   const wallet = slash >= 0 ? raw.slice(0, slash) : (env.BT_WALLET_NAME || "default");
   const hotkey = slash >= 0 ? raw.slice(slash + 1) : raw;
   if (!wallet || !hotkey) throw new Error("--hotkey is <wallet>/<hotkey>, the btcli wallet and hotkey names");
-  const walletPath = path.resolve((o.walletPath || env.BT_WALLET_PATH || path.join(env.HOME ?? "", ".bittensor", "wallets")).replace(/^~(?=$|\/)/, env.HOME ?? ""));
+  const walletPath = path.resolve((o.walletPath || env.BT_WALLET_PATH || path.join(os.homedir(), ".bittensor", "wallets")).replace(/^~(?=$|[\\/])/, os.homedir()));
   return { stored: { source: "wallet", wallet, hotkey, walletPath, ...extra }, options: { wallet, hotkey, walletPath } };
 }
 
@@ -253,6 +261,7 @@ export async function cmdApproveLoginCode(rawCode: string, o: { yes?: boolean; e
     if (answer !== "y" && answer !== "yes") { io.err("Not approved.\n"); process.exitCode = 1; return; }
   }
   const res = await api.approveLoginCode(code, expiresIn);
+  if (!res?.approved) throw new Error("the server did not record the approval; the browser is not signed in");
   if (o.output === "json") { io.out(`${JSON.stringify(res, null, 2)}\n`); return; }
   io.out(`Approved. That browser is signed in${res.sessionExpiresAt ? ` until ${when(res.sessionExpiresAt)}` : ""}. Revoke it with \`heyditto logout --all-sessions\`.\n`);
 }
@@ -288,7 +297,9 @@ export async function cmdClaimLink(o: { output?: string }, io: PromptIO = proces
 
 /** Revokes every browser session this login created; returns the count. */
 export async function revokeAllSessions(io: PromptIO = processIO()): Promise<number> {
-  const api = await accountAPIFor(await resolveCredential());
+  const credential = await resolveCredential();
+  if (credential.kind === "none") { io.err("Not logged in, so there are no browser sessions to revoke from here.\n"); return 0; }
+  const api = await accountAPIFor(credential);
   let res;
   try { res = await api.revokeAllSessions(); } catch (error) {
     if (isRouteMissing(error)) throw notEnabled("Revoking browser sessions");

@@ -13,7 +13,7 @@ import { fileURLToPath } from "node:url";
 import { verifyRequest } from "../dist/gamma/btauth.js";
 import { accountErrorHint, memoryOffNote } from "../dist/gamma/client.js";
 import { normalizeLoginCode, parseExpires, terminalSafe } from "../dist/gamma/account.js";
-import { acceptTermsFlow } from "../dist/gamma/account-commands.js";
+import { acceptTermsFlow, termsNotice } from "../dist/gamma/account-commands.js";
 
 const cliPath = fileURLToPath(new URL("../dist/cli.js", import.meta.url));
 
@@ -38,7 +38,7 @@ function bobWallet(home) {
 
 /** One server playing the services document, the Router (btauth/1) and the API host (Bearer). */
 async function mockDitto(t, opts = {}) {
-  const { routes = true, refuseAccount, bindError, termsAccepted = false, derivedColdkey = CHARLIE_SR, memoryOff = false } = opts;
+  const { routes = true, refuseAccount, approveResult, apiKeyRevoked = false, bindError, termsAccepted = false, derivedColdkey = CHARLIE_SR, memoryOff = false } = opts;
   const state = {
     requests: [], bound: false, coldkey: null, accepted: termsAccepted, accepts: [], binds: [], revoked: 0,
     approvals: [], links: [], apiAccepted: termsAccepted,
@@ -72,7 +72,7 @@ async function mockDitto(t, opts = {}) {
       // ---- API host (Bearer API key) ----
       if (p.startsWith("/api/v5/") || p === "/mcp") {
         if (p === "/api/v5/terms/current" && req.method === "GET") return routes === true ? json(200, TERMS) : missing();
-        if (req.headers.authorization !== `Bearer ${API_KEY}`) return json(401, { error: "unauthorized" });
+        if (req.headers.authorization !== `Bearer ${API_KEY}` || apiKeyRevoked) return json(401, { error: "unauthorized" });
         if (p === "/mcp") {
           if (req.method !== "POST") { res.writeHead(405); return res.end(); }
           const msg = JSON.parse(text);
@@ -156,7 +156,7 @@ async function mockDitto(t, opts = {}) {
       if (p === "/v1/gamma/account/sessions/revoke-all" && req.method === "POST") { state.revoked += 1; return json(200, { revoked: 1 }); }
       const code = /^\/v1\/gamma\/account\/login-codes\/([^/]+)(\/approve)?$/.exec(p);
       if (code) {
-        if (code[2]) { state.approvals.push({ via: "router", code: decodeURIComponent(code[1]), ...JSON.parse(text) }); return json(200, { approved: true, sessionExpiresAt: "2026-12-03T12:00:00Z" }); }
+        if (code[2]) { state.approvals.push({ via: "router", code: decodeURIComponent(code[1]), ...JSON.parse(text) }); return json(200, approveResult ?? { approved: true, sessionExpiresAt: "2026-12-03T12:00:00Z" }); }
         // A user agent chosen by whoever started the code: escape sequences must not reach the terminal.
         return json(200, { code: decodeURIComponent(code[1]), createdAt: "2026-12-02T12:00:00Z", userAgent: "Evil\u001b[2J\u001b]0;pwned\u0007UA", approxLocation: null, expiresAt: "2026-12-02T12:10:00Z" });
       }
@@ -517,6 +517,56 @@ test("login flag combinations are refused with the reason", async (t) => {
   }
 });
 
+test("review fixes: approval must be recorded, --approve takes no hotkey flags, init keeps a hotkey login", async (t) => {
+  const m = await mockDitto(t, { termsAccepted: true, approveResult: { approved: false } });
+  const { home } = await hotkeyLogin(t, m, ["--no-bind"]);
+  const r = await runIn(home, m, ["login", "--approve", "ABCD-EFGH", "--yes"]);
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /did not record the approval/);
+  assert.doesNotMatch(r.stdout, /Approved/);
+  const flags = await runIn(home, m, ["login", "--approve", "ABCD-EFGH", "--yes", "--accept-terms"]);
+  assert.equal(flags.status, 1);
+  assert.match(flags.stderr, /drop the other login options/);
+  const init = await runIn(home, m, ["init", "--json"]);
+  assert.equal(init.status, 1);
+  assert.match(init.stderr, /a hotkey login is already saved/);
+  assert.equal(config(home).hotkey.address, BOB_SR);
+});
+
+test("review fixes: logout --all-sessions with no login, and with a key the server no longer accepts", async (t) => {
+  const m = await mockDitto(t, { apiKeyRevoked: true });
+  const none = await runIn(tmpdir(), m, ["logout", "--all-sessions"]);
+  assert.equal(none.status, 0, none.stderr);
+  assert.match(none.stderr, /no browser sessions to revoke/);
+  const home = tmpdir();
+  saveApiKey(home);
+  const r = await runIn(home, m, ["logout", "--all-sessions"]);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stderr, /browser sessions were not revoked: the saved login is no longer accepted/);
+  assert.equal(existsSync(path.join(home, "cfg", "config.json")), false);
+});
+
+test("review fixes: an env login reads only the variable it recorded", async (t) => {
+  const m = await mockDitto(t, { termsAccepted: true });
+  const home = tmpdir();
+  // //Bob's seed: login records DITTO_HOTKEY_SEED.
+  const { Keyring } = await import("@polkadot/keyring");
+  const { cryptoWaitReady, mnemonicToMiniSecret } = await import("@polkadot/util-crypto");
+  const { u8aToHex } = await import("@polkadot/util");
+  await cryptoWaitReady();
+  const phrase = "bottom drive obey lake curtain smoke basket hold race lonely fit walk";
+  const seed = u8aToHex(mnemonicToMiniSecret(phrase));
+  const addr = new Keyring({ type: "sr25519", ss58Format: 42 }).addFromUri(phrase).address;
+  const r = await runIn(home, m, ["login", "--hotkey-env", "--no-bind"], { DITTO_HOTKEY_SEED: seed });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(config(home).hotkey.envVar, "DITTO_HOTKEY_SEED");
+  assert.equal(config(home).hotkey.address, addr);
+  // A mnemonic for another key set alongside must not take over.
+  const both = await runIn(home, m, ["search", "x"], { DITTO_HOTKEY_SEED: seed, DITTO_HOTKEY_MNEMONIC: "//Bob" });
+  assert.equal(both.status, 0, both.stderr);
+  assert.equal(m.state.requests.filter((q) => q.headers["x-bittensor-hotkey"]).at(-1).headers["x-bittensor-hotkey"], addr);
+});
+
 // ---------------------------------------------------------------------------
 // Units
 
@@ -563,4 +613,8 @@ test("units: durations, codes, terminal-safe text, error hints, memory header", 
   assert.match(memoryOffNote(new Headers({ "X-Ditto-Memory": "off; reason=terms_not_accepted" })), /heyditto terms accept/);
   assert.equal(memoryOffNote(new Headers({ "X-Ditto-Memory": "on" })), undefined);
   assert.equal(memoryOffNote(new Headers()), undefined);
+  // Terms text longer than the display cap is marked as shortened, never shown as if whole.
+  const long = termsNotice({ ...TERMS, tosText: "x".repeat(5000) });
+  assert.match(long, /\[text shortened here; read the full text at the link above\]/);
+  assert.doesNotMatch(termsNotice(TERMS), /shortened/);
 });

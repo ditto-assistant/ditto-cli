@@ -441,7 +441,7 @@ async function chatStream(c: SignedClient, o: ChatOptions, body: unknown, extra:
     if (event.error) {
       const e = parseError(data);
       if (e.code === "insufficient_balance") throw insufficient(c, data);
-      throw new GammaHTTPError(`the stream ended with an error${e.code ? ` ${e.code}` : ""}${e.message ? `: ${e.message}` : ""}`, 200, e.code);
+      throw new GammaHTTPError(`the stream ended with an error${e.code ? ` ${e.code}` : ""}${e.message ? `: ${e.message}` : ""}.${accountErrorHint(e.code)}`, 200, e.code);
     }
     model ??= event.model;
     const delta = event.choices?.[0]?.delta?.content;
@@ -545,7 +545,6 @@ async function mcpCall(c: SignedClient, s: MCPSession, method: string, params: u
 }
 
 export const MEMORY_SEARCH_TOOL = "search_memories";
-export const MEMORY_FETCH_TOOL = "fetch_memories";
 
 export class MemoryToolUnavailableError extends Error {}
 

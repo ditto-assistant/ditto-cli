@@ -49,7 +49,11 @@ export function storedHotkeyOptions(h: StoredHotkey, env: NodeJS.ProcessEnv = pr
 /** Loads the saved hotkey and checks it is still the one the login saw. */
 export async function loadStoredHotkey(h: StoredHotkey, needSigner = true, env: NodeJS.ProcessEnv = process.env): Promise<LoadedHotkey> {
   const { loadHotkey, normalizeAddress } = await import("./hotkey.js");
-  const key = await loadHotkey(storedHotkeyOptions(h, env), needSigner, env);
+  // loadHotkey prefers DITTO_HOTKEY_MNEMONIC over DITTO_HOTKEY_SEED; an env
+  // login reads only the variable it recorded.
+  const loaderEnv = h.source !== "env" ? env
+    : h.envVar === "DITTO_HOTKEY_SEED" ? { ...env, DITTO_HOTKEY_MNEMONIC: undefined } : { ...env, DITTO_HOTKEY_SEED: undefined };
+  const key = await loadHotkey(storedHotkeyOptions(h, env), needSigner, loaderEnv);
   if (normalizeAddress(key.address) !== normalizeAddress(h.address)) {
     throw new Error(`the saved hotkey reference (${key.source}) now resolves to ${key.address}, not ${h.address} that you logged in with. Run \`heyditto login --hotkey\` again to switch hotkeys`);
   }

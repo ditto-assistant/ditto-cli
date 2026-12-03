@@ -465,15 +465,15 @@ async function cmdLogin(keyArg: string | undefined, options: LoginOptions): Prom
   parseOutputFormat(options.output); // validate but ignored: login is interactive
 
   const hotkeyFlags = options.hotkey !== undefined || options.hotkeyFile !== undefined || options.hotkeyEnv === true;
+  const hotkeyOnly = options.bind !== undefined || options.coldkey !== undefined || options.acceptTerms || options.walletPath !== undefined || options.services !== undefined || options.receiver !== undefined || options.crypto !== undefined;
   if (options.approve !== undefined) {
-    if (keyArg || hotkeyFlags || options.paste || options.stdin || options.keys) {
+    if (keyArg || hotkeyFlags || hotkeyOnly || options.paste || options.stdin || options.keys) {
       throw new Error("--approve approves a browser code with the login you already have; drop the other login options");
     }
     await cmdApproveLoginCode(options.approve, { yes: options.yes, expires: options.expires, output: options.output });
     return;
   }
   if (options.yes || options.expires !== undefined) throw new Error("--yes and --expires go with --approve");
-  const hotkeyOnly = options.bind !== undefined || options.coldkey !== undefined || options.acceptTerms || options.walletPath !== undefined || options.services !== undefined || options.receiver !== undefined || options.crypto !== undefined;
   if (hotkeyFlags) {
     if (keyArg || options.paste || options.stdin || options.keys) {
       throw new Error("a hotkey login takes no API key; drop the key, --paste, --stdin and --keys");
@@ -610,8 +610,8 @@ async function cmdInit(graphs: string[], options: InitOptions): Promise<void> {
     }
     return;
   }
-  if (stored?.apiKey) {
-    throw new Error(`a Ditto API key is already saved at ${authFilePath()}; run 'heyditto logout' before creating an agent account`);
+  if (stored?.apiKey || stored?.hotkey) {
+    throw new Error(`a ${stored.hotkey ? "hotkey login" : "Ditto API key"} is already saved at ${authFilePath()}; run 'heyditto logout' before creating an agent account`);
   }
 
   const agentCaller = options.name?.trim() || options.agentCaller?.trim() || defaultAgentCaller();
@@ -705,7 +705,16 @@ async function cmdInit(graphs: string[], options: InitOptions): Promise<void> {
 async function cmdLogout(options: CommonOptions & { allSessions?: boolean }): Promise<void> {
   parseOutputFormat(options.output);
   // Revoke first: if it fails the local login stays, so the user can retry.
-  if (options.allSessions) await revokeAllSessions();
+  // A 401 means the saved credential itself is no longer accepted, which a
+  // retry cannot fix, so the local login is removed anyway.
+  if (options.allSessions) {
+    try {
+      await revokeAllSessions();
+    } catch (error) {
+      if ((error as { status?: unknown }).status !== 401) throw error;
+      process.stderr.write(`warning: browser sessions were not revoked: the saved login is no longer accepted (${error instanceof Error ? error.message : String(error)}). Revoke them from the app or another login.\n`);
+    }
+  }
   const removed = await clearStoredKey();
   if (removed) {
     process.stdout.write(`Removed ${authFilePath()}\n`);
