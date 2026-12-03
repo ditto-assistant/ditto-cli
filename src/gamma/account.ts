@@ -153,7 +153,10 @@ export class HotkeyAccountAPI implements AccountAPI {
     } catch (error) {
       throw new Error(`GET ${url.href} failed: ${error instanceof Error ? error.message : String(error)}`);
     }
-    const text = await readCapped(res, TERMS_MAX_BYTES);
+    let text: string | undefined;
+    try { text = await readCapped(res, TERMS_MAX_BYTES); } catch (error) {
+      throw new Error(`GET ${url.href} failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
     if (text === undefined) throw new AccountHTTPError(`GET /v1/gamma/terms: the response is larger than ${TERMS_MAX_BYTES} bytes`, res.status, undefined, true);
     if (!res.ok) {
       const code = codeFromBody(text);

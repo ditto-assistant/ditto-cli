@@ -748,3 +748,13 @@ test("review fixes: hotkey-only commands use the saved hotkey even with DITTO_AP
   assert.throws(() => parseExpires("1000000000000000d"), /at most 7d/);
   assert.throws(() => parseExpires("0"), /at least 1 second/);
 });
+
+test("review fixes: --bind on an already-bound hotkey warns that nothing changed", async (t) => {
+  const m = await mockDitto(t, { termsAccepted: true });
+  const first = await hotkeyLogin(t, m, ["--bind"]);
+  assert.equal(first.r.status, 0, first.r.stderr);
+  const again = await runIn(first.home, m, ["login", "--hotkey", "w/h", "--wallet-path", first.wallets, "--bind", "--coldkey", BOB_SR]);
+  assert.equal(again.status, 0, again.stderr);
+  assert.match(again.stderr, /already bound to coldkey .* so --bind changed nothing/);
+  assert.equal(m.state.binds.length, 1, "no second bind request");
+});

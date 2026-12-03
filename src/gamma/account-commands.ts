@@ -205,6 +205,13 @@ export async function cmdHotkeyLogin(o: HotkeyLoginOptions, io: PromptIO = proce
   }
 
   // Bind to the coldkey: the hotkey consents by signing; the server checks the coldkey on chain.
+  if (account.bound && o.bind === true) {
+    const asked = o.coldkey ? normalizeAddress(o.coldkey) : undefined;
+    const current = account.coldkey ? normalizeAddress(account.coldkey) : undefined;
+    if (!asked || asked !== current) {
+      io.err(`warning: this hotkey is already bound to coldkey ${terminalSafe(account.coldkey ?? "?", 64)}, so --bind changed nothing. To move it, revoke it from that account first (\`heyditto\` from another of its hotkeys, or the app).\n`);
+    }
+  }
   if (!account.bound) {
     // Only a coldkey that owns the hotkey on chain is ever suggested. A coldkey
     // that merely opened a gamma deposit on it could be anyone (subtensor lets
