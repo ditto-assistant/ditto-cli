@@ -1524,9 +1524,11 @@ your own workspace or an app workspace.`,
             : "restore archived Ditto agents to heyditto agents and the app's agent list",
         )
         .addOption(spaceOption())
-        .addOption(outputOption())
+        // Only text and json: the result is a per-agent status list the CLI
+        // builds itself, so there is no raw tool response or markdown to show.
+        .addOption(new Option("--output <format>", "output format").choices(["text", "json"]).default("text"))
         .action(async (ids: string[], options: AgentChatOptions) => {
-          const format = parseOutputFormat(options.output);
+          const format = options.output === "json" ? "json" : "text";
           const results = await withMcp(async (call) => {
             const out: AgentStatusChange[] = [];
             // One call per agent: a refused or unknown id is reported and the rest still run.
