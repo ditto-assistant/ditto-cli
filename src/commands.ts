@@ -1824,3 +1824,41 @@ export function printAgentMessage(out: AgentMessageResult): number {
   if (out.url) process.stdout.write(`${out.url}\n`);
   return 0;
 }
+
+/** One agent's outcome from `heyditto agents archive|restore` (update_agent). */
+export interface AgentStatusChange {
+  agent: string;
+  ok: boolean;
+  name?: string;
+  status?: string;
+  note?: string;
+  error?: string;
+}
+
+/** Reads one update_agent reply: the agent's detail on success, the tool's message on error. */
+export function agentStatusChange(agent: string, isError: boolean, text: string): AgentStatusChange {
+  if (isError) return { agent, ok: false, error: text };
+  try {
+    const d = JSON.parse(text) as { id?: string; name?: string; status?: string; note?: string };
+    return { agent: d.id || agent, ok: true, name: d.name, status: d.status, note: d.note };
+  } catch {
+    return { agent, ok: true, note: text };
+  }
+}
+
+/** Text output for archive/restore: one line per agent, errors on stderr. */
+export function printAgentStatusChanges(verb: "archive" | "restore", results: AgentStatusChange[]): void {
+  const done = verb === "archive" ? "archived" : "restored";
+  for (const r of results) {
+    if (!r.ok) {
+      process.stderr.write(`error: ${r.agent}: ${r.error}\n`);
+      continue;
+    }
+    const unchanged = r.note?.includes("nothing changed");
+    process.stdout.write(`${unchanged ? "unchanged" : done}\t${r.agent}\t${r.name ?? ""}\n`);
+  }
+  const failed = results.filter((r) => !r.ok).length;
+  if (results.length > 1) {
+    process.stdout.write(`${results.length - failed} of ${results.length} ${done}${failed ? `, ${failed} failed` : ""}\n`);
+  }
+}

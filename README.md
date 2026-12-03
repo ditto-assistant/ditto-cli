@@ -84,7 +84,7 @@ heyditto codex-app [--endpoint <slug> --model <id> --unset]
 heyditto profile ...                           # named endpoint profiles
 heyditto session new|list|use|current|end      # explicit MCP session bookkeeping
 heyditto sessions [--json --all] | rm <id>
-heyditto agents [--space <alias>] | threads | send <msg> | message <id>
+heyditto agents [--space <alias>] | threads | send <msg> | message <id> | archive|restore <id...>
 ```
 
 Repositories can commit `.ditto/config.toml`, `.ditto/endpoints/<name>.toml` (schema in `src/dittoconfig/schema.json`) and `.ditto/workflows/<slug>.toml` (see [Workflows](#workflows-workflows-and-dittoworkflows)) to pin default Router endpoints, prompt files, `[review]` defaults, and `claude_hooks`. See [docs/t3-code.md](docs/t3-code.md), [docs/claude-hooks.md](docs/claude-hooks.md), [docs/claude-channel-approval.md](docs/claude-channel-approval.md), and [docs/claude-remote-input.md](docs/claude-remote-input.md).
