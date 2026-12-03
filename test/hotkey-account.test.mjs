@@ -13,7 +13,7 @@ import { fileURLToPath } from "node:url";
 import { verifyRequest } from "../dist/gamma/btauth.js";
 import { accountErrorHint, memoryOffNote } from "../dist/gamma/client.js";
 import { normalizeLoginCode, parseExpires, terminalSafe } from "../dist/gamma/account.js";
-import { acceptTermsFlow, termsNotice } from "../dist/gamma/account-commands.js";
+import { acceptTermsFlow, cmdApproveLoginCode, termsNotice } from "../dist/gamma/account-commands.js";
 
 const cliPath = fileURLToPath(new URL("../dist/cli.js", import.meta.url));
 
@@ -38,7 +38,7 @@ function bobWallet(home) {
 
 /** One server playing the services document, the Router (btauth/1) and the API host (Bearer). */
 async function mockDitto(t, opts = {}) {
-  const { routes = true, emptyBind = false, revokeError, refuseAccount, approveResult, apiKeyRevoked = false, bindError, termsAccepted = false, derivedColdkey = CHARLIE_SR, memoryOff = false } = opts;
+  const { routes = true, emptyBind = false, revokeError, refuseAccount, approveResult, apiKeyRevoked = false, bindError, termsAccepted = false, derivedColdkey = CHARLIE_SR, coldkeyProof = "owner", memoryOff = false, toolError = false, revokeBody, otherHotkey } = opts;
   const state = {
     requests: [], bound: false, coldkey: null, accepted: termsAccepted, accepts: [], binds: [], revoked: 0,
     approvals: [], links: [], apiAccepted: termsAccepted,
@@ -113,8 +113,8 @@ async function mockDitto(t, opts = {}) {
         return json(401, { error: { code: e.kind ?? "malformed_auth", message: e.message } });
       }
       const account = () => ({
-        uid: `hotkey_${caller.hotkey}`, coldkey: state.bound ? state.coldkey : derivedColdkey, bound: state.bound,
-        hotkeys: [{ ss58: caller.hotkey, boundAt: null, lastUsedAt: null }], balanceUsd: "3.75",
+        uid: `hotkey_${caller.hotkey}`, coldkey: state.bound ? state.coldkey : derivedColdkey, coldkeyProof: state.bound ? "owner" : (derivedColdkey ? coldkeyProof : null), bound: state.bound,
+        hotkeys: [{ ss58: otherHotkey ?? caller.hotkey, boundAt: null, lastUsedAt: null }], balanceUsd: "3.75",
         terms: { accepted: state.accepted, tosVersion: state.accepted ? TERMS.tosVersion : null, aiConsentVersion: state.accepted ? "v4" : null },
       });
       if (p === "/v1/chat/completions" && req.method === "POST") {
@@ -130,7 +130,7 @@ async function mockDitto(t, opts = {}) {
         if (msg.method === "tools/list") return json(200, { jsonrpc: "2.0", id: msg.id, result: { tools: [{ name: "search_memories" }, { name: "fetch_memories" }] } });
         if (msg.method === "tools/call") {
           state.routerTool = msg.params;
-          return json(200, { jsonrpc: "2.0", id: msg.id, result: { content: [{ type: "text", text: `router ${msg.params.name}: ${JSON.stringify(msg.params.arguments)}` }] } });
+          return json(200, { jsonrpc: "2.0", id: msg.id, result: { ...(toolError ? { isError: true } : {}), content: [{ type: "text", text: `router ${msg.params.name}: ${JSON.stringify(msg.params.arguments)}` }] } });
         }
       }
       if (routes !== true || !p.startsWith("/v1/gamma/account")) return missing();
@@ -156,7 +156,7 @@ async function mockDitto(t, opts = {}) {
       if (p === "/v1/gamma/account/claim-links" && req.method === "POST") return json(200, { url: "https://app.heyditto.ai/claim/wallet#t=claimtoken", expiresAt: "2026-12-02T13:00:00Z" });
       if (p === "/v1/gamma/account/sessions/revoke-all" && req.method === "POST") {
         if (revokeError) return json(401, { error: { code: revokeError, message: "refused" } });
-        state.revoked += 1; return json(200, { revoked: 1 });
+        state.revoked += 1; return json(200, revokeBody ?? { revoked: 1 });
       }
       const code = /^\/v1\/gamma\/account\/login-codes\/([^/]+)(\/approve)?$/.exec(p);
       if (code) {
@@ -247,7 +247,7 @@ test("non-TTY login: bind is offered as a flag, terms need --accept-terms, exit 
   const m = await mockDitto(t);
   const { home, r } = await hotkeyLogin(t, m);
   assert.equal(r.status, 2, r.stderr);
-  assert.match(r.stderr, new RegExp(`belongs to coldkey ${CHARLIE_SR}\\. Pass --bind`));
+  assert.match(r.stderr, new RegExp(`registered to coldkey ${CHARLIE_SR} on chain\\. Pass --bind`));
   assert.match(r.stderr, /Ditto Terms of Service, version 2026-12-01: https:\/\/heyditto\.ai\/terms/);
   assert.match(r.stderr, /heyditto terms accept --accept-terms/);
   assert.equal(m.state.binds.length, 0, "never binds without consent");
@@ -338,20 +338,19 @@ test("search and chat with an API key keep using the API host, unchanged", async
   assert.match(wrong.stderr, /apply to a hotkey login/);
 });
 
-test("login --approve shows the code safely and needs y/N or --yes; works for both logins", async (t) => {
+test("login --approve shows the code safely, never approves without a terminal (even with --yes), and refuses an API key", async (t) => {
   const m = await mockDitto(t, { termsAccepted: true });
   const { home } = await hotkeyLogin(t, m, ["--no-bind"]);
-  const refused = await runIn(home, m, ["login", "--approve", "abcd efgh"]);
-  assert.equal(refused.status, 1);
-  assert.match(refused.stderr, /needs a terminal to confirm on/);
-  assert.match(refused.stderr, /Code:\s+ABCD-EFGH/);
-  assert.match(refused.stderr, /Browser:\s+Evil\[2J\]0;pwnedUA Location: Trusted HQ\n/);
-  assert.match(refused.stderr, /\n  Location:  unknown\n/, "a newline in the user agent cannot draw a fake line");
-  assert.equal(refused.stderr.includes("\u001b"), false, "no escape sequence reaches the terminal");
+  for (const args of [["login", "--approve", "abcd efgh"], ["login", "--approve", "ABCD-EFGH", "--yes", "--expires", "2h"]]) {
+    const refused = await runIn(home, m, args);
+    assert.equal(refused.status, 1, args.join(" "));
+    assert.match(refused.stderr, /needs a terminal; run `heyditto login --approve` yourself/);
+    assert.match(refused.stderr, /Code:\s+ABCD-EFGH/);
+    assert.match(refused.stderr, /Browser:\s+Evil\[2J\]0;pwnedUA Location: Trusted HQ\n/);
+    assert.match(refused.stderr, /\n  Location:  unknown\n/, "a newline in the user agent cannot draw a fake line");
+    assert.equal(refused.stderr.includes("\u001b"), false, "no escape sequence reaches the terminal");
+  }
   assert.equal(m.state.approvals.length, 0);
-  const ok = await runIn(home, m, ["login", "--approve", "ABCD-EFGH", "--yes", "--expires", "2h"]);
-  assert.equal(ok.status, 0, ok.stderr);
-  assert.deepEqual(m.state.approvals, [{ via: "router", code: "ABCD-EFGH", expiresInSeconds: 7200 }]);
   const bad = await runIn(home, m, ["login", "--approve", "nope"]);
   assert.equal(bad.status, 1);
   assert.match(bad.stderr, /looks like ABCD-EFGH/);
@@ -359,8 +358,43 @@ test("login --approve shows the code safely and needs y/N or --yes; works for bo
   const apiHome = tmpdir();
   saveApiKey(apiHome);
   const viaKey = await runIn(apiHome, m, ["login", "--approve", "WXYZ-1234", "--yes"]);
-  assert.equal(viaKey.status, 0, viaKey.stderr);
-  assert.deepEqual(m.state.approvals.at(-1), { via: "api", code: "WXYZ-1234" });
+  assert.equal(viaKey.status, 1);
+  assert.match(viaKey.stderr, /needs a hotkey login .*an API key cannot sign a browser in/);
+  assert.equal(m.state.approvals.length, 0, "an API key never approves");
+});
+
+test("login --approve at a terminal: --yes or y approves over btauth/1, anything else does not", async (t) => {
+  const m = await mockDitto(t, { termsAccepted: true });
+  const { home } = await hotkeyLogin(t, m, ["--no-bind"]);
+  const saved = { ...process.env };
+  Object.assign(process.env, {
+    HOME: home, DITTO_CONFIG_DIR: path.join(home, "cfg"), DITTO_API_KEY: "", DITTO_API_BASE: m.base,
+    DITTO_GAMMA_SERVICES_URL: m.services, DITTO_GAMMA_RECEIVER: "", DITTO_GAMMA_ALLOW_UNTRUSTED_ORIGIN: "1",
+    DITTO_HOTKEY_MNEMONIC: "", DITTO_HOTKEY_SEED: "", BT_WALLET_PATH: "", BT_WALLET_NAME: "", BT_WALLET_HOTKEY: "",
+  });
+  t.after(() => { for (const k of Object.keys(process.env)) if (!(k in saved)) delete process.env[k]; Object.assign(process.env, saved); process.exitCode = 0; });
+  const no = io({ isTTY: true, answer: "n" });
+  await cmdApproveLoginCode("ABCD-EFGH", {}, no);
+  assert.equal(m.state.approvals.length, 0);
+  assert.match(no.text(), /Not approved/);
+  await cmdApproveLoginCode("ABCD-EFGH", {}, io({ isTTY: true, answer: "y" }));
+  await cmdApproveLoginCode("ABCD-EFGH", { yes: true, expires: "2h" }, io({ isTTY: true }));
+  assert.deepEqual(m.state.approvals, [{ via: "router", code: "ABCD-EFGH" }, { via: "router", code: "ABCD-EFGH", expiresInSeconds: 7200 }]);
+});
+
+test("bind suggests only an on-chain owner; a coldkey that only funded the deposit must be named with --coldkey", async (t) => {
+  const m = await mockDitto(t, { coldkeyProof: "deposit", termsAccepted: true });
+  const quiet = await hotkeyLogin(t, m);
+  assert.equal(quiet.r.status, 0, quiet.r.stderr);
+  assert.match(quiet.r.stderr, new RegExp(`coldkey ${CHARLIE_SR} funded this hotkey's gamma deposit but does not own it on chain`));
+  assert.doesNotMatch(quiet.r.stderr, /registered to coldkey/);
+  const blind = await hotkeyLogin(t, m, ["--bind"]);
+  assert.equal(blind.r.status, 1);
+  assert.match(blind.r.stderr, new RegExp(`no coldkey owns this hotkey on chain.*pass --coldkey ${CHARLIE_SR}`));
+  assert.equal(m.state.binds.length, 0, "--bind alone never binds to a mere depositor");
+  const named = await hotkeyLogin(t, m, ["--bind", "--coldkey", CHARLIE_SR]);
+  assert.equal(named.r.status, 0, named.r.stderr);
+  assert.deepEqual(m.state.binds.map((b) => b.coldkey), [CHARLIE_SR]);
 });
 
 test("login-link, claim-link and logout --all-sessions", async (t) => {
@@ -386,9 +420,9 @@ test("login-link, claim-link and logout --all-sessions", async (t) => {
   const apiHome = tmpdir();
   saveApiKey(apiHome);
   const apiLink = await runIn(apiHome, m, ["login-link"]);
-  assert.equal(apiLink.status, 0, apiLink.stderr);
-  assert.equal(apiLink.stdout, "https://app.heyditto.ai/login/link#t=apitoken\n");
-  assert.deepEqual(m.state.links.at(-1), { via: "api" });
+  assert.equal(apiLink.status, 1);
+  assert.match(apiLink.stderr, /needs a hotkey login .*an API key cannot sign a browser in/);
+  assert.equal(m.state.links.filter((l) => l.via === "api").length, 0, "an API key never mints a login link");
   const apiClaim = await runIn(apiHome, m, ["claim-link"]);
   assert.equal(apiClaim.status, 1);
   assert.match(apiClaim.stderr, /log in with `heyditto login --hotkey/);
@@ -458,11 +492,15 @@ test("terms commands and links report a switched-off server plainly", async (t) 
   const m = await mockDitto(t, { routes: false });
   const home = tmpdir();
   saveApiKey(home);
-  for (const args of [["terms"], ["terms", "accept", "--accept-terms"], ["login-link"]]) {
+  for (const args of [["terms"], ["terms", "accept", "--accept-terms"]]) {
     const r = await runIn(home, m, args);
     assert.equal(r.status, 1, args.join(" "));
     assert.match(r.stderr, /not available on this Ditto server yet/);
   }
+  // An API key is refused a login link before the server is asked at all.
+  const link = await runIn(home, m, ["login-link"]);
+  assert.equal(link.status, 1);
+  assert.match(link.stderr, /an API key cannot sign a browser in/);
 });
 
 test("a saved hotkey that now resolves to another key is refused before signing", async (t) => {
@@ -525,10 +563,15 @@ test("login flag combinations are refused with the reason", async (t) => {
 test("review fixes: approval must be recorded, --approve takes no hotkey flags, init keeps a hotkey login", async (t) => {
   const m = await mockDitto(t, { termsAccepted: true, approveResult: { approved: false } });
   const { home } = await hotkeyLogin(t, m, ["--no-bind"]);
-  const r = await runIn(home, m, ["login", "--approve", "ABCD-EFGH", "--yes"]);
-  assert.equal(r.status, 1);
-  assert.match(r.stderr, /did not record the approval/);
-  assert.doesNotMatch(r.stdout, /Approved/);
+  const saved = { ...process.env };
+  Object.assign(process.env, {
+    HOME: home, DITTO_CONFIG_DIR: path.join(home, "cfg"), DITTO_API_KEY: "", DITTO_API_BASE: m.base,
+    DITTO_GAMMA_SERVICES_URL: m.services, DITTO_GAMMA_RECEIVER: "", DITTO_GAMMA_ALLOW_UNTRUSTED_ORIGIN: "1",
+  });
+  const tty = io({ isTTY: true });
+  await assert.rejects(() => cmdApproveLoginCode("ABCD-EFGH", { yes: true }, tty), /did not record the approval/);
+  for (const k of Object.keys(process.env)) if (!(k in saved)) delete process.env[k];
+  Object.assign(process.env, saved);
   const flags = await runIn(home, m, ["login", "--approve", "ABCD-EFGH", "--yes", "--accept-terms"]);
   assert.equal(flags.status, 1);
   assert.match(flags.stderr, /drop the other login options/);
@@ -647,4 +690,25 @@ test("units: durations, codes, terminal-safe text, error hints, memory header", 
   const long = termsNotice({ ...TERMS, tosText: "x".repeat(5000) });
   assert.match(long, /\[text shortened here; read the full text at the link above\]/);
   assert.doesNotMatch(termsNotice(TERMS), /shortened/);
+});
+
+test("review fixes: a hotkey tool error prints like the API-key path, a bad revoke count fails, and SS58 prefixes compare equal", async (t) => {
+  const m = await mockDitto(t, { termsAccepted: true, toolError: true, revokeBody: {} });
+  const { home } = await hotkeyLogin(t, m, ["--no-bind"]);
+  const s = await runIn(home, m, ["search", "coffee"]);
+  assert.equal(s.status, 0, s.stderr);
+  assert.match(s.stdout, /router search_memories/);
+  const out = await runIn(home, m, ["logout", "--all-sessions"]);
+  assert.equal(out.status, 1);
+  assert.match(out.stderr, /did not confirm how many browser sessions it revoked/);
+  assert.doesNotMatch(out.stderr, /Revoked 0/);
+
+  // The server names this same hotkey under another SS58 prefix (0).
+  const { encodeAddress, decodeAddress } = await import("@polkadot/util-crypto");
+  const other = encodeAddress(decodeAddress(BOB_SR), 0);
+  assert.notEqual(other, BOB_SR);
+  const p = await mockDitto(t, { termsAccepted: true, otherHotkey: other });
+  const r = await hotkeyLogin(t, p, ["--no-bind"]);
+  assert.equal(r.r.status, 0, r.r.stderr);
+  assert.doesNotMatch(r.r.stdout, /Hotkeys:/, "the same key under another prefix is not another hotkey");
 });

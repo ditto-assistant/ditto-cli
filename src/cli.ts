@@ -338,7 +338,7 @@ async function callUnified(name: string, args: Record<string, unknown>, format: 
   const { callRouterTool } = await import("./gamma/client.js");
   const client = await storedHotkeyClient(credential.stored);
   const result = await callRouterTool(client, name, args);
-  if (result.isError) throw new Error(formatToolResult(result, "text"));
+  // Same as callAndPrint's default: a tool error is printed, not thrown.
   process.stdout.write(`${formatToolResult(result, format)}\n`);
 }
 
@@ -1467,7 +1467,7 @@ your own workspace or an app workspace.`,
     .option("--hotkey-env", "log in with the hotkey in DITTO_HOTKEY_MNEMONIC or DITTO_HOTKEY_SEED (read again on every command)")
     .option("--wallet-path <dir>", "btcli wallets directory for --hotkey (default: BT_WALLET_PATH or ~/.bittensor/wallets)")
     .addOption(new Option("--crypto <scheme>", "key scheme for --hotkey-env").choices(["sr25519", "ed25519"]))
-    .option("--bind", "bind the hotkey to the coldkey that owns or funded it, without asking")
+    .option("--bind", "bind the hotkey to the coldkey that owns it on chain, without asking (any other coldkey needs --coldkey)")
     .option("--no-bind", "keep the hotkey as its own account, without asking")
     .option("--coldkey <ss58>", "with --bind: the coldkey to bind to, when Ditto cannot find it")
     .option("--accept-terms", "accept Ditto's terms without the I agree prompt (recorded as a flag acceptance)")

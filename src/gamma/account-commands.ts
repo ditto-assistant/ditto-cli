@@ -168,11 +168,12 @@ export function hotkeyReference(o: HotkeyLoginOptions, env: NodeJS.ProcessEnv = 
   return { stored: { source: "wallet", wallet, hotkey, walletPath, ...extra }, options: { wallet, hotkey, walletPath } };
 }
 
-function describeAccount(a: HotkeyAccount, self: string): string {
+function describeAccount(a: HotkeyAccount, self: string, normalize: (address: string) => string): string {
   const lines = [`Account:  ${terminalSafe(a.uid, 100)}`];
   lines.push(a.bound && a.coldkey ? `Coldkey:  ${terminalSafe(a.coldkey, 64)} (this hotkey is bound to it)` : `Coldkey:  none bound; this hotkey is its own account`);
   if (a.balanceUsd !== undefined && a.balanceUsd !== null) lines.push(`Balance:  $${terminalSafe(a.balanceUsd, 32)}`);
-  const others = (a.hotkeys ?? []).filter((h) => h.ss58 !== self).length;
+  const same = (x: string) => { try { return normalize(x) === normalize(self); } catch { return x === self; } };
+  const others = (a.hotkeys ?? []).filter((h) => !same(h.ss58)).length;
   if (others > 0) lines.push(`Hotkeys:  ${others + 1} bound (this one and ${others} more)`);
   return `${lines.join("\n")}\n`;
 }
@@ -204,25 +205,35 @@ export async function cmdHotkeyLogin(o: HotkeyLoginOptions, io: PromptIO = proce
 
   // Bind to the coldkey: the hotkey consents by signing; the server checks the coldkey on chain.
   if (!account.bound) {
-    const target = o.coldkey ? normalizeAddress(o.coldkey) : account.coldkey ?? undefined;
+    // Only a coldkey that owns the hotkey on chain is ever suggested. A coldkey
+    // that merely opened a gamma deposit on it could be anyone (subtensor lets
+    // any coldkey fund an unregistered hotkey), so binding to it must be named
+    // explicitly with --coldkey.
+    const owner = account.coldkeyProof === "owner" && account.coldkey ? account.coldkey : undefined;
+    const funder = account.coldkeyProof === "deposit" && account.coldkey ? account.coldkey : undefined;
+    const target = o.coldkey ? normalizeAddress(o.coldkey) : owner;
     let bind = false;
     if (o.bind === true) {
-      if (!target) throw new Error("--bind: Ditto found no coldkey that owns or funded this hotkey. Pass --coldkey <ss58> to name it");
+      if (!target) throw new Error(funder
+        ? `--bind: no coldkey owns this hotkey on chain. Coldkey ${terminalSafe(funder, 64)} funded its gamma deposit, but anyone can fund a hotkey; if that coldkey is yours, pass --coldkey ${terminalSafe(funder, 64)}`
+        : "--bind: Ditto found no coldkey that owns this hotkey on chain. Pass --coldkey <ss58> to name yours");
       bind = true;
     } else if (o.bind === undefined && target) {
       if (io.isTTY) {
-        const answer = (await io.ask(`This hotkey belongs to coldkey ${terminalSafe(target, 64)}. Bind it to that coldkey's Ditto account (its balance and memories move there)? [y/N] `)).trim().toLowerCase();
+        const answer = (await io.ask(`This hotkey is registered to coldkey ${terminalSafe(target, 64)} on chain. Bind it to that coldkey's Ditto account (its balance and memories move there)? [y/N] `)).trim().toLowerCase();
         bind = answer === "y" || answer === "yes";
       } else {
-        io.err(`note: this hotkey belongs to coldkey ${terminalSafe(target, 64)}. Pass --bind to bind it to that coldkey's account, or --no-bind to keep it separate.\n`);
+        io.err(`note: this hotkey is registered to coldkey ${terminalSafe(target, 64)} on chain. Pass --bind to bind it to that coldkey's account, or --no-bind to keep it separate.\n`);
       }
+    } else if (o.bind === undefined && funder) {
+      io.err(`note: coldkey ${terminalSafe(funder, 64)} funded this hotkey's gamma deposit but does not own it on chain, and anyone can fund a hotkey. If that coldkey is yours, bind with \`heyditto login --hotkey … --bind --coldkey ${terminalSafe(funder, 64)}\`.\n`);
     }
     if (bind) {
       account = await api.bind(target!);
       io.err(`Bound to coldkey ${terminalSafe(target, 64)}.\n`);
     }
   }
-  io.out(describeAccount(account, key.address));
+  io.out(describeAccount(account, key.address, normalizeAddress));
 
   if (!account.terms?.accepted) {
     const accepted = await acceptTermsFlow(api, { acceptTerms: o.acceptTerms }, io);
@@ -245,10 +256,22 @@ function when(iso: string | null | undefined): string {
   return Number.isNaN(t) ? terminalSafe(iso, 60) : new Date(t).toLocaleString();
 }
 
+/**
+ * Browser sessions are minted only from a hotkey login: a ditto_mcp_ API key
+ * sitting in a config file must not become a full app login if it leaks.
+ */
+async function sessionAPI(what: string): Promise<AccountAPI> {
+  const credential = await resolveCredential();
+  if (credential.kind !== "hotkey") {
+    throw new Error(`${what} needs a hotkey login (\`heyditto login --hotkey <wallet>/<hotkey>\`); an API key cannot sign a browser in`);
+  }
+  return accountAPIFor(credential);
+}
+
 export async function cmdApproveLoginCode(rawCode: string, o: { yes?: boolean; expires?: string; output?: string }, io: PromptIO = processIO()): Promise<void> {
   const code = normalizeLoginCode(rawCode);
   const expiresIn = o.expires === undefined ? undefined : parseExpires(o.expires);
-  const api = await accountAPIFor(await resolveCredential());
+  const api = await sessionAPI("Approving a browser login");
   let info;
   try {
     info = await api.getLoginCode(code);
@@ -266,8 +289,10 @@ export async function cmdApproveLoginCode(rawCode: string, o: { yes?: boolean; e
     "Approve only a code you started yourself and can see in your own browser right now.",
     "",
   ].join("\n"));
+  // Approving is the step a device-code phish asks for, so it always happens
+  // at a terminal a person is looking at, even with --yes.
+  if (!io.isTTY) throw new Error("approving a browser login needs a terminal; run `heyditto login --approve` yourself, not from a script");
   if (!o.yes) {
-    if (!io.isTTY) throw new Error("approving needs a terminal to confirm on; pass --yes only if you started this code yourself");
     const answer = (await io.ask("Sign that browser in? [y/N] ")).trim().toLowerCase();
     if (answer !== "y" && answer !== "yes") { io.err("Not approved.\n"); process.exitCode = 1; return; }
   }
@@ -279,7 +304,7 @@ export async function cmdApproveLoginCode(rawCode: string, o: { yes?: boolean; e
 
 export async function cmdLoginLink(o: { expires?: string; output?: string }, io: PromptIO = processIO()): Promise<void> {
   const expiresIn = o.expires === undefined ? undefined : parseExpires(o.expires);
-  const api = await accountAPIFor(await resolveCredential());
+  const api = await sessionAPI("A browser login link");
   let link;
   try { link = await api.createLoginLink(expiresIn); } catch (error) {
     if (isRouteMissing(error)) throw notEnabled("A browser login link");
@@ -316,7 +341,10 @@ export async function revokeAllSessions(io: PromptIO = processIO()): Promise<num
     if (isRouteMissing(error)) throw notEnabled("Revoking browser sessions");
     throw error;
   }
-  const n = typeof res?.revoked === "number" ? res.revoked : 0;
+  if (typeof res?.revoked !== "number" || !Number.isSafeInteger(res.revoked) || res.revoked < 0) {
+    throw new Error("the server did not confirm how many browser sessions it revoked");
+  }
+  const n = res.revoked;
   io.err(`Revoked ${n} browser session${n === 1 ? "" : "s"}.\n`);
   return n;
 }
@@ -348,11 +376,17 @@ async function cmdTermsAccept(o: { acceptTerms?: boolean }, io: PromptIO = proce
   const api = await accountAPIFor(await resolveCredential());
   let status;
   try { status = await api.termsStatus(); } catch (error) {
+    // The status route can be missing while the accept route exists; the
+    // accept flow below reports a server without either.
+    if (!isRouteMissing(error)) throw error;
+  }
+  if (status?.accepted) { io.err("This account has already accepted the current terms.\n"); return; }
+  let accepted;
+  try { accepted = await acceptTermsFlow(api, o, io); } catch (error) {
     if (isRouteMissing(error)) throw notEnabled("Accepting the terms from the CLI");
     throw error;
   }
-  if (status?.accepted) { io.err("This account has already accepted the current terms.\n"); return; }
-  if (!(await acceptTermsFlow(api, o, io))) throw new ExitError("The terms were not accepted.", EXIT_TERMS_NOT_ACCEPTED);
+  if (!accepted) throw new ExitError("The terms were not accepted.", EXIT_TERMS_NOT_ACCEPTED);
 }
 
 type AddExamples = (cmd: Command, examples: string) => Command;

@@ -13,7 +13,7 @@ import { ApiError, apiFetch } from "../api.js";
 import { type SignedClient, GammaHTTPError, accountErrorHint, apiURL, signedFetch } from "./client.js";
 
 export interface TermsDocument {
-  tosId: string;
+  tosId: string | number;
   tosVersion: string;
   tosUrl?: string;
   tosText?: string;
@@ -29,6 +29,8 @@ export interface AccountHotkey { ss58: string; boundAt?: string | null; lastUsed
 export interface HotkeyAccount {
   uid: string;
   coldkey: string | null;
+  /** How the server knows `coldkey`: it owns the hotkey on chain, or only opened a gamma deposit on it. */
+  coldkeyProof?: "owner" | "deposit" | null;
   bound: boolean;
   hotkeys: AccountHotkey[];
   balanceUsd?: string | number | null;
@@ -105,7 +107,7 @@ export interface AccountAPI {
   kind: "hotkey" | "apikey";
   currentTerms(): Promise<TermsDocument>;
   termsStatus(): Promise<TermsStatus>;
-  acceptTerms(input: { tosId: string; aiConsentVersion: string; method: AcceptMethod }): Promise<{ accepted: boolean; acceptedAt?: string }>;
+  acceptTerms(input: { tosId: string | number; aiConsentVersion: string; method: AcceptMethod }): Promise<{ accepted: boolean; acceptedAt?: string }>;
   createLoginLink(expiresInSeconds?: number): Promise<LoginLink>;
   getLoginCode(code: string): Promise<LoginCodeInfo>;
   approveLoginCode(code: string, expiresInSeconds?: number): Promise<{ approved: boolean; sessionExpiresAt?: string }>;
@@ -143,7 +145,7 @@ export class HotkeyAccountAPI implements AccountAPI {
   }
 
   async termsStatus(): Promise<TermsStatus> { return (await this.account())?.terms; }
-  acceptTerms(input: { tosId: string; aiConsentVersion: string; method: AcceptMethod }) { return signed<{ accepted: boolean; acceptedAt?: string }>(this.client, "POST", "/v1/gamma/account/terms/accept", input); }
+  acceptTerms(input: { tosId: string | number; aiConsentVersion: string; method: AcceptMethod }) { return signed<{ accepted: boolean; acceptedAt?: string }>(this.client, "POST", "/v1/gamma/account/terms/accept", input); }
   createLoginLink(expiresInSeconds?: number): Promise<LoginLink> { return signed(this.client, "POST", "/v1/gamma/account/login-links", seconds(expiresInSeconds)); }
   getLoginCode(code: string): Promise<LoginCodeInfo> { return signed(this.client, "GET", `/v1/gamma/account/login-codes/${encodeURIComponent(code)}`); }
   approveLoginCode(code: string, expiresInSeconds?: number) { return signed<{ approved: boolean; sessionExpiresAt?: string }>(this.client, "POST", `/v1/gamma/account/login-codes/${encodeURIComponent(code)}/approve`, seconds(expiresInSeconds)); }
@@ -155,7 +157,7 @@ export class ApiKeyAccountAPI implements AccountAPI {
   readonly kind = "apikey" as const;
   currentTerms(): Promise<TermsDocument> { return api("/api/v5/terms/current", { auth: false }); }
   termsStatus(): Promise<TermsStatus> { return api("/api/v5/terms/status"); }
-  acceptTerms(input: { tosId: string; aiConsentVersion: string; method: AcceptMethod }) { return api<{ accepted: boolean; acceptedAt?: string }>("/api/v5/terms/accept", { method: "POST", body: input }); }
+  acceptTerms(input: { tosId: string | number; aiConsentVersion: string; method: AcceptMethod }) { return api<{ accepted: boolean; acceptedAt?: string }>("/api/v5/terms/accept", { method: "POST", body: input }); }
   createLoginLink(expiresInSeconds?: number): Promise<LoginLink> { return api("/api/v5/auth/login-links", { method: "POST", body: seconds(expiresInSeconds) }); }
   getLoginCode(code: string): Promise<LoginCodeInfo> { return api(`/api/v5/auth/login-codes/${encodeURIComponent(code)}`); }
   approveLoginCode(code: string, expiresInSeconds?: number) { return api<{ approved: boolean; sessionExpiresAt?: string }>(`/api/v5/auth/login-codes/${encodeURIComponent(code)}/approve`, { method: "POST", body: seconds(expiresInSeconds) }); }
