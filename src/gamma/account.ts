@@ -183,7 +183,8 @@ export class HotkeyAccountAPI implements AccountAPI {
 /** The API host's equivalents for an API-key (or browser) login. */
 export class ApiKeyAccountAPI implements AccountAPI {
   readonly kind = "apikey" as const;
-  currentTerms(): Promise<TermsDocument> { return fetchTermsCapped(new URL("/api/v5/terms/current", `${apiBase()}/`), "/api/v5/terms/current"); }
+  // Appended to the base like apiFetch does, so a DITTO_API_BASE path prefix is kept.
+  currentTerms(): Promise<TermsDocument> { return fetchTermsCapped(new URL(`${apiBase()}/api/v5/terms/current`), "/api/v5/terms/current"); }
   termsStatus(): Promise<TermsStatus> { return api("/api/v5/terms/status"); }
   acceptTerms(input: { tosId: string | number; aiConsentVersion: string; method: AcceptMethod }) { return api<{ accepted: boolean; acceptedAt?: string }>("/api/v5/terms/accept", { method: "POST", body: input }); }
   createLoginLink(expiresInSeconds?: number): Promise<LoginLink> { return api("/api/v5/auth/login-links", { method: "POST", body: seconds(expiresInSeconds) }); }

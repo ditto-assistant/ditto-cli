@@ -10,9 +10,15 @@
  * OpenAPI spec whose `servers` give the inference base URL, the balance URL
  * and the pricing document.
  */
-import { decodeAddress } from "@polkadot/util-crypto";
-import { u8aToHex } from "@polkadot/util";
-import { type HotkeySigner, signRequest } from "./btauth.js";
+import type { HotkeySigner } from "./btauth.js";
+
+// The polkadot packages take ~200 ms to load, and every CLI command imports
+// this module through the account commands, so they load only when a hotkey
+// path actually needs them.
+async function polkadot() {
+  const [{ decodeAddress }, { u8aToHex }] = await Promise.all([import("@polkadot/util-crypto"), import("@polkadot/util")]);
+  return { decodeAddress, u8aToHex };
+}
 
 export const SN118_NETUID = 118;
 /** The services document Ditto's SN118 `set_service` points at. */
@@ -67,9 +73,6 @@ export function checkedURL(raw: unknown, what: string, base?: string): URL {
   return u;
 }
 
-const sameKey = (a: string, b: string): boolean => {
-  try { return u8aToHex(decodeAddress(a)) === u8aToHex(decodeAddress(b)); } catch { return false; }
-};
 
 async function getJSON(url: URL, what: string): Promise<unknown> {
   let res: Response;
@@ -124,6 +127,10 @@ export async function discover(o: DiscoverOptions = {}, env: NodeJS.ProcessEnv =
   const servicesUrl = checkedURL(o.servicesUrl || env.DITTO_GAMMA_SERVICES_URL || DEFAULT_SERVICES_URL, "services document URL");
   const netuid = o.netuid ?? SN118_NETUID;
   const doc = await getJSON(servicesUrl, "services document") as Record<string, unknown>;
+  const { decodeAddress, u8aToHex } = await polkadot();
+  const sameKey = (a: string, b: string): boolean => {
+    try { return u8aToHex(decodeAddress(a)) === u8aToHex(decodeAddress(b)); } catch { return false; }
+  };
   if (!doc || typeof doc !== "object") throw new Error("the services document is not a JSON object");
   const publishers = (Array.isArray(doc.publishers) ? doc.publishers : [])
     .filter((p): p is { netuid: unknown; hotkey: string } => Boolean(p) && typeof (p as { hotkey?: unknown }).hotkey === "string")
@@ -215,6 +222,7 @@ export async function signedFetch(c: SignedClient, method: string, url: URL, bod
   // no signature is computed for a foreign host whatever built the URL.
   if (!isTrustedOrigin(url) && !c.discovery.allowUntrustedOrigin) throw untrusted("request URL", url);
   const bytes = body === undefined ? undefined : Buffer.from(JSON.stringify(body), "utf8");
+  const { signRequest } = await import("./btauth.js");
   const headers: Record<string, string> = {
     accept: extra.accept ?? "application/json",
     ...(bytes ? { "content-type": "application/json" } : {}),
