@@ -735,3 +735,16 @@ test("review fixes: logout --all-sessions revokes the saved login's sessions, no
   assert.equal(await readCapped(new Response("x".repeat(10)), 10), "x".repeat(10));
   assert.equal(await readCapped(new Response("x".repeat(11)), 10), undefined);
 });
+
+test("review fixes: hotkey-only commands use the saved hotkey even with DITTO_API_KEY set; a huge --expires says too large", async (t) => {
+  const m = await mockDitto(t, { termsAccepted: true });
+  const { home } = await hotkeyLogin(t, m, ["--no-bind"]);
+  const env = { DITTO_API_KEY: API_KEY };
+  const link = await runIn(home, m, ["login-link"], env);
+  assert.equal(link.status, 0, link.stderr);
+  assert.equal(link.stdout, "https://app.heyditto.ai/login/link#t=hktoken\n");
+  const claim = await runIn(home, m, ["claim-link"], env);
+  assert.equal(claim.status, 0, claim.stderr);
+  assert.throws(() => parseExpires("1000000000000000d"), /at most 7d/);
+  assert.throws(() => parseExpires("0"), /at least 1 second/);
+});

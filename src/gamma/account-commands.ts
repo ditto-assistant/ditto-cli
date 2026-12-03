@@ -258,11 +258,20 @@ function when(iso: string | null | undefined): string {
 }
 
 /**
+ * The saved login, ignoring DITTO_API_KEY. Browser sessions, claim links and
+ * revoke-all belong to a hotkey login, which an API key in the environment
+ * cannot stand in for, so these commands use what `login` saved.
+ */
+function savedCredential(): Promise<Credential> {
+  return resolveCredential({ ...process.env, DITTO_API_KEY: "" });
+}
+
+/**
  * Browser sessions are minted only from a hotkey login: a ditto_mcp_ API key
  * sitting in a config file must not become a full app login if it leaks.
  */
 async function sessionAPI(what: string): Promise<AccountAPI> {
-  const credential = await resolveCredential();
+  const credential = await savedCredential();
   if (credential.kind !== "hotkey") {
     throw new Error(`${what} needs a hotkey login (\`heyditto login --hotkey <wallet>/<hotkey>\`); an API key cannot sign a browser in`);
   }
@@ -317,7 +326,7 @@ export async function cmdLoginLink(o: { expires?: string; output?: string }, io:
 }
 
 export async function cmdClaimLink(o: { output?: string }, io: PromptIO = processIO()): Promise<void> {
-  const credential = await resolveCredential();
+  const credential = await savedCredential();
   if (credential.kind !== "hotkey") {
     throw new Error("a claim link moves a hotkey account into a Ditto account; log in with `heyditto login --hotkey <wallet>/<hotkey>` first");
   }
@@ -336,7 +345,7 @@ export async function cmdClaimLink(o: { output?: string }, io: PromptIO = proces
 export async function revokeAllSessions(io: PromptIO = processIO()): Promise<number> {
   // The saved login is what `logout` removes, so its sessions are the ones to
   // revoke: an unrelated DITTO_API_KEY in the environment must not stand in.
-  const credential = await resolveCredential({ ...process.env, DITTO_API_KEY: "" });
+  const credential = await savedCredential();
   if (credential.kind === "none") { io.err("Not logged in, so there are no browser sessions to revoke from here.\n"); return 0; }
   // Only a hotkey login can sign a browser in (login-link, --approve), so an
   // API-key login has no sessions of its own to revoke; the server refuses

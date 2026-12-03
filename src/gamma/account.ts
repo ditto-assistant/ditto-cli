@@ -193,8 +193,8 @@ export function parseExpires(raw: string): number {
   if (!m) throw new Error("--expires must be a duration like 30m, 24h or 7d");
   const unit = { "": 1, s: 1, m: 60, h: 3600, d: 86400 }[m[2]!.toLowerCase() as "" | "s" | "m" | "h" | "d"];
   const n = Number(m[1]) * unit;
-  if (!Number.isSafeInteger(n) || n < 1) throw new Error("--expires must be at least 1 second");
-  if (n > MAX_SESSION_SECONDS) throw new Error("--expires can be at most 7d (604800 seconds)");
+  if (!Number.isSafeInteger(n) || n > MAX_SESSION_SECONDS) throw new Error("--expires can be at most 7d (604800 seconds)");
+  if (n < 1) throw new Error("--expires must be at least 1 second");
   return n;
 }
 
