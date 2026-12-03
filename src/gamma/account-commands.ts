@@ -206,8 +206,9 @@ export async function cmdHotkeyLogin(o: HotkeyLoginOptions, io: PromptIO = proce
 
   // Bind to the coldkey: the hotkey consents by signing; the server checks the coldkey on chain.
   if (account.bound && o.bind === true) {
-    const asked = o.coldkey ? normalizeAddress(o.coldkey) : undefined;
-    const current = account.coldkey ? normalizeAddress(account.coldkey) : undefined;
+    const normalize = (address: string) => { try { return normalizeAddress(address); } catch { return address; } };
+    const asked = o.coldkey ? normalize(o.coldkey) : undefined;
+    const current = account.coldkey ? normalize(account.coldkey) : undefined;
     if (!asked || asked !== current) {
       io.err(`warning: this hotkey is already bound to coldkey ${terminalSafe(account.coldkey ?? "?", 64)}, so --bind changed nothing. To move it, revoke it from that account first (\`heyditto\` from another of its hotkeys, or the app).\n`);
     }

@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import http from "node:http";
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -38,7 +38,7 @@ function bobWallet(home) {
 
 /** One server playing the services document, the Router (btauth/1) and the API host (Bearer). */
 async function mockDitto(t, opts = {}) {
-  const { routes = true, emptyBind = false, revokeError, refuseAccount, approveResult, apiKeyRevoked = false, bindError, termsAccepted = false, derivedColdkey = CHARLIE_SR, coldkeyProof = "owner", memoryOff = false, toolError = false, revokeBody, otherHotkey } = opts;
+  const { routes = true, emptyBind = false, revokeError, refuseAccount, approveResult, apiKeyRevoked = false, bindError, termsAccepted = false, derivedColdkey = CHARLIE_SR, coldkeyProof = "owner", memoryOff = false, toolError = false, revokeBody, otherHotkey, hugeTerms = false } = opts;
   const state = {
     requests: [], bound: false, coldkey: null, accepted: termsAccepted, accepts: [], binds: [], revoked: 0,
     approvals: [], links: [], apiAccepted: termsAccepted,
@@ -71,6 +71,7 @@ async function mockDitto(t, opts = {}) {
 
       // ---- API host (Bearer API key) ----
       if (p.startsWith("/api/v5/") || p === "/mcp") {
+        if (hugeTerms && p === "/api/v5/terms/current") { res.writeHead(200, { "content-type": "application/json" }); return res.end("x".repeat((1 << 20) + 1)); }
         if (p === "/api/v5/terms/current" && req.method === "GET") return routes === true ? json(200, TERMS) : missing();
         if (req.headers.authorization !== `Bearer ${API_KEY}` || apiKeyRevoked) return json(401, { error: "unauthorized" });
         if (p === "/mcp") {
@@ -757,4 +758,18 @@ test("review fixes: --bind on an already-bound hotkey warns that nothing changed
   assert.equal(again.status, 0, again.stderr);
   assert.match(again.stderr, /already bound to coldkey .* so --bind changed nothing/);
   assert.equal(m.state.binds.length, 1, "no second bind request");
+});
+
+test("review fixes: status flags a saved hotkey that no longer loads; the API-host terms read is capped", async (t) => {
+  const m = await mockDitto(t, { termsAccepted: true, hugeTerms: true });
+  const { home, wallets } = await hotkeyLogin(t, m, ["--no-bind"]);
+  rmSync(wallets, { recursive: true, force: true });
+  const s = await runIn(home, m, ["status"]);
+  assert.equal(s.status, 1);
+  assert.match(s.stdout, /saved login no longer loads/);
+  const apiHome = tmpdir();
+  saveApiKey(apiHome);
+  const terms = await runIn(apiHome, m, ["terms"]);
+  assert.equal(terms.status, 1);
+  assert.match(terms.stderr, /larger than 1048576 bytes/);
 });

@@ -9,7 +9,7 @@
  * Every route here sits behind the server's `gamma_coldkey_accounts` flag and
  * answers 404 while it is off; callers feature-detect with `isRouteMissing`.
  */
-import { ApiError, apiFetch } from "../api.js";
+import { ApiError, apiBase, apiFetch } from "../api.js";
 import { type SignedClient, GammaHTTPError, accountErrorHint, apiURL, signedFetch } from "./client.js";
 
 /** The public terms document is fetched without a credential; never buffer more than this. */
@@ -29,6 +29,28 @@ export async function readCapped(res: Response, max: number): Promise<string | u
     chunks.push(value);
   }
   return new TextDecoder().decode(Buffer.concat(chunks));
+}
+
+/** GETs a public terms document with no credential, never buffering more than TERMS_MAX_BYTES. */
+async function fetchTermsCapped(url: URL, label: string): Promise<TermsDocument> {
+  let res: Response;
+  try {
+    res = await fetch(url, { headers: { accept: "application/json" }, redirect: "error", signal: AbortSignal.timeout(30_000) });
+  } catch (error) {
+    throw new Error(`GET ${url.href} failed: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  let text: string | undefined;
+  try { text = await readCapped(res, TERMS_MAX_BYTES); } catch (error) {
+    throw new Error(`GET ${url.href} failed: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  if (text === undefined) throw new AccountHTTPError(`GET ${label}: the response is larger than ${TERMS_MAX_BYTES} bytes`, res.status, undefined, true);
+  if (!res.ok) {
+    const code = codeFromBody(text);
+    throw new AccountHTTPError(`GET ${label}: HTTP ${res.status}${code ? ` ${code}` : ""}.${accountErrorHint(code)}`, res.status, code, true);
+  }
+  try { return JSON.parse(text) as TermsDocument; } catch {
+    throw new AccountHTTPError(`GET ${label}: the server answered with something other than JSON`, res.status, undefined, true);
+  }
 }
 
 export interface TermsDocument {
@@ -144,28 +166,11 @@ export class HotkeyAccountAPI implements AccountAPI {
   bind(coldkey: string): Promise<HotkeyAccount> { return signed(this.client, "POST", "/v1/gamma/account/bind", { coldkey }); }
   createClaimLink(): Promise<ClaimLink> { return signed(this.client, "POST", "/v1/gamma/account/claim-links", {}); }
 
-  async currentTerms(): Promise<TermsDocument> {
+  currentTerms(): Promise<TermsDocument> {
     // Public: no signature, no credential.
-    const url = apiURL(this.client.discovery, "/v1/gamma/terms");
-    let res: Response;
-    try {
-      res = await fetch(url, { headers: { accept: "application/json" }, redirect: "error", signal: AbortSignal.timeout(30_000) });
-    } catch (error) {
-      throw new Error(`GET ${url.href} failed: ${error instanceof Error ? error.message : String(error)}`);
-    }
-    let text: string | undefined;
-    try { text = await readCapped(res, TERMS_MAX_BYTES); } catch (error) {
-      throw new Error(`GET ${url.href} failed: ${error instanceof Error ? error.message : String(error)}`);
-    }
-    if (text === undefined) throw new AccountHTTPError(`GET /v1/gamma/terms: the response is larger than ${TERMS_MAX_BYTES} bytes`, res.status, undefined, true);
-    if (!res.ok) {
-      const code = codeFromBody(text);
-      throw new AccountHTTPError(`GET /v1/gamma/terms: HTTP ${res.status}${code ? ` ${code}` : ""}.${accountErrorHint(code)}`, res.status, code, true);
-    }
-    try { return JSON.parse(text) as TermsDocument; } catch {
-      throw new AccountHTTPError("GET /v1/gamma/terms: the server answered with something other than JSON", res.status, undefined, true);
-    }
+    return fetchTermsCapped(apiURL(this.client.discovery, "/v1/gamma/terms"), "/v1/gamma/terms");
   }
+
 
   async termsStatus(): Promise<TermsStatus> { return (await this.account())?.terms; }
   acceptTerms(input: { tosId: string | number; aiConsentVersion: string; method: AcceptMethod }) { return signed<{ accepted: boolean; acceptedAt?: string }>(this.client, "POST", "/v1/gamma/account/terms/accept", input); }
@@ -178,7 +183,7 @@ export class HotkeyAccountAPI implements AccountAPI {
 /** The API host's equivalents for an API-key (or browser) login. */
 export class ApiKeyAccountAPI implements AccountAPI {
   readonly kind = "apikey" as const;
-  currentTerms(): Promise<TermsDocument> { return api("/api/v5/terms/current", { auth: false }); }
+  currentTerms(): Promise<TermsDocument> { return fetchTermsCapped(new URL("/api/v5/terms/current", `${apiBase()}/`), "/api/v5/terms/current"); }
   termsStatus(): Promise<TermsStatus> { return api("/api/v5/terms/status"); }
   acceptTerms(input: { tosId: string | number; aiConsentVersion: string; method: AcceptMethod }) { return api<{ accepted: boolean; acceptedAt?: string }>("/api/v5/terms/accept", { method: "POST", body: input }); }
   createLoginLink(expiresInSeconds?: number): Promise<LoginLink> { return api("/api/v5/auth/login-links", { method: "POST", body: seconds(expiresInSeconds) }); }
