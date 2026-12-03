@@ -114,7 +114,7 @@ class ExitError extends Error {
 }
 
 function notEnabled(what: string): Error {
-  return new Error(`${what} is not available on this Ditto server yet (the account features of DITTO-3520 are not switched on). Try again after the next server release.`);
+  return new Error(`${what} is not available on this Ditto server yet (hotkey accounts are not switched on). Try again after the next server release.`);
 }
 
 export async function accountAPIFor(credential: Credential): Promise<AccountAPI> {
@@ -271,6 +271,9 @@ function loginCommand(o: HotkeyLoginOptions): string {
 
 const MAX_TRIES = 3;
 
+/** What a bound hotkey may do, shown right above every bind challenge before a coldkey signs it. */
+export const BIND_CONSENT_NOTICE = "This hotkey will be able to spend this account's balance (card credits included), use its memories, and sign it in to the app.";
+
 /**
  * The coldkey's consent to a bind: a signature over a fresh server challenge.
  * In order: a signature made elsewhere (`--bind-challenge` +
@@ -307,7 +310,8 @@ async function bindWithColdkey(
   }
   const message = challenge.message;
   io.err([
-    `To bind hotkey ${hotkey} to coldkey ${target}, that coldkey signs this one-time challenge${challenge.expiresAt ? ` (valid until ${when(challenge.expiresAt)})` : ""}:`,
+    `To bind hotkey ${hotkey} to coldkey ${target}, that coldkey signs this one-time challenge${challenge.expiresAt ? ` (valid until ${when(challenge.expiresAt)})` : ""}.`,
+    BIND_CONSENT_NOTICE,
     "",
     `  ${message}`,
     "",

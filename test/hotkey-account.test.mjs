@@ -78,7 +78,7 @@ function printedChallenge(stderr) {
 
 /** One server playing the services document, the Router (btauth/1) and the API host (Bearer). */
 async function mockDitto(t, opts = {}) {
-  const { routes = true, emptyBind = false, revokeError, refuseAccount, approveResult, apiKeyRevoked = false, bindError, termsAccepted = false, derivedColdkey = CHARLIE_SR, coldkeyProof = "owner", memoryOff = false, toolError = false, revokeBody, otherHotkey, hugeTerms = false, hugeTermsStatus = 200, revokeUncoded = false, challengeMessage, targetChanged = false } = opts;
+  const { routes = true, emptyBind = false, revokeError, refuseAccount, approveResult, apiKeyRevoked = false, bindError, termsAccepted = false, derivedColdkey = CHARLIE_SR, coldkeyProof = "owner", memoryOff = false, toolError = false, revokeBody, otherHotkey, hugeTerms = false, hugeTermsStatus = 200, revokeUncoded = false, challengeMessage, targetChanged = false, challengeLimit = false, noBindRoutes = false } = opts;
   const state = {
     requests: [], bound: false, coldkey: null, accepted: termsAccepted, accepts: [], binds: [], revoked: 0,
     approvals: [], links: [], apiAccepted: termsAccepted, challenges: new Map(), bindAttempts: [],
@@ -181,9 +181,11 @@ async function mockDitto(t, opts = {}) {
       }
       // Bind v2: the coldkey signs a single-use challenge bound to (hotkey, coldkey); verified
       // like walletsig.Verify (raw bytes or the polkadot.js <Bytes> wrapping), consumed on use.
+      if (noBindRoutes && p.startsWith("/v1/gamma/account/bind")) return json(404, { error: { code: "not_found" } });
       if (p === "/v1/gamma/account/bind-challenges" && req.method === "POST") {
         const b = JSON.parse(text);
         if (typeof b.coldkey !== "string") return json(400, { error: { code: "invalid_request", message: "coldkey" } });
+        if (challengeLimit) return json(429, { error: { code: "bind_challenge_limit", message: "too many open bind challenges" } });
         const challengeId = `ch-${state.challenges.size + 1}-${Math.random().toString(16).slice(2, 10)}`;
         const expiresAt = new Date(Date.now() + 600_000).toISOString();
         const message = challengeMessage ?? `heyditto.ai wants you to add hotkey ${caller.hotkey} to the Ditto account of coldkey ${b.coldkey} (a new Ditto account). Nonce: ${challengeId}. Expires: ${expiresAt}. Chain: 0x2f0555cc76fc2840a25a6ea3b9637146806f1f44b090c175ffde2a7e5ab36c03`;
@@ -1081,4 +1083,66 @@ test("coldkey units: signatures, the btcli command and challenge checks", () => 
     assert.throws(() => checkChallenge(bad, BOB_SR, CHARLIE_SR));
   }
   assert.throws(() => checkChallenge(ok, BOB_SR, ALICE_SR), /does not name this hotkey and coldkey/);
+});
+
+const CONSENT = "This hotkey will be able to spend this account's balance (card credits included), use its memories, and sign it in to the app.";
+
+/** The consent sentence sits right above the challenge text (one blank line between). */
+function assertConsentAboveChallenge(text) {
+  const lines = text.split("\n");
+  const at = lines.findIndex((l) => /^ {2}heyditto\.ai wants you to /.test(l));
+  assert.ok(at >= 2, `no challenge printed:\n${text}`);
+  assert.equal(lines[at - 2], CONSENT, text);
+  assert.equal(lines[at - 1], "");
+  assert.equal(text.split(CONSENT).length - 1, 1, "shown once");
+}
+
+test("bind consent: the hotkey's powers are stated above the challenge without a terminal, at a terminal, and before --coldkey-wallet signs", async (t) => {
+  // Without a terminal: printed with the btcli instructions.
+  const m = await mockDitto(t, { termsAccepted: true });
+  const { r } = await hotkeyLogin(t, m, ["--bind"]);
+  assert.equal(r.status, 3, r.stderr);
+  assertConsentAboveChallenge(r.stderr);
+  assert.ok(r.stderr.indexOf(CONSENT) < r.stderr.indexOf("btcli wallet sign"), "before the signing instructions");
+
+  // At a terminal: shown before the signature is asked for.
+  const tm = await mockDitto(t, { termsAccepted: true });
+  let seenAtPaste;
+  const tty = await ttyLogin(t, tm, { bind: true }, { answers: [(text) => { seenAtPaste = text; return ""; }] });
+  assert.equal(tty.error?.exitCode, 3);
+  assertConsentAboveChallenge(seenAtPaste);
+
+  // --coldkey-wallet signing locally: shown before the coldkey signs.
+  const wm = await mockDitto(t, { termsAccepted: true });
+  const w = await hotkeyLogin(t, wm, ["--bind", "--coldkey-wallet", "ck"]);
+  assert.equal(w.r.status, 0, w.r.stderr);
+  assertConsentAboveChallenge(w.r.stderr);
+  assert.deepEqual(wm.state.binds, [{ hotkey: BOB_SR, coldkey: CHARLIE_SR }]);
+});
+
+test("bind errors: too many open challenges (429) and a malformed request (400) say what to do next", async (t) => {
+  const m = await mockDitto(t, { termsAccepted: true, challengeLimit: true });
+  const { r } = await hotkeyLogin(t, m, ["--bind"]);
+  assert.equal(r.status, 1, r.stderr);
+  assert.match(r.stderr, /HTTP 429 bind_challenge_limit/);
+  assert.match(r.stderr, /Wait for them to expire \(they last 10 minutes\)/);
+  assert.equal(r.stderr.includes(CONSENT), false, "no challenge, no consent text");
+
+  const bad = await mockDitto(t, { termsAccepted: true, bindError: { status: 400, code: "invalid_request" } });
+  const b = await hotkeyLogin(t, bad, ["--bind", "--coldkey-wallet", "ck"]);
+  assert.equal(b.r.status, 1, b.r.stderr);
+  assert.match(b.r.stderr, /HTTP 400 invalid_request/);
+  assert.match(b.r.stderr, /copied whole.*fresh challenge.*update heyditto/s);
+  assert.equal(bad.state.binds.length, 0);
+
+  assert.match(accountErrorHint("bind_challenge_limit"), /wait|Wait/);
+  assert.match(accountErrorHint("invalid_request"), /npm i -g @heyditto\/cli/);
+});
+
+test("a server without the bind routes is reported in plain words, with no internal issue key", async (t) => {
+  const m = await mockDitto(t, { termsAccepted: true, noBindRoutes: true });
+  const { r } = await hotkeyLogin(t, m, ["--bind", "--coldkey-wallet", "ck"]);
+  assert.equal(r.status, 1, r.stderr);
+  assert.match(r.stderr, /Binding a hotkey with a coldkey signature is not available on this Ditto server yet \(hotkey accounts are not switched on\)\. Try again after the next server release\./);
+  assert.doesNotMatch(r.stderr, /DITTO-\d/);
 });

@@ -270,7 +270,7 @@ function insufficient(c: SignedClient, text: string): InsufficientBalanceError {
   ].join("\n"), server);
 }
 
-/** Next steps for the account errors of DITTO-3520, shared by the Router and API hosts. */
+/** Next steps for the hotkey account errors, shared by the Router and API hosts. */
 export function accountErrorHint(code: string | undefined): string {
   switch (code) {
     case "terms_not_accepted":
@@ -287,6 +287,10 @@ export function accountErrorHint(code: string | undefined): string {
       return " That bind challenge expired (they last 10 minutes), was already used, or belongs to another hotkey. Run `heyditto login --hotkey … --bind` again for a fresh one.";
     case "coldkey_signature_required":
       return " This Ditto server needs the coldkey's signature to bind a hotkey; update heyditto (`npm i -g @heyditto/cli`) and bind again.";
+    case "bind_challenge_limit":
+      return " This hotkey has too many open bind challenges. Wait for them to expire (they last 10 minutes) and run `heyditto login --hotkey … --bind` again, or finish one you already have with --bind-challenge and --coldkey-signature.";
+    case "invalid_request":
+      return " Ditto could not read the request. For a bind, check that --bind-challenge and --coldkey-signature were copied whole, or run `heyditto login --hotkey … --bind` again for a fresh challenge; if it keeps happening, update heyditto (`npm i -g @heyditto/cli`).";
     case "bind_target_changed":
       return " The coldkey's Ditto account changed after the challenge was issued. Run `heyditto login --hotkey … --bind` again and sign the new challenge.";
     case "coldkey_in_use":
