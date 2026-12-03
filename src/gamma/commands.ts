@@ -8,7 +8,7 @@
 import { randomUUID } from "node:crypto";
 import { Command, Option } from "commander";
 import type { LoadedHotkey, HotkeyOptions } from "./hotkey.js";
-import type { Discovery, SignedClient } from "./client.js";
+import type { Discovery, SignedClient, StreamLimits } from "./client.js";
 
 interface GammaOptions extends HotkeyOptions {
   services?: string;
@@ -61,6 +61,66 @@ async function signedClient(o: GammaOptions): Promise<{ client: SignedClient; ke
 const json = (o: GammaOptions) => o.output === "json";
 const print = (value: unknown) => process.stdout.write(`${JSON.stringify(value, null, 2)}\n`);
 
+export interface ChatCommandOptions {
+  model?: string;
+  session?: string;
+  newSession?: boolean;
+  stream?: boolean;
+  streamTimeout?: string;
+  idleTimeout?: string;
+  output?: string;
+}
+
+/** The chat options shared by `heyditto chat` (hotkey login) and the deprecated `gamma chat`. */
+export function addChatOptions(cmd: Command): Command {
+  return cmd
+    .option("--model <id>", "model id (default: the pricing document's default_model)")
+    .option("--session <id>", `session the turn joins, so turns build one thread on the hotkey account (default: ${DEFAULT_GAMMA_SESSION})`)
+    .option("--new-session", "start a fresh session and print its id")
+    .option("--no-stream", "wait for the whole answer instead of streaming it")
+    .option("--stream-timeout <seconds>", "cancel a streamed answer after this long in all (default 900, or DITTO_GAMMA_STREAM_TIMEOUT_MS)")
+    .option("--idle-timeout <seconds>", "cancel a streamed answer that sends nothing for this long (default 120, or DITTO_GAMMA_STREAM_IDLE_MS)");
+}
+
+/**
+ * Checks done before any key is loaded or request made; returns the stream
+ * limits (undefined when not streaming). Stream limits matter only when
+ * streaming: an invalid streaming setting never breaks a --no-stream or
+ * --output json chat.
+ */
+export async function checkChatOptions(prompt: string, o: ChatCommandOptions): Promise<StreamLimits | undefined> {
+  const { parseTimerLimit, streamLimits } = await import("./client.js");
+  let limits: StreamLimits | undefined;
+  if (o.stream !== false && o.output !== "json") {
+    limits = streamLimits();
+    if (o.streamTimeout !== undefined) limits.totalMs = parseTimerLimit(o.streamTimeout, 1000, "--stream-timeout (seconds)");
+    if (o.idleTimeout !== undefined) limits.idleMs = parseTimerLimit(o.idleTimeout, 1000, "--idle-timeout (seconds)");
+  }
+  if (o.session && o.newSession) throw new Error("use --session or --new-session, not both");
+  if (!prompt.trim()) throw new Error("the prompt is empty");
+  return limits;
+}
+
+/** One btauth/1-signed chat turn, streamed to stdout unless --no-stream or --output json. */
+export async function runChat(client: SignedClient, prompt: string, o: ChatCommandOptions, limits: StreamLimits | undefined): Promise<void> {
+  const { chat, defaultModel } = await import("./client.js");
+  const asJSON = o.output === "json";
+  const stream = limits !== undefined;
+  const model = o.model ?? await defaultModel(client.discovery);
+  if (!model) throw new Error("no --model given and the pricing document names no default_model");
+  const session = o.newSession ? `heyditto-gamma-${randomUUID()}` : (o.session ?? DEFAULT_GAMMA_SESSION);
+  if (o.newSession) process.stderr.write(`session: ${session} (continue it with --session ${session})\n`);
+  let wrote = false;
+  const result = await chat(client, {
+    model, prompt, session, stream, limits,
+    onDelta: stream ? (t) => { wrote = true; process.stdout.write(t); } : undefined,
+  });
+  if (result.memoryNote) process.stderr.write(`${result.memoryNote}\n`);
+  if (asJSON) { print(result.raw ?? { model: result.model, content: result.text, session }); return; }
+  if (!stream) process.stdout.write(result.text);
+  if (!wrote || !result.text.endsWith("\n")) process.stdout.write("\n");
+}
+
 export function registerGammaCommands(program: Command, addExamples: (cmd: Command, examples: string) => Command): void {
   const gamma = program
     .command("gamma")
@@ -68,8 +128,8 @@ export function registerGammaCommands(program: Command, addExamples: (cmd: Comma
 
   addExamples(gamma, `  heyditto gamma info                               # your hotkey, Ditto's publisher hotkey, how to fund it
   heyditto gamma balance
-  heyditto gamma chat "Summarize btauth/1 in one line"
   heyditto gamma models --wallet my_wallet --hotkey ditto_pay
+  heyditto login --hotkey my_wallet/ditto_pay        # then: heyditto chat, search, fetch
 
 The hotkey is the account: spend gamma at Ditto's publisher hotkey with btcli
 and the signing hotkey is credited in USD (1 gamma = 1 USD). Every request is
@@ -105,7 +165,7 @@ Exit status: 0 ok, 3 the hotkey's balance is empty (HTTP 402), 1 other errors.`)
         fundingHelp(d, name),
         `  btcli gamma show --netuid ${d.netuid} --hotkey ${name}`,
         "",
-        "Then: heyditto gamma balance, heyditto gamma chat \"…\".",
+        "Then: heyditto gamma balance, heyditto login --hotkey <wallet>/<hotkey>, heyditto chat \"…\".",
         key ? `Ditto Desktop uses the same btcli hotkey file; it should show ${key.address}.` : "Ditto Desktop uses the same btcli hotkey file, so both share one account.",
       ];
       process.stdout.write(`${lines.join("\n")}\n`);
@@ -138,49 +198,23 @@ Exit status: 0 ok, 3 the hotkey's balance is empty (HTTP 402), 1 other errors.`)
       else process.stdout.write(models.ids.length ? `${models.ids.join("\n")}\n` : "(no models)\n");
     });
 
-  addGammaOptions(gamma.command("chat"))
-    .description("send one prompt to Ditto Router (btauth/1-signed POST /v1/chat/completions)")
+  addChatOptions(addGammaOptions(gamma.command("chat", { hidden: true })))
+    .description("deprecated: use `heyditto chat` after `heyditto login --hotkey`")
     .argument("<prompt>", "the prompt")
-    .option("--model <id>", "model id (default: the pricing document's default_model)")
-    .option("--session <id>", `session the turn joins, so turns build one thread on the hotkey account (default: ${DEFAULT_GAMMA_SESSION})`)
-    .option("--new-session", "start a fresh session and print its id")
-    .option("--no-stream", "wait for the whole answer instead of streaming it")
-    .option("--stream-timeout <seconds>", "cancel a streamed answer after this long in all (default 900, or DITTO_GAMMA_STREAM_TIMEOUT_MS)")
-    .option("--idle-timeout <seconds>", "cancel a streamed answer that sends nothing for this long (default 120, or DITTO_GAMMA_STREAM_IDLE_MS)")
-    .action(async (prompt: string, o: GammaOptions & { model?: string; session?: string; newSession?: boolean; stream?: boolean; streamTimeout?: string; idleTimeout?: string }) => {
-      const { chat, defaultModel, parseTimerLimit, streamLimits } = await import("./client.js");
-      const stream = o.stream !== false && !json(o);
-      // Stream limits matter only when streaming: an invalid streaming setting
-      // never breaks a --no-stream or --output json chat.
-      let limits: ReturnType<typeof streamLimits> | undefined;
-      if (stream) {
-        limits = streamLimits();
-        if (o.streamTimeout !== undefined) limits.totalMs = parseTimerLimit(o.streamTimeout, 1000, "--stream-timeout (seconds)");
-        if (o.idleTimeout !== undefined) limits.idleMs = parseTimerLimit(o.idleTimeout, 1000, "--idle-timeout (seconds)");
-      }
-      if (o.session && o.newSession) throw new Error("use --session or --new-session, not both");
-      if (!prompt.trim()) throw new Error("the prompt is empty");
+    .action(async (prompt: string, o: GammaOptions & ChatCommandOptions) => {
+      process.stderr.write("note: `heyditto gamma chat` is deprecated and will be removed; log in once with `heyditto login --hotkey <wallet>/<hotkey>`, then use `heyditto chat`.\n");
+      const limits = await checkChatOptions(prompt, o);
       const { client } = await signedClient(o);
-      const model = o.model ?? await defaultModel(client.discovery);
-      if (!model) throw new Error("no --model given and the pricing document names no default_model");
-      const session = o.newSession ? `heyditto-gamma-${randomUUID()}` : (o.session ?? DEFAULT_GAMMA_SESSION);
-      if (o.newSession) process.stderr.write(`session: ${session} (continue it with --session ${session})\n`);
-      let wrote = false;
-      const result = await chat(client, {
-        model, prompt, session, stream, limits,
-        onDelta: stream ? (t) => { wrote = true; process.stdout.write(t); } : undefined,
-      });
-      if (json(o)) { print(result.raw ?? { model: result.model, content: result.text, session }); return; }
-      if (!stream) process.stdout.write(result.text);
-      if (!wrote || !result.text.endsWith("\n")) process.stdout.write("\n");
+      await runChat(client, prompt, o, limits);
     });
 
-  const memories = gamma.command("memories").description("the hotkey account's Ditto memories (Router MCP surface, btauth/1-signed)");
+  const memories = gamma.command("memories", { hidden: true }).description("deprecated: use `heyditto search` after `heyditto login --hotkey`");
   addGammaOptions(memories.command("search"))
-    .description("search the hotkey account's memories")
+    .description("deprecated: use `heyditto search` after `heyditto login --hotkey`")
     .argument("<query>", "what to look for")
     .option("--limit <n>", "max memories")
     .action(async (query: string, o: GammaOptions & { limit?: string }) => {
+      process.stderr.write("note: `heyditto gamma memories search` is deprecated and will be removed; log in once with `heyditto login --hotkey <wallet>/<hotkey>`, then use `heyditto search`.\n");
       const { searchMemories } = await import("./client.js");
       const limit = o.limit === undefined ? undefined : Number(o.limit);
       if (limit !== undefined && (!Number.isInteger(limit) || limit < 1)) throw new Error("--limit must be a positive integer");

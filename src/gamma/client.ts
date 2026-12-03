@@ -238,8 +238,10 @@ export async function signedFetch(c: SignedClient, method: string, url: URL, bod
 
 function parseError(text: string): { code?: string; message?: string } {
   try {
-    const j = JSON.parse(text) as { error?: unknown; message?: unknown };
+    const j = JSON.parse(text) as { error?: unknown; message?: unknown; code?: unknown };
     if (typeof j.error === "string") return { code: j.error, message: typeof j.message === "string" ? j.message : undefined };
+    // Ditto's generic API errors: {"message": "...", "code": "..."}.
+    if (j.error === undefined && typeof j.code === "string") return { code: j.code, message: typeof j.message === "string" ? j.message : undefined };
     if (j.error && typeof j.error === "object") {
       const e = j.error as { code?: unknown; type?: unknown; message?: unknown };
       return { code: typeof e.code === "string" ? e.code : typeof e.type === "string" ? e.type : undefined, message: typeof e.message === "string" ? e.message : undefined };
@@ -260,12 +262,46 @@ function insufficient(c: SignedClient, text: string): InsufficientBalanceError {
   ].join("\n"), server);
 }
 
+/** Next steps for the account errors of DITTO-3520, shared by the Router and API hosts. */
+export function accountErrorHint(code: string | undefined): string {
+  switch (code) {
+    case "terms_not_accepted":
+      return " This account has not accepted Ditto's Terms of Service and AI processing notice (or they changed). Read them with `heyditto terms`, then run `heyditto terms accept`.";
+    case "terms_version_stale":
+      return " The terms changed while you were reading them. Run `heyditto terms` to read the current version, then `heyditto terms accept` again.";
+    case "session_expired":
+      return " That sign-in session expired or was revoked. Create a new one with `heyditto login-link` or approve a new browser code with `heyditto login --approve <CODE>`.";
+    case "coldkey_not_proven":
+      return " Ditto could not prove on chain that this coldkey controls the hotkey: the hotkey must be registered to the coldkey (SubtensorModule.Owner) or hold a gamma deposit on SN118 opened by it, at a finalized block. Register or fund the hotkey from that coldkey and try again, or log in without --bind.";
+    case "already_bound_elsewhere":
+      return " This hotkey is already bound to a different coldkey account. Revoke it there first (`heyditto` from a hotkey of that account, or the app), then bind again.";
+    case "hotkey_linked":
+      return " This hotkey was linked to a Ditto account in the app and can no longer sign on its own; sign in to that account instead.";
+    default:
+      return "";
+  }
+}
+
 function httpError(status: number, text: string, what: string): GammaHTTPError {
   const e = parseError(text);
-  let hint = "";
+  let hint = accountErrorHint(e.code);
   if (status === 401 && e.code === "stale_request") hint = " Check this computer's clock.";
   if (status === 401 && e.code === "wrong_receiver") hint = " The publisher hotkey may have changed; rerun to rediscover it.";
   return new GammaHTTPError(`${what}: HTTP ${status}${e.code ? ` ${e.code}` : ""}${e.message ? `: ${e.message}` : ""}.${hint}`, status, e.code);
+}
+
+/** The Router's memory state header: `off; reason=terms_not_accepted` while memory is gated. */
+export const MEMORY_HEADER = "X-Ditto-Memory";
+
+/** A one-line note when the Router says memory is off for this request, else undefined. */
+export function memoryOffNote(headers: Headers): string | undefined {
+  const raw = (headers.get(MEMORY_HEADER) ?? "").replace(/[^\x20-\x7e]/g, "").trim().slice(0, 200);
+  if (!/^off\b/i.test(raw)) return undefined;
+  const reason = /reason=([A-Za-z0-9_.-]+)/.exec(raw)?.[1];
+  if (reason === "terms_not_accepted") {
+    return "note: memory is off for this account until it accepts Ditto's terms; the answer was served without saving or recalling memories. Run `heyditto terms accept`.";
+  }
+  return `note: memory is off for this request${reason ? ` (${reason})` : ""}.`;
 }
 
 export function apiURL(d: Discovery, pathname: string): URL {
@@ -352,7 +388,7 @@ export interface ChatOptions {
  * Signed POST /v1/chat/completions. The session header groups turns into one
  * thread of the hotkey account, so repeated chats build that account's history.
  */
-export async function chat(c: SignedClient, o: ChatOptions): Promise<{ text: string; raw?: unknown; model?: string }> {
+export async function chat(c: SignedClient, o: ChatOptions): Promise<{ text: string; raw?: unknown; model?: string; memoryNote?: string }> {
   if (!validSessionId(o.session)) throw new Error("--session must be 1-128 characters of A-Z a-z 0-9 . _ : @ -");
   const body = { model: o.model, messages: [{ role: "user", content: o.prompt }], stream: o.stream };
   const extra: Record<string, string> = { [SESSION_HEADER]: o.session, accept: o.stream ? "text/event-stream" : "application/json" };
@@ -374,26 +410,27 @@ export async function chat(c: SignedClient, o: ChatOptions): Promise<{ text: str
   }
 }
 
-async function chatOnce(c: SignedClient, body: unknown, extra: Record<string, string>): Promise<{ text: string; raw?: unknown; model?: string }> {
+async function chatOnce(c: SignedClient, body: unknown, extra: Record<string, string>): Promise<{ text: string; raw?: unknown; model?: string; memoryNote?: string }> {
   const res = await signedFetch(c, "POST", apiURL(c.discovery, "/v1/chat/completions"), body, extra);
   const raw = JSON.parse(res.text) as { model?: string; choices?: Array<{ message?: { content?: unknown } }> };
   const content = raw.choices?.[0]?.message?.content;
-  return { text: typeof content === "string" ? content : "", raw, model: raw.model };
+  return { text: typeof content === "string" ? content : "", raw, model: raw.model, memoryNote: memoryOffNote(res.headers) };
 }
 
-async function chatStream(c: SignedClient, o: ChatOptions, body: unknown, extra: Record<string, string>, limits: StreamLimits, signal: AbortSignal): Promise<{ text: string; raw?: unknown; model?: string }> {
+async function chatStream(c: SignedClient, o: ChatOptions, body: unknown, extra: Record<string, string>, limits: StreamLimits, signal: AbortSignal): Promise<{ text: string; raw?: unknown; model?: string; memoryNote?: string }> {
   const res = await signedFetch(c, "POST", apiURL(c.discovery, "/v1/chat/completions"), body, extra, true, signal);
+  const memoryNote = memoryOffNote(res.headers);
   if (!res.body) {
     const raw = JSON.parse(res.text) as { model?: string; choices?: Array<{ message?: { content?: unknown } }> };
     const content = raw.choices?.[0]?.message?.content;
-    return { text: typeof content === "string" ? content : "", raw, model: raw.model };
+    return { text: typeof content === "string" ? content : "", raw, model: raw.model, memoryNote };
   }
   if (!(res.headers.get("content-type") ?? "").includes("text/event-stream")) {
     const raw = JSON.parse(await res.body.text()) as { model?: string; choices?: Array<{ message?: { content?: unknown } }> };
     const content = raw.choices?.[0]?.message?.content;
     const text = typeof content === "string" ? content : "";
     o.onDelta?.(text);
-    return { text, raw, model: raw.model };
+    return { text, raw, model: raw.model, memoryNote };
   }
   let text = "";
   let model: string | undefined;
@@ -410,7 +447,7 @@ async function chatStream(c: SignedClient, o: ChatOptions, body: unknown, extra:
     const delta = event.choices?.[0]?.delta?.content;
     if (typeof delta === "string" && delta) { text += delta; o.onDelta?.(delta); }
   }
-  return { text, model };
+  return { text, model, memoryNote };
 }
 
 /**
@@ -508,13 +545,20 @@ async function mcpCall(c: SignedClient, s: MCPSession, method: string, params: u
 }
 
 export const MEMORY_SEARCH_TOOL = "search_memories";
+export const MEMORY_FETCH_TOOL = "fetch_memories";
 
 export class MemoryToolUnavailableError extends Error {}
 
-/** Searches the hotkey account's memories with the Router's memory search tool. */
-export async function searchMemories(c: SignedClient, query: string, limit?: number): Promise<{ text: string; raw: unknown }> {
-  // The full lifecycle: initialize, carry any Mcp-Session-Id it assigns, send
-  // notifications/initialized, then list and call. Every message is signed.
+/** An MCP tools/call result as the Router returns it. */
+export interface ToolResult { content?: Array<{ type?: string; text?: string }>; isError?: boolean; [k: string]: unknown }
+
+/**
+ * Calls one tool of the hotkey account's Router MCP server (`ditto`) with the
+ * full lifecycle: initialize, carry any Mcp-Session-Id it assigns, send
+ * notifications/initialized, then list and call. Every message is signed.
+ * The tool may be offered bare or namespaced (`<server>__<tool>`).
+ */
+export async function callRouterTool(c: SignedClient, toolName: string, args: Record<string, unknown>): Promise<ToolResult> {
   const session: MCPSession = { server: "ditto", version: MCP_PROTOCOL_VERSION };
   const init = await mcpCall(c, session, "initialize", {
     protocolVersion: MCP_PROTOCOL_VERSION, capabilities: {}, clientInfo: { name: "heyditto-gamma", version: "1" },
@@ -522,14 +566,31 @@ export async function searchMemories(c: SignedClient, query: string, limit?: num
   if (typeof init?.protocolVersion === "string" && init.protocolVersion) session.version = init.protocolVersion;
   await mcpNotify(c, session, "notifications/initialized");
   const list = await mcpCall(c, session, "tools/list", {}) as { tools?: Array<{ name?: string }> };
-  const tool = (list.tools ?? []).map((t) => t.name).find((n) => n === MEMORY_SEARCH_TOOL || n?.endsWith(`__${MEMORY_SEARCH_TOOL}`));
+  const tool = (list.tools ?? []).map((t) => t.name).find((n) => n === toolName || n?.endsWith(`__${toolName}`));
   if (!tool) {
-    throw new MemoryToolUnavailableError("This hotkey account's Router endpoint does not offer memory search yet. Chats sent with `heyditto gamma chat` are kept in its session thread; memory search for hotkey accounts arrives with a server update.");
+    throw new MemoryToolUnavailableError(`This hotkey account's Router endpoint does not offer ${toolName} yet. Chats are still kept in their session thread; this memory tool for hotkey accounts arrives with a server update.`);
   }
+  return await mcpCall(c, session, "tools/call", { name: tool, arguments: args }) as ToolResult;
+}
+
+export function toolText(result: ToolResult): string {
+  return (result.content ?? []).filter((p) => p.type === "text" && typeof p.text === "string").map((p) => p.text).join("\n");
+}
+
+/** Searches the hotkey account's memories with the Router's memory search tool. */
+export async function searchMemories(c: SignedClient, query: string, limit?: number): Promise<{ text: string; raw: unknown }> {
   const args: Record<string, unknown> = { queries: [query] };
   if (limit !== undefined) args.limit = limit;
-  const result = await mcpCall(c, session, "tools/call", { name: tool, arguments: args }) as { content?: Array<{ type?: string; text?: string }>; isError?: boolean };
-  const text = (result.content ?? []).filter((p) => p.type === "text" && typeof p.text === "string").map((p) => p.text).join("\n");
+  let result: ToolResult;
+  try {
+    result = await callRouterTool(c, MEMORY_SEARCH_TOOL, args);
+  } catch (error) {
+    if (error instanceof MemoryToolUnavailableError) {
+      throw new MemoryToolUnavailableError("This hotkey account's Router endpoint does not offer memory search yet. Chats sent with `heyditto chat` are kept in its session thread; memory search for hotkey accounts arrives with a server update.");
+    }
+    throw error;
+  }
+  const text = toolText(result);
   if (result.isError) throw new Error(`memory search failed: ${text || "the tool reported an error"}`);
   return { text, raw: result };
 }

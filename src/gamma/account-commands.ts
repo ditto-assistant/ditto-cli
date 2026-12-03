@@ -1,0 +1,375 @@
+/**
+ * Hotkey login, terms and sign-in links (DITTO-3520):
+ *
+ *   heyditto login --hotkey <wallet>/<hotkey>   save a Bittensor hotkey as the login
+ *   heyditto login --approve <CODE>             sign a browser in with this login
+ *   heyditto login-link [--expires 24h]         a one-time browser sign-in link
+ *   heyditto claim-link                         move a hotkey account into a Ditto account
+ *   heyditto terms [accept]                     read or accept Ditto's terms
+ *   heyditto logout --all-sessions              revoke browser sessions, then log out
+ *
+ * Everything works for a hotkey login (Router, btauth/1) and an API-key login
+ * (API host); see account.ts. The server routes sit behind a feature flag and
+ * answer 404 while it is off, which these commands report instead of failing
+ * opaquely; `login --hotkey` then saves the login and skips bind and terms.
+ */
+import path from "node:path";
+import { createInterface } from "node:readline/promises";
+import { Command, Option } from "commander";
+import { authFilePath } from "../config.js";
+import { saveHotkeyLogin, type StoredHotkey } from "../store.js";
+import {
+  type AccountAPI, ApiKeyAccountAPI, HotkeyAccountAPI, type HotkeyAccount, type TermsDocument,
+  isRouteMissing, normalizeLoginCode, parseExpires, terminalSafe,
+} from "./account.js";
+import { type Credential, resolveCredential, storedHotkeyClient } from "./credential.js";
+import type { HotkeyOptions } from "./hotkey.js";
+
+/** Terminal I/O, injectable so the prompts are testable without a TTY. */
+export interface PromptIO {
+  isTTY: boolean;
+  ask(question: string): Promise<string>;
+  out(text: string): void;
+  err(text: string): void;
+}
+
+export function processIO(): PromptIO {
+  return {
+    isTTY: Boolean(process.stdin.isTTY),
+    async ask(question: string) {
+      const rl = createInterface({ input: process.stdin, output: process.stderr });
+      try { return await rl.question(question); } finally { rl.close(); }
+    },
+    out: (t) => process.stdout.write(t),
+    err: (t) => process.stderr.write(t),
+  };
+}
+
+/** Exit status when the account still has to accept the terms. */
+export const EXIT_TERMS_NOT_ACCEPTED = 2;
+
+class ExitError extends Error {
+  constructor(message: string, readonly exitCode: number) { super(message); }
+}
+
+function notEnabled(what: string): Error {
+  return new Error(`${what} is not available on this Ditto server yet (the account features of DITTO-3520 are not switched on). Try again after the next server release.`);
+}
+
+export async function accountAPIFor(credential: Credential): Promise<AccountAPI> {
+  if (credential.kind === "hotkey") return new HotkeyAccountAPI(await storedHotkeyClient(credential.stored));
+  if (credential.kind === "apikey") return new ApiKeyAccountAPI();
+  throw new Error("not logged in. Run `heyditto login` (browser), `heyditto login <key>`, or `heyditto login --hotkey <wallet>/<hotkey>`.");
+}
+
+// ---------------------------------------------------------------------------
+// Terms
+
+/** The notice shown before an acceptance: versions, links and the server's short text. */
+export function termsNotice(doc: TermsDocument): string {
+  const lines = [
+    `Ditto Terms of Service, version ${terminalSafe(doc.tosVersion, 100)}${doc.tosUrl ? `: ${terminalSafe(doc.tosUrl, 500)}` : ""}`,
+    `AI processing notice, version ${terminalSafe(doc.aiConsentVersion, 100)}${doc.aiConsentUrl ? `: ${terminalSafe(doc.aiConsentUrl, 500)}` : ""}`,
+  ];
+  const tos = terminalSafe(doc.tosText).trim();
+  const ai = terminalSafe(doc.aiConsentText).trim();
+  if (tos) lines.push("", tos);
+  if (ai) lines.push("", ai);
+  return `${lines.join("\n")}\n`;
+}
+
+/** What to run when the terms are still open; the exact next command. */
+export function termsInstructions(): string {
+  return "This account has not accepted Ditto's terms. Inference still works, but memory stays off until it does.\n" +
+    "Read them with `heyditto terms`, then accept with `heyditto terms accept` (type I agree),\n" +
+    "or non-interactively with `heyditto terms accept --accept-terms`.\n";
+}
+
+/**
+ * Shows the current terms and records an acceptance: typed `I agree` on a
+ * terminal (method cli-prompt), or --accept-terms (method cli-flag). Without
+ * a terminal and without the flag nothing is accepted. Returns whether the
+ * account accepted.
+ */
+export async function acceptTermsFlow(api: AccountAPI, o: { acceptTerms?: boolean }, io: PromptIO): Promise<boolean> {
+  const doc = await api.currentTerms();
+  if (!doc?.tosId || !doc.aiConsentVersion) throw new Error("the server's current terms are missing their tosId or aiConsentVersion");
+  io.err(termsNotice(doc));
+  let method: "cli-prompt" | "cli-flag";
+  if (o.acceptTerms) {
+    method = "cli-flag";
+  } else if (io.isTTY) {
+    const answer = (await io.ask('\nType "I agree" to accept both for this account (anything else cancels): ')).trim();
+    if (answer.toLowerCase() !== "i agree") {
+      io.err(`Not accepted.\n${termsInstructions()}`);
+      return false;
+    }
+    method = "cli-prompt";
+  } else {
+    io.err(`\nNo terminal to ask on, and --accept-terms was not given, so nothing was accepted.\n${termsInstructions()}`);
+    return false;
+  }
+  const res = await api.acceptTerms({ tosId: doc.tosId, aiConsentVersion: doc.aiConsentVersion, method });
+  if (!res?.accepted) throw new Error("the server did not record the acceptance");
+  io.err(`Accepted Terms of Service ${terminalSafe(doc.tosVersion, 100)} and AI processing notice ${terminalSafe(doc.aiConsentVersion, 100)}${res.acceptedAt ? ` at ${terminalSafe(res.acceptedAt, 60)}` : ""}.\n`);
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// login --hotkey
+
+export interface HotkeyLoginOptions {
+  hotkey?: string;
+  hotkeyFile?: string;
+  hotkeyEnv?: boolean;
+  walletPath?: string;
+  crypto?: string;
+  services?: string;
+  receiver?: string;
+  bind?: boolean;
+  coldkey?: string;
+  acceptTerms?: boolean;
+}
+
+/** `<wallet>/<hotkey>` (or a bare hotkey name in the default wallet) to the saved reference. */
+export function hotkeyReference(o: HotkeyLoginOptions, env: NodeJS.ProcessEnv = process.env): { stored: Omit<StoredHotkey, "address" | "scheme">; options: HotkeyOptions } {
+  const sources = [o.hotkey !== undefined, o.hotkeyFile !== undefined, Boolean(o.hotkeyEnv)].filter(Boolean).length;
+  if (sources !== 1) throw new Error("pass exactly one of --hotkey <wallet>/<hotkey>, --hotkey-file <path> or --hotkey-env");
+  const extra = { ...(o.services ? { servicesUrl: o.services } : {}), ...(o.receiver ? { receiver: o.receiver } : {}) };
+  if (o.hotkeyFile !== undefined) {
+    const file = path.resolve(o.hotkeyFile.replace(/^~(?=$|\/)/, env.HOME ?? ""));
+    return { stored: { source: "file", hotkeyFile: file, ...extra }, options: { hotkeyFile: file } };
+  }
+  if (o.hotkeyEnv) {
+    const envVar = env.DITTO_HOTKEY_MNEMONIC?.trim() ? "DITTO_HOTKEY_MNEMONIC" : env.DITTO_HOTKEY_SEED?.trim() ? "DITTO_HOTKEY_SEED" : undefined;
+    if (!envVar) throw new Error("--hotkey-env reads DITTO_HOTKEY_MNEMONIC or DITTO_HOTKEY_SEED, and neither is set");
+    return { stored: { source: "env", envVar, ...extra }, options: { crypto: o.crypto } };
+  }
+  const raw = o.hotkey!.trim();
+  const slash = raw.indexOf("/");
+  const wallet = slash >= 0 ? raw.slice(0, slash) : (env.BT_WALLET_NAME || "default");
+  const hotkey = slash >= 0 ? raw.slice(slash + 1) : raw;
+  if (!wallet || !hotkey) throw new Error("--hotkey is <wallet>/<hotkey>, the btcli wallet and hotkey names");
+  const walletPath = path.resolve((o.walletPath || env.BT_WALLET_PATH || path.join(env.HOME ?? "", ".bittensor", "wallets")).replace(/^~(?=$|\/)/, env.HOME ?? ""));
+  return { stored: { source: "wallet", wallet, hotkey, walletPath, ...extra }, options: { wallet, hotkey, walletPath } };
+}
+
+function describeAccount(a: HotkeyAccount, self: string): string {
+  const lines = [`Account:  ${terminalSafe(a.uid, 100)}`];
+  lines.push(a.bound && a.coldkey ? `Coldkey:  ${terminalSafe(a.coldkey, 64)} (this hotkey is bound to it)` : `Coldkey:  none bound; this hotkey is its own account`);
+  if (a.balanceUsd !== undefined && a.balanceUsd !== null) lines.push(`Balance:  $${terminalSafe(a.balanceUsd, 32)}`);
+  const others = (a.hotkeys ?? []).filter((h) => h.ss58 !== self).length;
+  if (others > 0) lines.push(`Hotkeys:  ${others + 1} bound (this one and ${others} more)`);
+  return `${lines.join("\n")}\n`;
+}
+
+export async function cmdHotkeyLogin(o: HotkeyLoginOptions, io: PromptIO = processIO(), env: NodeJS.ProcessEnv = process.env): Promise<void> {
+  if (o.bind === false && o.coldkey) throw new Error("--coldkey names the coldkey to bind to; drop --no-bind");
+  const ref = hotkeyReference(o, env);
+  const { loadHotkey, isAddress, normalizeAddress } = await import("./hotkey.js");
+  if (o.coldkey && !isAddress(o.coldkey)) throw new Error("--coldkey must be an SS58 address");
+  const key = await loadHotkey(ref.options, true, env);
+  const stored: StoredHotkey = { ...ref.stored, address: key.address, scheme: key.scheme };
+  const { discover } = await import("./client.js");
+  const discovery = await discover({ servicesUrl: stored.servicesUrl, receiver: stored.receiver }, env);
+  const api = new HotkeyAccountAPI({ discovery, signer: key.signer!, hotkeyName: key.btcliName?.hotkey ?? key.address });
+
+  let account: HotkeyAccount | undefined;
+  try {
+    account = await api.account();
+  } catch (error) {
+    if (!isRouteMissing(error)) throw error;
+  }
+  await saveHotkeyLogin(stored);
+  io.err(`Logged in with hotkey ${key.address} (${key.scheme}, from ${key.source}). Saved the reference, not the key, to ${authFilePath()}.\n`);
+  if (env.DITTO_API_KEY?.trim()) io.err("note: DITTO_API_KEY is set in your environment and overrides this login until you unset it.\n");
+  if (!account) {
+    io.err("note: this Ditto server does not offer hotkey accounts yet, so binding to a coldkey and accepting the terms were skipped. Chat works now; run `heyditto login --hotkey` again after the server update.\n");
+    return;
+  }
+
+  // Bind to the coldkey: the hotkey consents by signing; the server checks the coldkey on chain.
+  if (!account.bound) {
+    const target = o.coldkey ? normalizeAddress(o.coldkey) : account.coldkey ?? undefined;
+    let bind = false;
+    if (o.bind === true) {
+      if (!target) throw new Error("--bind: Ditto found no coldkey that owns or funded this hotkey. Pass --coldkey <ss58> to name it");
+      bind = true;
+    } else if (o.bind === undefined && target) {
+      if (io.isTTY) {
+        const answer = (await io.ask(`This hotkey belongs to coldkey ${terminalSafe(target, 64)}. Bind it to that coldkey's Ditto account (its balance and memories move there)? [y/N] `)).trim().toLowerCase();
+        bind = answer === "y" || answer === "yes";
+      } else {
+        io.err(`note: this hotkey belongs to coldkey ${terminalSafe(target, 64)}. Pass --bind to bind it to that coldkey's account, or --no-bind to keep it separate.\n`);
+      }
+    }
+    if (bind) {
+      account = await api.bind(target!);
+      io.err(`Bound to coldkey ${terminalSafe(target, 64)}.\n`);
+    }
+  }
+  io.out(describeAccount(account, key.address));
+
+  if (!account.terms?.accepted) {
+    const accepted = await acceptTermsFlow(api, { acceptTerms: o.acceptTerms }, io);
+    if (!accepted) throw new ExitError("Logged in, but the terms are not accepted yet; memory stays off until they are.", EXIT_TERMS_NOT_ACCEPTED);
+  }
+  io.err("Try: heyditto chat \"hello\", heyditto search \"…\", heyditto login-link.\n");
+}
+
+// ---------------------------------------------------------------------------
+// login --approve, login-link, claim-link, logout --all-sessions
+
+function when(iso: string | null | undefined): string {
+  if (!iso) return "unknown";
+  const t = Date.parse(iso);
+  return Number.isNaN(t) ? terminalSafe(iso, 60) : new Date(t).toLocaleString();
+}
+
+export async function cmdApproveLoginCode(rawCode: string, o: { yes?: boolean; expires?: string; output?: string }, io: PromptIO = processIO()): Promise<void> {
+  const code = normalizeLoginCode(rawCode);
+  const expiresIn = o.expires === undefined ? undefined : parseExpires(o.expires);
+  const api = await accountAPIFor(await resolveCredential());
+  let info;
+  try {
+    info = await api.getLoginCode(code);
+  } catch (error) {
+    if (isRouteMissing(error)) throw new Error(`login code ${code} was not found: it expired, was already used, was mistyped, or this server does not offer browser login codes yet`);
+    throw error;
+  }
+  io.err([
+    "A browser asked to sign in to this Ditto account:",
+    `  Code:      ${terminalSafe(info.code ?? code, 20)}`,
+    `  Started:   ${when(info.createdAt)}`,
+    `  Browser:   ${terminalSafe(info.userAgent, 300) || "unknown"}`,
+    `  Location:  ${terminalSafe(info.approxLocation, 200) || "unknown"}`,
+    `  Expires:   ${when(info.expiresAt)}`,
+    "Approve only a code you started yourself and can see in your own browser right now.",
+    "",
+  ].join("\n"));
+  if (!o.yes) {
+    if (!io.isTTY) throw new Error("approving needs a terminal to confirm on; pass --yes only if you started this code yourself");
+    const answer = (await io.ask("Sign that browser in? [y/N] ")).trim().toLowerCase();
+    if (answer !== "y" && answer !== "yes") { io.err("Not approved.\n"); process.exitCode = 1; return; }
+  }
+  const res = await api.approveLoginCode(code, expiresIn);
+  if (o.output === "json") { io.out(`${JSON.stringify(res, null, 2)}\n`); return; }
+  io.out(`Approved. That browser is signed in${res.sessionExpiresAt ? ` until ${when(res.sessionExpiresAt)}` : ""}. Revoke it with \`heyditto logout --all-sessions\`.\n`);
+}
+
+export async function cmdLoginLink(o: { expires?: string; output?: string }, io: PromptIO = processIO()): Promise<void> {
+  const expiresIn = o.expires === undefined ? undefined : parseExpires(o.expires);
+  const api = await accountAPIFor(await resolveCredential());
+  let link;
+  try { link = await api.createLoginLink(expiresIn); } catch (error) {
+    if (isRouteMissing(error)) throw notEnabled("A browser login link");
+    throw error;
+  }
+  if (o.output === "json") { io.out(`${JSON.stringify(link, null, 2)}\n`); return; }
+  io.err(`Anyone who opens this link signs in to your Ditto account. It works once${link.linkExpiresAt ? `, until ${when(link.linkExpiresAt)}` : ""}; the session lasts${link.sessionExpiresAt ? ` until ${when(link.sessionExpiresAt)}` : " its set time"}.\n`);
+  io.out(`${terminalSafe(link.url, 2000)}\n`);
+}
+
+export async function cmdClaimLink(o: { output?: string }, io: PromptIO = processIO()): Promise<void> {
+  const credential = await resolveCredential();
+  if (credential.kind !== "hotkey") {
+    throw new Error("a claim link moves a hotkey account into a Ditto account; log in with `heyditto login --hotkey <wallet>/<hotkey>` first");
+  }
+  const api = new HotkeyAccountAPI(await storedHotkeyClient(credential.stored));
+  let link;
+  try { link = await api.createClaimLink(); } catch (error) {
+    if (isRouteMissing(error)) throw notEnabled("A claim link");
+    throw error;
+  }
+  if (o.output === "json") { io.out(`${JSON.stringify(link, null, 2)}\n`); return; }
+  io.err(`Open this link signed in to the Ditto account that should receive this hotkey account's balance, memories, endpoints and keys${link.expiresAt ? ` (valid until ${when(link.expiresAt)})` : ""}. Anyone with it can claim the account, so do not share it.\n`);
+  io.out(`${terminalSafe(link.url, 2000)}\n`);
+}
+
+/** Revokes every browser session this login created; returns the count. */
+export async function revokeAllSessions(io: PromptIO = processIO()): Promise<number> {
+  const api = await accountAPIFor(await resolveCredential());
+  let res;
+  try { res = await api.revokeAllSessions(); } catch (error) {
+    if (isRouteMissing(error)) throw notEnabled("Revoking browser sessions");
+    throw error;
+  }
+  const n = typeof res?.revoked === "number" ? res.revoked : 0;
+  io.err(`Revoked ${n} browser session${n === 1 ? "" : "s"}.\n`);
+  return n;
+}
+
+// ---------------------------------------------------------------------------
+// terms
+
+async function cmdTerms(o: { output?: string }, io: PromptIO = processIO()): Promise<void> {
+  const credential = await resolveCredential();
+  const api = credential.kind === "none" ? new ApiKeyAccountAPI() : await accountAPIFor(credential);
+  let doc: TermsDocument;
+  try { doc = await api.currentTerms(); } catch (error) {
+    if (isRouteMissing(error)) throw notEnabled("Reading the terms from the CLI");
+    throw error;
+  }
+  const status = credential.kind === "none" ? undefined : await api.termsStatus().catch((error) => {
+    if (isRouteMissing(error)) return undefined;
+    throw error;
+  });
+  if (o.output === "json") { io.out(`${JSON.stringify({ terms: doc, status: status ?? null }, null, 2)}\n`); return; }
+  io.out(termsNotice(doc));
+  if (credential.kind === "none") io.out("\nNot logged in, so there is no acceptance to show.\n");
+  else if (!status) io.out("\nThis server cannot report this account's acceptance yet.\n");
+  else if (status.accepted) io.out(`\nThis account accepted them (Terms ${terminalSafe(status.tosVersion ?? "?", 100)}, AI notice ${terminalSafe(status.aiConsentVersion ?? "?", 100)}).\n`);
+  else io.out(`\n${termsInstructions()}`);
+}
+
+async function cmdTermsAccept(o: { acceptTerms?: boolean }, io: PromptIO = processIO()): Promise<void> {
+  const api = await accountAPIFor(await resolveCredential());
+  let status;
+  try { status = await api.termsStatus(); } catch (error) {
+    if (isRouteMissing(error)) throw notEnabled("Accepting the terms from the CLI");
+    throw error;
+  }
+  if (status?.accepted) { io.err("This account has already accepted the current terms.\n"); return; }
+  if (!(await acceptTermsFlow(api, o, io))) throw new ExitError("The terms were not accepted.", EXIT_TERMS_NOT_ACCEPTED);
+}
+
+type AddExamples = (cmd: Command, examples: string) => Command;
+const outputOption = () => new Option("--output <format>", "output format").choices(["text", "json"]).default("text");
+
+export function registerAccountCommands(program: Command, addExamples: AddExamples): void {
+  addExamples(
+    program
+      .command("login-link")
+      .description("print a one-time link that signs a browser in to this account (hotkey or API-key login)")
+      .option("--expires <duration>", "how long the browser session lasts, e.g. 30m, 24h, 7d (default 24h, max 7d)")
+      .addOption(outputOption())
+      .action((o) => cmdLoginLink(o)),
+    `  heyditto login-link
+  heyditto login-link --expires 7d
+
+The link opens app.heyditto.ai signed in as you, once. Revoke every session it
+made with 'heyditto logout --all-sessions'.`,
+  );
+  program
+    .command("claim-link")
+    .description("print a link that moves this hotkey account (balance, memories, endpoints, keys) into the Ditto account that opens it")
+    .addOption(outputOption())
+    .action((o) => cmdClaimLink(o));
+
+  const terms = program
+    .command("terms")
+    .description("show Ditto's Terms of Service and AI processing notice, and whether this account accepted them")
+    .addOption(outputOption())
+    .action((o) => cmdTerms(o));
+  addExamples(
+    terms
+      .command("accept")
+      .description("accept the current terms for this account (type I agree, or --accept-terms)")
+      .option("--accept-terms", "accept without the prompt (recorded as a command-line flag acceptance)")
+      .action((o) => cmdTermsAccept(o)),
+    `  heyditto terms accept
+  heyditto terms accept --accept-terms     # scripts and agents; recorded as such
+
+Exit status: 0 accepted, 2 not accepted.`,
+  );
+}

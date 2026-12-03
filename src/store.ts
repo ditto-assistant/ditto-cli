@@ -3,8 +3,34 @@ import { dirname } from "node:path";
 import { authFilePath } from "./config.js";
 import { type EndpointProfile, profileView, setProfileEndpointPatch } from "./profile-state.js";
 
+/**
+ * A Bittensor hotkey saved by `heyditto login --hotkey`. Only a reference to
+ * where the key lives is kept (a btcli wallet/hotkey name, a hotkey file path,
+ * or the name of the environment variable that holds it), plus the address it
+ * resolved to at login. Secret material is never written here.
+ */
+export interface StoredHotkey {
+  source: "wallet" | "file" | "env";
+  /** SS58 the reference resolved to at login; a later load must match it. */
+  address: string;
+  scheme: "sr25519" | "ed25519";
+  wallet?: string;
+  hotkey?: string;
+  walletPath?: string;
+  hotkeyFile?: string;
+  /** For source "env": DITTO_HOTKEY_MNEMONIC or DITTO_HOTKEY_SEED. */
+  envVar?: string;
+  /** Services document URL given at login (default: discovery's default). */
+  servicesUrl?: string;
+  /** Publisher hotkey given at login with --receiver. */
+  receiver?: string;
+  createdAt?: string;
+}
+
 export interface StoredAuth {
   apiKey?: string;
+  /** Hotkey credential; exclusive with apiKey (each login replaces the other). */
+  hotkey?: StoredHotkey;
   agentMode?: boolean;
   agentAccountID?: string;
   agentUserID?: string;
@@ -113,6 +139,7 @@ export async function saveLogin(key: string, extra: { defaultEndpoint?: string }
   if (!cleaned) throw new Error("refusing to store empty api key");
   const partial: Partial<StoredAuth> = {
     apiKey: cleaned,
+    hotkey: undefined,
     agentMode: undefined,
     agentAccountID: undefined,
     agentUserID: undefined,
@@ -127,6 +154,23 @@ export async function saveLogin(key: string, extra: { defaultEndpoint?: string }
     Object.assign(partial, setProfileEndpointPatch(current, profileView(current).active, extra.defaultEndpoint));
   }
   return updateStoredAuth(partial);
+}
+
+/**
+ * Saves a hotkey login (`heyditto login --hotkey`). The hotkey becomes the
+ * credential: a saved API key and agent-account fields are dropped, as a
+ * key login drops a saved hotkey. Profiles and the default endpoint are kept.
+ */
+export async function saveHotkeyLogin(hotkey: StoredHotkey): Promise<StoredAuth> {
+  return updateStoredAuth({
+    hotkey: { ...hotkey, createdAt: new Date().toISOString() },
+    apiKey: undefined,
+    agentMode: undefined,
+    agentAccountID: undefined,
+    agentUserID: undefined,
+    agentCaller: undefined,
+    claimURL: undefined,
+  });
 }
 
 /**

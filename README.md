@@ -33,6 +33,20 @@ heyditto init --name "NAME_OF_AGENT" --json
 
 # Or supply a key via environment
 export DITTO_API_KEY=ditto_mcp_...
+
+# Bittensor: log in with a btcli hotkey that spent SN118 gamma (btauth/1; the
+# wallet reference is saved, never the key). Then search, fetch and chat work.
+heyditto login --hotkey my_wallet/my_hotkey      # asks to bind to its coldkey, shows the terms
+heyditto chat "hello"
+
+# Sign a browser in with the current login (hotkey or API key)
+heyditto login-link --expires 24h                # one-time link
+heyditto login --approve ABCD-EFGH               # a code shown on app.heyditto.ai
+heyditto logout --all-sessions                   # revoke those browser sessions
+
+# Terms of Service and AI processing notice
+heyditto terms
+heyditto terms accept                            # type I agree; scripts: --accept-terms
 ```
 
 ## Core Commands
