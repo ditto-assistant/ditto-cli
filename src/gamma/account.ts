@@ -12,6 +12,25 @@
 import { ApiError, apiFetch } from "../api.js";
 import { type SignedClient, GammaHTTPError, accountErrorHint, apiURL, signedFetch } from "./client.js";
 
+/** The public terms document is fetched without a credential; never buffer more than this. */
+export const TERMS_MAX_BYTES = 1 << 20;
+
+/** Reads at most `max` bytes of a response body as text; undefined (and the body cancelled) when it is larger. */
+export async function readCapped(res: Response, max: number): Promise<string | undefined> {
+  if (!res.body) return "";
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > max) { await reader.cancel().catch(() => {}); return undefined; }
+    chunks.push(value);
+  }
+  return new TextDecoder().decode(Buffer.concat(chunks));
+}
+
 export interface TermsDocument {
   tosId: string | number;
   tosVersion: string;
@@ -134,7 +153,8 @@ export class HotkeyAccountAPI implements AccountAPI {
     } catch (error) {
       throw new Error(`GET ${url.href} failed: ${error instanceof Error ? error.message : String(error)}`);
     }
-    const text = await res.text();
+    const text = await readCapped(res, TERMS_MAX_BYTES);
+    if (text === undefined) throw new AccountHTTPError(`GET /v1/gamma/terms: the response is larger than ${TERMS_MAX_BYTES} bytes`, res.status, undefined, true);
     if (!res.ok) {
       const code = codeFromBody(text);
       throw new AccountHTTPError(`GET /v1/gamma/terms: HTTP ${res.status}${code ? ` ${code}` : ""}.${accountErrorHint(code)}`, res.status, code, true);

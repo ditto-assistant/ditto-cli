@@ -334,7 +334,9 @@ export async function cmdClaimLink(o: { output?: string }, io: PromptIO = proces
 
 /** Revokes every browser session this login created; returns the count. */
 export async function revokeAllSessions(io: PromptIO = processIO()): Promise<number> {
-  const credential = await resolveCredential();
+  // The saved login is what `logout` removes, so its sessions are the ones to
+  // revoke: an unrelated DITTO_API_KEY in the environment must not stand in.
+  const credential = await resolveCredential({ ...process.env, DITTO_API_KEY: "" });
   if (credential.kind === "none") { io.err("Not logged in, so there are no browser sessions to revoke from here.\n"); return 0; }
   const api = await accountAPIFor(credential);
   let res;

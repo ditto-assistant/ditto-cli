@@ -12,7 +12,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { verifyRequest } from "../dist/gamma/btauth.js";
 import { accountErrorHint, memoryOffNote } from "../dist/gamma/client.js";
-import { normalizeLoginCode, parseExpires, terminalSafe } from "../dist/gamma/account.js";
+import { normalizeLoginCode, parseExpires, readCapped, terminalSafe } from "../dist/gamma/account.js";
 import { acceptTermsFlow, cmdApproveLoginCode, termsNotice } from "../dist/gamma/account-commands.js";
 
 const cliPath = fileURLToPath(new URL("../dist/cli.js", import.meta.url));
@@ -711,4 +711,17 @@ test("review fixes: a hotkey tool error prints like the API-key path, a bad revo
   const r = await hotkeyLogin(t, p, ["--no-bind"]);
   assert.equal(r.r.status, 0, r.r.stderr);
   assert.doesNotMatch(r.r.stdout, /Hotkeys:/, "the same key under another prefix is not another hotkey");
+});
+
+test("review fixes: logout --all-sessions revokes the saved login's sessions, not DITTO_API_KEY's; terms reads are capped", async (t) => {
+  const m = await mockDitto(t, { termsAccepted: true });
+  const { home } = await hotkeyLogin(t, m, ["--no-bind"]);
+  const out = await runIn(home, m, ["logout", "--all-sessions"], { DITTO_API_KEY: API_KEY });
+  assert.equal(out.status, 0, out.stderr);
+  assert.match(out.stderr, /Revoked 1 browser session\./);
+  assert.equal(m.state.revoked, 1);
+  assert.equal(m.state.requests.filter((q) => q.url.startsWith("/api/v5/auth/login-sessions")).length, 0, "the env API key was not used");
+
+  assert.equal(await readCapped(new Response("x".repeat(10)), 10), "x".repeat(10));
+  assert.equal(await readCapped(new Response("x".repeat(11)), 10), undefined);
 });
