@@ -28,10 +28,13 @@ export const MACOS_APPSTORE_RELATIVE = path.join(
 );
 
 const MAX_SNAPPY_BYTES = 128 * 1024 * 1024;
-const MAX_FALLBACK_BLOB_FILES = 32;
-const MAX_FALLBACK_TOTAL_BYTES = 64 * 1024 * 1024;
 const MAX_BLOB_FILE_BYTES = 64 * 1024 * 1024;
 const MAX_LDB_FILE_BYTES = 32 * 1024 * 1024;
+const MAX_MANIFEST_FILES = 128;
+const MAX_MANIFEST_TOTAL_BYTES = 128 * 1024 * 1024;
+const MAX_FALLBACK_BLOB_FILES = 32;
+const MAX_FALLBACK_TOTAL_BYTES = 64 * 1024 * 1024;
+const CACHE_TTL_MS = 5000;
 const PERSIST_KEY_PREFIX = "persist:slack-client-";
 const PERSIST_KEY_PREFIX_UTF16BE = utf16beBytes(PERSIST_KEY_PREFIX);
 const SLACK_ID_PATTERN = /^[A-Z0-9]{6,20}$/;
@@ -612,7 +615,16 @@ function readSlackIndexedDbManifest(leveldbDir: string) {
     latest.set(composite, { seq, type, parsed, value: Buffer.from(value) });
   };
 
-  for (const name of names.filter((n) => n.endsWith(".ldb") || n.endsWith(".sst") || n.endsWith(".log")).sort()) {
+  // Process newest files first so bounded scans always include recent WAL/SST writes.
+  const candidates = names
+    .filter((n) => n.endsWith(".ldb") || n.endsWith(".sst") || n.endsWith(".log"))
+    .sort()
+    .reverse();
+
+  let filesRead = 0;
+  let bytesRead = 0;
+  for (const name of candidates) {
+    if (filesRead >= MAX_MANIFEST_FILES || bytesRead >= MAX_MANIFEST_TOTAL_BYTES) break;
     const full = path.join(leveldbDir, name);
     let stat: fs.Stats;
     try {
@@ -621,12 +633,15 @@ function readSlackIndexedDbManifest(leveldbDir: string) {
       continue;
     }
     if (!stat.isFile() || stat.size === 0 || stat.size > MAX_LDB_FILE_BYTES) continue;
+    if (bytesRead + stat.size > MAX_MANIFEST_TOTAL_BYTES) continue;
     let buf: Buffer;
     try {
       buf = fs.readFileSync(full);
     } catch {
       continue;
     }
+    filesRead += 1;
+    bytesRead += buf.length;
     if (name.endsWith(".log")) readLevelDbWal(buf, consider);
     else readLevelDbSst(buf, consider);
   }
@@ -961,7 +976,12 @@ function parseSlackReduxState(
   const workspaceAvatarUrl = rootWs?.avatarUrl || safeHttpsUrl(reduxTeamIcon?.image_88 || reduxTeamIcon?.image_68);
 
   const bootData = redux.bootData as Record<string, unknown> | undefined;
-  let selfUserId = meta.userId || (typeof bootData?.user_id === "string" ? bootData.user_id : "") || "";
+  let selfUserId =
+    meta.userId ||
+    (typeof bootData?.user_id === "string" ? bootData.user_id : "") ||
+    (rootState?.selectedUserId && (!rootState.selectedWorkspaceId || rootState.selectedWorkspaceId === teamId)
+      ? rootState.selectedUserId
+      : "");
 
   const members = new Map<string, LocalSlackParticipant>();
   if (redux.members && typeof redux.members === "object") {
@@ -1365,6 +1385,14 @@ export class LocalSlackReader {
   private readonly platform: NodeJS.Platform;
   private readonly homeDir: string;
   private readonly customDirs: { kind: string; dir: string }[] | null;
+  private readonly cacheTtlMs = CACHE_TTL_MS;
+  private cached: {
+    dir: string;
+    fingerprint: string;
+    loadedAt: number;
+    checkedAt: number;
+    snapshot: { probe: ProbeResult; workspaces: Map<string, ParsedWorkspace>; permissionDenied: boolean };
+  } | null = null;
 
   constructor(options: LocalSlackReaderOptions = {}) {
     this.platform = options.platform ?? process.platform;
@@ -1379,6 +1407,55 @@ export class LocalSlackReader {
     } else {
       this.customDirs = null;
     }
+  }
+
+  private computeFingerprint(slackDir: string): string {
+    const parts = [slackDir];
+    const check = (filePath: string, label = path.basename(filePath)) => {
+      try {
+        const st = fs.statSync(filePath);
+        parts.push(`${label}:${st.size}:${Math.trunc(st.mtimeMs)}`);
+      } catch {
+        // Absent
+      }
+    };
+    check(path.join(slackDir, "storage", "root-state.json"));
+    const ldbDir = path.join(slackDir, "IndexedDB", "https_app.slack.com_0.indexeddb.leveldb");
+    try {
+      for (const name of fs.readdirSync(ldbDir).sort()) {
+        if (
+          name.endsWith(".ldb") ||
+          name.endsWith(".sst") ||
+          name.endsWith(".log") ||
+          name === "CURRENT" ||
+          name.startsWith("MANIFEST-")
+        ) {
+          check(path.join(ldbDir, name));
+        }
+      }
+    } catch {
+      // Absent
+    }
+    const blobRoot = path.join(slackDir, "IndexedDB", "https_app.slack.com_0.indexeddb.blob");
+    check(blobRoot, "blob-root");
+    try {
+      for (const dbEntry of fs.readdirSync(blobRoot, { withFileTypes: true })) {
+        if (!dbEntry.isDirectory()) continue;
+        const dbDir = path.join(blobRoot, dbEntry.name);
+        check(dbDir, `blob-db:${dbEntry.name}`);
+        try {
+          for (const bucketEntry of fs.readdirSync(dbDir, { withFileTypes: true })) {
+            if (!bucketEntry.isDirectory()) continue;
+            check(path.join(dbDir, bucketEntry.name), `blob-b:${dbEntry.name}/${bucketEntry.name}`);
+          }
+        } catch {
+          // Ignore unreadable db dir
+        }
+      }
+    } catch {
+      // Absent
+    }
+    return parts.join("|");
   }
 
   private candidates() {
@@ -1444,6 +1521,22 @@ export class LocalSlackReader {
     const probe = this.probeLocation();
     if (probe.state !== "readable") {
       return { probe, workspaces: new Map(), permissionDenied: probe.state === "permission_denied" };
+    }
+
+    const now = Date.now();
+    let fingerprint: string | null = null;
+    if (this.cached && this.cached.dir === probe.dir && now - this.cached.loadedAt < this.cacheTtlMs) {
+      if (now - this.cached.checkedAt < 500) {
+        return this.cached.snapshot;
+      }
+      fingerprint = this.computeFingerprint(probe.dir);
+      if (fingerprint === this.cached.fingerprint) {
+        this.cached.checkedAt = now;
+        return this.cached.snapshot;
+      }
+    }
+    if (fingerprint === null) {
+      fingerprint = this.computeFingerprint(probe.dir);
     }
 
     let rootState: RootState | null = null;
@@ -1550,7 +1643,15 @@ export class LocalSlackReader {
       }
     }
 
-    return { probe, workspaces, permissionDenied: false };
+    const snapshot = { probe, workspaces, permissionDenied: false };
+    this.cached = {
+      dir: probe.dir,
+      fingerprint,
+      loadedAt: now,
+      checkedAt: now,
+      snapshot,
+    };
+    return snapshot;
   }
 
   private resolveWorkspaces(snap: { workspaces: Map<string, ParsedWorkspace> }, workspaceFilter?: string): ParsedWorkspace[] {

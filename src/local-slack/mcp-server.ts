@@ -83,7 +83,12 @@ export function createLocalSlackMcpServer(options: LocalSlackReaderOptions = {})
   };
 
   const fail = (message: string) => ({
-    content: [{ type: "text" as const, text: message }],
+    content: [
+      {
+        type: "text" as const,
+        text: JSON.stringify({ error: String(message).slice(0, MAX_TOOL_TEXT - 64) }, null, 2),
+      },
+    ],
     isError: true,
   });
 
