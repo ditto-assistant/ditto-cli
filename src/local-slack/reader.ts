@@ -512,7 +512,7 @@ function readLevelDbWal(buf: Buffer, emitEntry: LevelDbEmit): void {
       pos += length;
       if (levelDbMaskedCrc32c(fragType, slice) !== storedCrc) {
         pending = [];
-        continue;
+        break;
       }
       if (fragType === 1) {
         pending = [];

@@ -436,15 +436,16 @@ test("local-slack parser hardens Snappy bounds, multi-byte IDB keys, newest snap
   const linuxReader = new LocalSlackReader({ platform: "linux", homeDir: emptyHome });
   assert.throws(() => linuxReader.listWorkspaces(), /supported on macOS/i);
 
-  // 8. Corrupted WAL CRC32C record must be rejected so its entries are not adopted.
+  // 8. Corrupted WAL CRC32C record stops scanning the rest of that block so trailing fragments are ignored.
   const badCrcRoot = fs.mkdtempSync(path.join(os.tmpdir(), "heyditto-local-slack-badcrc-"));
   t.after(() => fs.rmSync(badCrcRoot, { recursive: true, force: true }));
   const { slackDir: badSlackDir } = createFixture(badCrcRoot);
   const walPath = path.join(badSlackDir, "IndexedDB", "https_app.slack.com_0.indexeddb.leveldb", "000001.log");
-  const badWal = Buffer.from(fs.readFileSync(walPath));
-  badWal[0] ^= 0xff; // corrupt CRC32C
-  fs.writeFileSync(walPath, badWal);
-  // Remove blobs outside manifest fallback so we verify WAL itself rejected the corrupted record.
+  const validRec = Buffer.from(fs.readFileSync(walPath));
+  const badRec = Buffer.from(validRec);
+  badRec[0] ^= 0xff; // corrupt CRC32C on first fragment
+  // Append a valid-CRC record inside the same 32 KiB block; reader must break on mismatch and skip it.
+  fs.writeFileSync(walPath, Buffer.concat([badRec, validRec]));
   fs.rmSync(path.join(badSlackDir, "IndexedDB", "https_app.slack.com_0.indexeddb.blob"), {
     recursive: true,
     force: true,
