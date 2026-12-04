@@ -122,7 +122,7 @@ export interface WorkflowDecl {
   space?: string;
   enabled?: boolean;
   /** Omitted = manual only. */
-  schedule?: { cron?: string; timezone?: string; manual?: boolean };
+  schedule?: { cron?: string; timezone?: string; manual?: boolean; event?: boolean };
   steps: WorkflowStepDecl[];
 }
 

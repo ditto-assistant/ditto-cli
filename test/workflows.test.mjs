@@ -146,6 +146,23 @@ function applyTool(saved = new Map()) {
   };
 }
 
+const EVENT_WORKFLOW = `name = "Webhook triage"
+[schedule]
+event = true
+
+[[steps]]
+key = "triage"
+name = "Triage event"
+goal = "Handle the delivered event."
+`;
+
+const EXPECTED_EVENT_ARGS = {
+  slug: "webhook-triage",
+  name: "Webhook triage",
+  steps: [{ key: "triage", name: "Triage event", kind: "agentic", goal: "Handle the delivered event." }],
+  schedule: { event: true },
+};
+
 const EXPECTED_TRIAGE_ARGS = {
   slug: "feedback-triage",
   name: "Feedback triage",
@@ -179,6 +196,20 @@ test("workflows load sorted, slug defaults to the basename, and stay out of the 
   assert.equal(digest(eff), before, "adding a workflow must not change the .ditto config digest");
 });
 
+test("event workflows validate and map to apply_workflow's event schedule", async () => {
+  const dir = await repo(baseFiles({ ".ditto/workflows/webhook-triage.toml": EVENT_WORKFLOW }));
+  const decl = (await loadDittoConfig(dir)).workflows["webhook-triage"];
+  assert.deepEqual(decl.schedule, { event: true });
+  const stub = await startStub({ apply_workflow: applyTool() });
+  try {
+    const r = await run(["repo", "apply", "--dry-run"], stub.base, dir);
+    assert.equal(r.status, 0, r.stderr);
+    assert.deepEqual(stub.calls[0].arguments, { ...EXPECTED_EVENT_ARGS, dry_run: true });
+  } finally {
+    stub.close();
+  }
+});
+
 test("an explicit slug overrides the basename and a duplicate slug is rejected", async () => {
   const dir = await repo(baseFiles({
     ".ditto/workflows/a.toml": `slug = "shared"\n${DIGEST_WORKFLOW}`,
@@ -200,6 +231,9 @@ const invalid = [
   ["goal_file escapes with ..", DIGEST_WORKFLOW.replace('goal = "Summarise the week."', 'goal_file = "../outside.md"'), /goal_file: must stay inside \.ditto\//],
   ["auto_approve not in allowed", DIGEST_WORKFLOW.replace('goal = "Summarise the week."', 'goal = "x"\nallowed_tools = ["a"]\nauto_approve_tools = ["a", "b"]'), /auto_approve_tools: must be a subset of allowed_tools; not allowed: b/],
   ["schedule without cron", `name = "x"\n[schedule]\ntimezone = "UTC"\n${ONE_STEP}`, /schedule\.cron: required/],
+  ["event schedule conflicts with cron", `name = "x"\n[schedule]\nevent = true\ncron = "0 * * * *"\n${ONE_STEP}`, /schedule: event = true takes no cron or timezone/],
+  ["manual and event schedules conflict", `name = "x"\n[schedule]\nmanual = true\nevent = true\n${ONE_STEP}`, /schedule: choose only one of manual = true, event = true, or a cron schedule/],
+  ["event schedule must be true", `name = "x"\n[schedule]\nevent = false\n${ONE_STEP}`, /schedule\.event: may only be true/],
   ["bad kind", DIGEST_WORKFLOW.replace('goal = "Summarise the week."', 'goal = "x"\nkind = "llm"'), /kind: must be agentic or script/],
   ["script step without script", DIGEST_WORKFLOW.replace('goal = "Summarise the week."', 'kind = "script"'), /script: required/],
   ["no steps", `name = "x"\n`, /steps: at least one/],
@@ -348,6 +382,9 @@ test("workflows commands send the right tool and arguments", async () => {
     list_workflow_runs: () => ({ workflow: "Feedback triage", schedule: "Every hour (UTC)", runs: [{ id: "run-1", status: "completed", trigger: "schedule", started: new Date().toISOString(), duration: "42s", result: "Resolved 3 duplicates", link: "x" }] }),
     run_workflow: (args) => ({ status: "started", run_id: "run-9", recipe_id: "wf-1", workflow: args.name ?? "Feedback triage", link: "https://app.heyditto.ai/workflows/wf-1?run=run-9" }),
     set_workflow_paused: (args) => ({ recipe_id: "wf-1", workflow: "Feedback triage", state: args.paused ? "paused" : "active", schedule: "Every hour (UTC)" }),
+    list_workflow_event_triggers: (args) => ({ workflow: args.name, triggers: [{ id: "trigger-1" }], delivery_limit: args.delivery_limit ?? 10 }),
+    test_workflow_event_trigger: (args) => ({ workflow: args.name, trigger_id: args.trigger_id, payload: args.payload ?? { test: true } }),
+    delete_workflow_event_trigger: (args) => ({ workflow: args.name, trigger_id: args.trigger_id, deleted: true }),
     apply_workflow: applyTool(),
   });
   const last = () => stub.calls.at(-1);
@@ -382,6 +419,26 @@ test("workflows commands send the right tool and arguments", async () => {
     assert.equal(last().name, "list_workflow_runs");
     assert.deepEqual(last().arguments, { name: "Feedback triage", limit: 10 });
     assert.match(r.stdout, /run-1\s+completed\s+schedule\s+just now\s+42s\s+Resolved 3 duplicates/);
+
+    r = await run(["workflows", "event-triggers", "Feedback triage", "--limit", "5", "--space", "omniaura/x"], stub.base, dir);
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(last().name, "list_workflow_event_triggers");
+    assert.deepEqual(last().arguments, { name: "Feedback triage", space: "omniaura/x", delivery_limit: 5 });
+    assert.match(r.stdout, /trigger-1/);
+
+    r = await run(["workflows", "test-event-trigger", "Feedback triage", "trigger-1", "--payload-json", "{\"event\":\"test\"}"], stub.base, dir);
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(last().name, "test_workflow_event_trigger");
+    assert.deepEqual(last().arguments, { name: "Feedback triage", trigger_id: "trigger-1", payload: { event: "test" } });
+
+    r = await run(["workflows", "test-event-trigger", "Feedback triage", "trigger-1", "--payload-json", "[]"], stub.base, dir);
+    assert.notEqual(r.status, 0);
+    assert.match(r.stderr, /--payload-json must be a JSON object/);
+
+    r = await run(["workflows", "delete-event-trigger", "Feedback triage", "trigger-1"], stub.base, dir);
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(last().name, "delete_workflow_event_trigger");
+    assert.deepEqual(last().arguments, { name: "Feedback triage", trigger_id: "trigger-1" });
 
     r = await run(["workflows", "run", "Feedback triage", "--inputs-json", "{\"days\":7,\"topic\":\"x\"}", "--input", "topic=billing", "--input", "note=a=b"], stub.base, dir);
     assert.equal(r.status, 0, r.stderr);
