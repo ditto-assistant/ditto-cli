@@ -28,6 +28,8 @@ export const MACOS_APPSTORE_RELATIVE = path.join(
 );
 
 const MAX_SNAPPY_BYTES = 128 * 1024 * 1024;
+const MAX_FALLBACK_BLOB_FILES = 32;
+const MAX_FALLBACK_TOTAL_BYTES = 64 * 1024 * 1024;
 const MAX_BLOB_FILE_BYTES = 64 * 1024 * 1024;
 const MAX_LDB_FILE_BYTES = 32 * 1024 * 1024;
 const PERSIST_KEY_PREFIX = "persist:slack-client-";
@@ -248,6 +250,11 @@ export function snappyDecompress(src: Buffer, maxBytes = MAX_SNAPPY_BYTES): Buff
   if (!Number.isSafeInteger(declaredLen) || declaredLen < 0 || declaredLen > maxBytes) {
     throw new Error("Snappy payload exceeds safety size limit.");
   }
+  const compressedRemaining = src.length - hdr.nextOffset;
+  // Max Snappy expansion is 64 bytes per 3-byte copy (21.33x); cap at 32x + 64 before allocating.
+  if (declaredLen > compressedRemaining * 32 + 64) {
+    throw new Error("Snappy declared length is implausible for compressed input.");
+  }
   const out = Buffer.allocUnsafe(declaredLen);
   let srcPos = hdr.nextOffset;
   let dstPos = 0;
@@ -264,14 +271,20 @@ export function snappyDecompress(src: Buffer, maxBytes = MAX_SNAPPY_BYTES): Buff
       } else {
         const extra = lenCode - 59;
         if (srcPos + extra > src.length) throw new Error("Truncated Snappy literal length.");
-        length = 0;
+        let rawLen = 0;
         for (let k = 0; k < extra; k += 1) {
-          length |= src[srcPos + k]! << (8 * k);
+          rawLen += src[srcPos + k]! * 256 ** k;
         }
         srcPos += extra;
-        length += 1;
+        length = rawLen + 1;
       }
-      if (srcPos + length > src.length || dstPos + length > declaredLen) {
+      if (
+        !Number.isSafeInteger(length) ||
+        length <= 0 ||
+        length > maxBytes ||
+        srcPos + length > src.length ||
+        dstPos + length > declaredLen
+      ) {
         throw new Error("Truncated Snappy literal.");
       }
       src.copy(out, dstPos, srcPos, srcPos + length);
@@ -309,10 +322,31 @@ export function snappyDecompress(src: Buffer, maxBytes = MAX_SNAPPY_BYTES): Buff
   return out.subarray(0, dstPos);
 }
 
+function tryDeserializeV8(v8Slice: Buffer): { ok: true; value: unknown } | { ok: false } {
+  if (v8Slice.length < 2 || v8Slice[0] !== 0xff) return { ok: false };
+  try {
+    return { ok: true, value: v8.deserialize(v8Slice) };
+  } catch {
+    if (v8Slice[1] !== HOST_V8_SERIALIZATION_VERSION) {
+      const patched = Buffer.from(v8Slice);
+      patched[1] = HOST_V8_SERIALIZATION_VERSION;
+      try {
+        return { ok: true, value: v8.deserialize(patched) };
+      } catch {
+        return { ok: false };
+      }
+    }
+    return { ok: false };
+  }
+}
+
 export function decodeIdbValueWrapper(raw: Buffer): unknown {
   if (!Buffer.isBuffer(raw) || raw.length < 4) return null;
 
   let payload = raw;
+  // Chromium Blink IDBValueWrapper compression tags (verified on live macOS Slack Desktop 4.52.162
+  // blob 2/10/1012 header `ff 11 02 9d d2 ac 06 0c ff 15 fe 00`):
+  // 0x01 = uncompressed, 0x02 = Snappy, 0x03 = Zstd.
   if (raw[0] === 0xff && raw[1] === 0x11 && raw.length > 3) {
     const compression = raw[2];
     if (compression === 0x01) {
@@ -328,42 +362,29 @@ export function decodeIdbValueWrapper(raw: Buffer): unknown {
     }
   }
 
-  let offset = 0;
+  const candidateOffsets: number[] = [];
   if (payload.length >= 2 && payload[0] === 0xff && payload[1]! >= 0x11) {
-    offset = 2;
-    if (offset < payload.length && payload[offset] === 0xfe) {
-      offset += 14;
+    if (payload.length >= 16 && payload[2] === 0xfe) {
+      candidateOffsets.push(16);
+    }
+    candidateOffsets.push(2);
+  } else {
+    candidateOffsets.push(0);
+  }
+
+  const scanLimit = Math.min(payload.length - 3, 64);
+  for (let i = 0; i <= scanLimit; i += 1) {
+    if (payload[i] === 0xff && payload[i + 1]! >= 0x0d && payload[i + 1]! <= 0x12 && payload[i + 2] === 0x6f) {
+      if (!candidateOffsets.includes(i)) candidateOffsets.push(i);
     }
   }
 
-  if (offset >= payload.length || payload[offset] !== 0xff) {
-    const scanLimit = Math.min(payload.length - 3, 64);
-    let found = -1;
-    for (let i = 0; i <= scanLimit; i += 1) {
-      if (payload[i] === 0xff && payload[i + 1]! >= 0x0d && payload[i + 1]! <= 0x12 && payload[i + 2] === 0x6f) {
-        found = i;
-        break;
-      }
-    }
-    if (found < 0) return null;
-    offset = found;
+  for (const offset of candidateOffsets) {
+    if (offset < 0 || offset >= payload.length || payload[offset] !== 0xff) continue;
+    const decoded = tryDeserializeV8(payload.subarray(offset));
+    if (decoded.ok) return decoded.value;
   }
-
-  const v8Slice = payload.subarray(offset);
-  try {
-    return v8.deserialize(v8Slice);
-  } catch {
-    if (v8Slice.length >= 2 && v8Slice[0] === 0xff && v8Slice[1] !== HOST_V8_SERIALIZATION_VERSION) {
-      const patched = Buffer.from(v8Slice);
-      patched[1] = HOST_V8_SERIALIZATION_VERSION;
-      try {
-        return v8.deserialize(patched);
-      } catch {
-        return null;
-      }
-    }
-    return null;
-  }
+  return null;
 }
 
 interface ParsedPersistKey {
@@ -374,18 +395,39 @@ interface ParsedPersistKey {
   userId: string;
 }
 
+function decodeIdbKeyPrefix(keyBuf: Buffer): { dbId: number; storeId: number; indexId: number; nextOffset: number } | null {
+  if (keyBuf.length < 4) return null;
+  const header = keyBuf[0]!;
+  // Chromium IndexedDB KeyPrefix byte 0 packs byte lengths (1..8) of (database_id, object_store_id, index_id).
+  const dbBytes = ((header >> 5) & 0x07) + 1;
+  const storeBytes = ((header >> 2) & 0x07) + 1;
+  const indexBytes = (header & 0x03) + 1;
+  const totalLen = 1 + dbBytes + storeBytes + indexBytes;
+  if (totalLen > keyBuf.length) return null;
+  const readLE = (off: number, len: number): number => {
+    let val = 0;
+    for (let i = 0; i < len; i += 1) val += keyBuf[off + i]! * 256 ** i;
+    return val;
+  };
+  const dbId = readLE(1, dbBytes);
+  const storeId = readLE(1 + dbBytes, storeBytes);
+  const indexId = readLE(1 + dbBytes + storeBytes, indexBytes);
+  if (!Number.isSafeInteger(dbId) || !Number.isSafeInteger(storeId) || !Number.isSafeInteger(indexId)) return null;
+  return { dbId, storeId, indexId, nextOffset: totalLen };
+}
+
 function parseIdbPersistKey(keyBuf: Buffer): ParsedPersistKey | null {
-  const idx = keyBuf.indexOf(PERSIST_KEY_PREFIX_UTF16BE);
-  if (idx < 3) return null;
-  const dbId = keyBuf[1]!;
-  const indexId = keyBuf[3]!;
+  const prefix = decodeIdbKeyPrefix(keyBuf);
+  if (!prefix) return null;
+  const idx = keyBuf.indexOf(PERSIST_KEY_PREFIX_UTF16BE, prefix.nextOffset);
+  if (idx < prefix.nextOffset) return null;
   const keyStr = decodeUtf16be(keyBuf.subarray(idx));
   if (!keyStr.startsWith(PERSIST_KEY_PREFIX)) return null;
   const suffix = keyStr.slice(PERSIST_KEY_PREFIX.length);
   const parts = suffix.split("-");
   const teamId = parts[0] && SLACK_ID_PATTERN.test(parts[0]) ? parts[0] : "";
   const userId = parts[1] && SLACK_ID_PATTERN.test(parts[1]) ? parts[1] : "";
-  return { key: keyStr, dbId, indexId, teamId, userId };
+  return { key: keyStr, dbId: prefix.dbId, indexId: prefix.indexId, teamId, userId };
 }
 
 function parseBlobEntryValue(valBuf: Buffer): { blobNumber: number } | null {
@@ -476,21 +518,33 @@ function readSstBlock(fileBuf: Buffer, offset: number, size: number): { key: Buf
   }
   if (block.length < 4) return [];
   const numRestarts = block.readUInt32LE(block.length - 4);
+  if (numRestarts === 0 || numRestarts > Math.floor((block.length - 4) / 4)) return [];
   const limit = block.length - 4 - numRestarts * 4;
   if (limit < 0 || limit > block.length) return [];
+  const restartOffsets = new Set<number>();
+  let prevRestart = -1;
+  for (let i = 0; i < numRestarts; i += 1) {
+    const rOff = block.readUInt32LE(limit + i * 4);
+    if (i === 0 && rOff !== 0) return [];
+    if (rOff >= limit || rOff <= prevRestart) return [];
+    prevRestart = rOff;
+    restartOffsets.add(rOff);
+  }
 
   const entries: { key: Buffer; value: Buffer }[] = [];
+  const seenOffsets = new Set<number>();
   let pos = 0;
   let prevKey: Buffer = Buffer.alloc(0);
   while (pos < limit) {
+    seenOffsets.add(pos);
     const shared = readVarint(block, pos);
-    if (!shared) break;
+    if (!shared) return [];
     const nonShared = readVarint(block, shared.nextOffset);
-    if (!nonShared) break;
+    if (!nonShared) return [];
     const valLen = readVarint(block, nonShared.nextOffset);
-    if (!valLen) break;
+    if (!valLen) return [];
     pos = valLen.nextOffset;
-    if (pos + nonShared.value + valLen.value > limit || shared.value > prevKey.length) break;
+    if (pos + nonShared.value + valLen.value > limit || shared.value > prevKey.length) return [];
     const key = Buffer.concat([
       prevKey.subarray(0, shared.value),
       block.subarray(pos, pos + nonShared.value),
@@ -500,6 +554,10 @@ function readSstBlock(fileBuf: Buffer, offset: number, size: number): { key: Buf
     pos += valLen.value;
     prevKey = key;
     entries.push({ key, value });
+  }
+  if (pos !== limit) return [];
+  for (const rOff of restartOffsets) {
+    if (!seenOffsets.has(rOff)) return [];
   }
   return entries;
 }
@@ -597,8 +655,11 @@ function readSlackIndexedDbManifest(leveldbDir: string) {
 }
 
 function blobPathForRef(blobRoot: string, dbId: number, blobNumber: number): string {
+  // Chromium IndexedDBBackingStore::GetBlobFileNameForKey formats both bucket (`blobNumber >> 8`)
+  // and filename as lowercase hexadecimal (verified on live macOS Slack Desktop 4.52.162: buckets
+  // `00`..`0f`, `10`, and Redux blob file `2/10/1012` for blobNumber 0x1012).
   const hex = blobNumber.toString(16);
-  const bucket = (blobNumber >>> 8).toString(16).padStart(2, "0");
+  const bucket = Math.floor(blobNumber / 256).toString(16).padStart(2, "0");
   return path.join(blobRoot, String(dbId), bucket, hex);
 }
 
@@ -1433,7 +1494,7 @@ export class LocalSlackReader {
         if (!stat.isFile() || stat.size === 0 || stat.size > MAX_BLOB_FILE_BYTES) continue;
         const decoded = decodeIdbValueWrapper(fs.readFileSync(blobPath));
         const ws = parseSlackReduxState(decoded, ref, rootState);
-        if (ws) {
+        if (ws && !workspaces.has(ws.accountId)) {
           seenKeys.add(dedupeKey);
           workspaces.set(ws.accountId, ws);
         }
@@ -1471,7 +1532,14 @@ export class LocalSlackReader {
     }
 
     if (workspaces.size === 0) {
+      let scannedFiles = 0;
+      let scannedBytes = 0;
       for (const blob of collectBlobFiles(blobRoot)) {
+        if (scannedFiles >= MAX_FALLBACK_BLOB_FILES || scannedBytes + blob.size > MAX_FALLBACK_TOTAL_BYTES) {
+          break;
+        }
+        scannedFiles += 1;
+        scannedBytes += blob.size;
         try {
           const decoded = decodeIdbValueWrapper(fs.readFileSync(blob.path));
           const ws = parseSlackReduxState(decoded, {}, rootState);

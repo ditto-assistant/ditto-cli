@@ -17,13 +17,69 @@ export function createLocalSlackMcpServer(options: LocalSlackReaderOptions = {})
     },
   );
 
+  const READ_ONLY_ANNOTATIONS = {
+    readOnlyHint: true,
+    destructiveHint: false,
+    idempotentHint: true,
+    openWorldHint: false,
+  } as const;
+
   const ok = (payload: unknown) => {
     const serialized = JSON.stringify(payload, null, 2);
-    const text =
-      serialized.length > MAX_TOOL_TEXT
-        ? `${serialized.slice(0, MAX_TOOL_TEXT)}\n... [truncated ${serialized.length - MAX_TOOL_TEXT} chars; retry with a smaller limit or narrower query]`
-        : serialized;
-    return { content: [{ type: "text" as const, text }] };
+    if (serialized.length <= MAX_TOOL_TEXT) {
+      return { content: [{ type: "text" as const, text: serialized }] };
+    }
+    // Truncate structured list payloads while keeping output strictly valid UTF-8 JSON.
+    if (payload && typeof payload === "object" && !Array.isArray(payload)) {
+      const record = payload as Record<string, unknown>;
+      const listKey = ["messages", "results", "files", "channels", "workspaces"].find((k) =>
+        Array.isArray(record[k]),
+      );
+      if (listKey) {
+        const items = record[listKey] as unknown[];
+        let lo = 0;
+        let hi = items.length;
+        let best = "";
+        while (lo <= hi) {
+          const mid = Math.floor((lo + hi) / 2);
+          const candidate = JSON.stringify(
+            {
+              ...record,
+              [listKey]: items.slice(0, mid),
+              truncated: true,
+              totalCount: items.length,
+              returnedCount: mid,
+            },
+            null,
+            2,
+          );
+          if (candidate.length <= MAX_TOOL_TEXT) {
+            best = candidate;
+            lo = mid + 1;
+          } else {
+            hi = mid - 1;
+          }
+        }
+        if (best) {
+          return { content: [{ type: "text" as const, text: best }] };
+        }
+      }
+    }
+    return {
+      content: [
+        {
+          type: "text" as const,
+          text: JSON.stringify(
+            {
+              truncated: true,
+              error: "Tool output exceeded the maximum response size. Retry with a smaller limit or narrower query.",
+            },
+            null,
+            2,
+          ),
+        },
+      ],
+    };
   };
 
   const fail = (message: string) => ({
@@ -38,11 +94,13 @@ export function createLocalSlackMcpServer(options: LocalSlackReaderOptions = {})
         description:
           "Check local macOS Slack Desktop cache availability, macOS permission state, discovered workspaces, and cached message/file counts. Requires no Ditto sign-in.",
         inputSchema: { type: "object", properties: {} },
+        annotations: READ_ONLY_ANNOTATIONS,
       },
       {
         name: "local_slack_list_workspaces",
         description: "List Slack workspaces found in the local Slack Desktop cache on this Mac.",
         inputSchema: { type: "object", properties: {} },
+        annotations: READ_ONLY_ANNOTATIONS,
       },
       {
         name: "local_slack_list_channels",
@@ -56,6 +114,7 @@ export function createLocalSlackMcpServer(options: LocalSlackReaderOptions = {})
             limit: { type: "integer", minimum: 1, maximum: 500, description: "Max channels to return (default 100)." },
           },
         },
+        annotations: READ_ONLY_ANNOTATIONS,
       },
       {
         name: "local_slack_read_messages",
@@ -71,6 +130,7 @@ export function createLocalSlackMcpServer(options: LocalSlackReaderOptions = {})
           },
           required: ["channel_id"],
         },
+        annotations: READ_ONLY_ANNOTATIONS,
       },
       {
         name: "local_slack_search_messages",
@@ -86,6 +146,7 @@ export function createLocalSlackMcpServer(options: LocalSlackReaderOptions = {})
           },
           required: ["query"],
         },
+        annotations: READ_ONLY_ANNOTATIONS,
       },
       {
         name: "local_slack_list_files",
@@ -103,6 +164,7 @@ export function createLocalSlackMcpServer(options: LocalSlackReaderOptions = {})
             limit: { type: "integer", minimum: 1, maximum: 200, description: "Max files to return (default 50)." },
           },
         },
+        annotations: READ_ONLY_ANNOTATIONS,
       },
     ],
   }));
@@ -147,15 +209,19 @@ export function createLocalSlackMcpServer(options: LocalSlackReaderOptions = {})
             }),
           });
         }
-        case "local_slack_list_files":
+        case "local_slack_list_files": {
+          if (args.downloaded_only !== undefined && typeof args.downloaded_only !== "boolean") {
+            return fail("downloaded_only must be a boolean.");
+          }
           return ok({
             files: reader.listFiles({
               workspace: typeof args.workspace === "string" ? args.workspace : undefined,
               channelId: typeof args.channel_id === "string" ? args.channel_id : undefined,
-              downloadedOnly: Boolean(args.downloaded_only),
+              downloadedOnly: args.downloaded_only === true,
               limit: typeof args.limit === "number" ? args.limit : undefined,
             }),
           });
+        }
         default:
           return fail(`Unknown tool: ${req.params.name}`);
       }

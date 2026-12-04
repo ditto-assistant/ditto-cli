@@ -291,6 +291,9 @@ test("local-slack MCP server serves all 6 read-only tools over MCP without Ditto
     "local_slack_search_messages",
     "local_slack_status",
   ]);
+  for (const tool of listed.tools) {
+    assert.equal(tool.annotations?.readOnlyHint, true, `${tool.name} should declare readOnlyHint`);
+  }
 
   const statusRes = await client.callTool({ name: "local_slack_status", arguments: {} });
   const statusJson = JSON.parse(statusRes.content[0].text);
@@ -303,4 +306,97 @@ test("local-slack MCP server serves all 6 read-only tools over MCP without Ditto
   const searchJson = JSON.parse(searchRes.content[0].text);
   assert.equal(searchJson.results.length, 1);
   assert.equal(searchJson.results[0].channelId, "C0PROJ0001");
+
+  // String "false" for downloaded_only must fail validation instead of being coerced to true.
+  const badBool = await client.callTool({
+    name: "local_slack_list_files",
+    arguments: { downloaded_only: "false" },
+  });
+  assert.equal(badBool.isError, true);
+});
+
+test("local-slack parser hardens Snappy bounds, multi-byte IDB keys, newest snapshot precedence, CLI limit validation, and valid-JSON MCP truncation", async (t) => {
+  // 1. Snappy 4-byte literal length with high bit set (0x80+) must throw instead of looping.
+  assert.throws(() => snappyDecompress(Buffer.from([0x10, 0xfc, 0xfa, 0xff, 0xff, 0xff])));
+  // 2. Implausible Snappy declared uncompressed length must fail before allocating.
+  assert.throws(() => snappyDecompress(Buffer.from([0x80, 0x80, 0x80, 0x20, 0x00, 0x41])));
+
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "heyditto-local-slack-hardened-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const { slackDir } = createFixture(root);
+
+  // 3. Multi-byte KeyPrefix (dbId=300 -> 2 bytes 0x2c 0x01, storeId=260 -> 2 bytes 0x04 0x01) + newest snapshot wins.
+  const multiDbDir = path.join(slackDir, "IndexedDB", "https_app.slack.com_0.indexeddb.blob", "300", "10");
+  fs.mkdirSync(multiDbDir, { recursive: true });
+  const newerRedux = {
+    bootData: { user_id: "U0NEW00001" },
+    teams: { T0CLI00001: { id: "T0CLI00001", name: "CLI Synthetic", domain: "cli-synthetic" } },
+    members: { U0NEW00001: { id: "U0NEW00001", name: "newuser", is_self: true, profile: { display_name: "New User" } } },
+    channels: {
+      G0GRP00001: { id: "G0GRP00001", name: "mpdm-a--b", is_mpim: true },
+    },
+    messages: {
+      G0GRP00001: Object.fromEntries(
+        Array.from({ length: 40 }, (_, i) => [
+          `1760000${String(100 + i)}.000100`,
+          {
+            ts: `1760000${String(100 + i)}.000100`,
+            user: "U0NEW00001",
+            text: `newest-snapshot-marker-${i} ${"x".repeat(2200)}`,
+          },
+        ]),
+      ),
+    },
+  };
+  fs.writeFileSync(path.join(multiDbDir, "1020"), encodeIdbBlob(newerRedux));
+  const multiBytePrefix = Buffer.from([((1 << 5) | (1 << 2) | 0), 0x2c, 0x01, 0x04, 0x01, 0x03, 0x01]);
+  const newerKeyStr = "persist:slack-client-T0CLI00001-U0NEW00001";
+  const newerKey = Buffer.concat([multiBytePrefix, encodeVarint(newerKeyStr.length), encodeUtf16be(newerKeyStr)]);
+  const olderKey = buildBlobEntryKey(2, 1, "persist:slack-client-T0CLI00001-U0ME000001");
+  fs.writeFileSync(
+    path.join(slackDir, "IndexedDB", "https_app.slack.com_0.indexeddb.leveldb", "000002.log"),
+    buildLevelDbWal([
+      { seq: 10, type: 1, key: olderKey, value: buildBlobEntryValue(0x1012) },
+      { seq: 20, type: 1, key: newerKey, value: buildBlobEntryValue(0x1020) },
+    ]),
+  );
+
+  const reader = new LocalSlackReader({ dataDir: slackDir });
+  const hits = reader.searchMessages("newest-snapshot-marker-0");
+  assert.equal(hits.length, 1);
+  assert.equal(hits[0].channelKind, "group");
+
+  // 4. Oversized MCP payload must remain valid parseable JSON with truncated=true.
+  const server = createLocalSlackMcpServer({ dataDir: slackDir });
+  const client = new Client({ name: "test-trunc", version: "1.0.0" });
+  const [ct, st] = InMemoryTransport.createLinkedPair();
+  await Promise.all([server.connect(st), client.connect(ct)]);
+  t.after(async () => {
+    await client.close();
+    await server.close();
+  });
+  const big = await client.callTool({
+    name: "local_slack_read_messages",
+    arguments: { channel_id: "G0GRP00001", limit: 40 },
+  });
+  const bigJson = JSON.parse(big.content[0].text);
+  assert.equal(bigJson.truncated, true);
+  assert.ok(bigJson.returnedCount < 40 && bigJson.returnedCount > 0);
+
+  // 5. Invalid --limit must fail non-zero, and group DM search text uses `group:` prefix.
+  const emptyHome = path.join(root, "empty-home");
+  fs.mkdirSync(emptyHome, { recursive: true });
+  const env = { PATH: process.env.PATH, HOME: emptyHome, XDG_CONFIG_HOME: path.join(emptyHome, ".config") };
+  await assert.rejects(
+    execFileAsync(process.execPath, [CLI_ENTRY, "local-slack", "channels", "--limit", "abc", "--data-dir", slackDir], { env }),
+  );
+  await assert.rejects(
+    execFileAsync(process.execPath, [CLI_ENTRY, "local-slack", "channels", "--limit", "0", "--data-dir", slackDir], { env }),
+  );
+  const { stdout: textSearch } = await execFileAsync(
+    process.execPath,
+    [CLI_ENTRY, "local-slack", "search", "newest-snapshot-marker-0", "--data-dir", slackDir],
+    { env },
+  );
+  assert.match(textSearch, /\[group:/);
 });

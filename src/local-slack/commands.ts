@@ -27,10 +27,15 @@ function formatMessageLine(msg: LocalSlackMessage, prefix = ""): string {
   return `${prefix}[${msg.timestamp}] ${author}${threadTag}: ${msg.content}${fileTag}${rxnTag}`;
 }
 
-function parsePositiveInt(raw: string | undefined, fallback: number, max: number): number {
-  if (!raw) return fallback;
-  const n = Number.parseInt(raw, 10);
-  if (!Number.isFinite(n) || n < 1) return fallback;
+function parsePositiveInt(raw: string | undefined, fallback: number, max: number, flagName = "--limit"): number {
+  if (raw === undefined || raw === "") return fallback;
+  if (!/^\d+$/.test(raw.trim())) {
+    throw new Error(`${flagName} must be a positive integer.`);
+  }
+  const n = Number.parseInt(raw.trim(), 10);
+  if (!Number.isSafeInteger(n) || n < 1) {
+    throw new Error(`${flagName} must be a positive integer.`);
+  }
   return Math.min(max, n);
 }
 
@@ -182,7 +187,8 @@ export function registerLocalSlackCommands(
             if (results.length === 0) return `No local Slack messages matched "${query}".`;
             return results
               .map((hit) => {
-                const chPrefix = hit.channelKind === "direct" ? "@" : "#";
+                const chPrefix =
+                  hit.channelKind === "direct" ? "@" : hit.channelKind === "group" ? "group:" : "#";
                 return formatMessageLine(hit, `[${chPrefix}${hit.channelTitle}] `);
               })
               .join("\n");
