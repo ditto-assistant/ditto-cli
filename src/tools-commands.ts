@@ -114,17 +114,16 @@ function sanitizeError(error: unknown, secret: string): Error {
 }
 
 function redactUrlsInText(text: string): string {
-  return text.replace(/https?:\/\/[^\s"'<>)]+/g, (match) => redactUrl(match));
+  return text.replace(/https?:\/\/[^\s"'<>)]+/gi, (match) => redactUrl(match));
 }
 
 function redactSealedObjectUrlsInText(text: string): string {
-  return text.replace(/https?:\/\/[^\s"'<>)]*\/api\/v5\/sealed-objects\/[^\s"'<>)]+/g, (match) => redactUrl(match));
+  return text.replace(/https?:\/\/[^\s"'<>)]*\/api\/v5\/sealed-objects\/[^\s"'<>)]+/gi, (match) => redactUrl(match));
 }
 
 function sanitizeResourceReadError(error: unknown, uri: string): Error {
   const raw = error instanceof Error ? error.message : String(error);
-  const redactedUri = uri.includes("://") ? redactUrl(uri) : "[REDACTED_URI]";
-  const withoutUri = uri ? raw.split(uri).join(redactedUri) : raw;
+  const withoutUri = uri && uri.includes("://") ? raw.split(uri).join(redactUrl(uri)) : raw;
   return new Error(redactUrlsInText(withoutUri));
 }
 
@@ -139,7 +138,8 @@ export function redactUrl(rawUrl: string): string {
     const u = new URL(rawUrl);
     const idx = u.pathname.indexOf(sealedPrefix);
     const pathname = idx >= 0 ? `${u.pathname.slice(0, idx + sealedPrefix.length)}[REDACTED]` : u.pathname;
-    return `${u.origin}${pathname}`;
+    const origin = u.origin === "null" ? `${u.protocol}//${u.host}` : u.origin;
+    return `${origin}${pathname}`;
   } catch {
     const withoutQuery = rawUrl.split(/[?#]/, 1)[0] ?? rawUrl;
     const idx = withoutQuery.indexOf(sealedPrefix);
@@ -1284,7 +1284,11 @@ export async function cmdToolsCall(
               mimeType: rawTarget.mimeType,
             });
           } catch (error) {
-            if (!refusal) throw sanitizeResourceReadError(error, rawTarget.uri);
+            const readError = sanitizeResourceReadError(error, rawTarget.uri);
+            if (!refusal) throw readError;
+            throw new Error(
+              `${sanitizeSecret(redactUrlsInText(refusal), apiKey)} (resources/read failed: ${sanitizeSecret(readError.message, apiKey)})`,
+            );
           }
           if (!downloadTarget && !refusal) {
             throw new Error("resource link did not return downloadable content");

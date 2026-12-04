@@ -139,6 +139,10 @@ test("extractDownloadTarget, sanitizeFilename, redactUrl, and sanitizeSecret han
     redactUrl(`https://api.heyditto.ai/dl/api/v5/sealed-objects/${SEALED_TOKEN}?sig=x#frag`),
     "https://api.heyditto.ai/dl/api/v5/sealed-objects/[REDACTED]",
   );
+  assert.equal(
+    redactUrl("ditto-slack://attachments/conn/bind/sess/msg/F1?token=secret"),
+    "ditto-slack://attachments/conn/bind/sess/msg/F1",
+  );
   assert.equal(sanitizeSecret(`Bearer ${EPHEMERAL_KEY} failed`, EPHEMERAL_KEY), "Bearer [REDACTED] failed");
 
   const resourceLinkOnly = {
@@ -1019,13 +1023,35 @@ test("heyditto tools supports Slack attachment downloads via sealed URLs, MCP re
                     type: "text",
                     text: JSON.stringify({
                       downloadable: false,
-                      reason: `Attachment requires upgrade (see https://api.heyditto.ai/api/v5/sealed-objects/${SEALED_TOKEN}?sig=${PRESIGNED_SIG})`,
+                      reason: `Attachment requires upgrade (see HTTPS://api.heyditto.ai/api/v5/sealed-objects/${SEALED_TOKEN}?sig=${PRESIGNED_SIG})`,
                     }),
                   },
                   {
                     type: "resource_link",
                     name: "blocked.png",
                     uri: `https://api.example.test/api/v5/sealed-objects/${SEALED_TOKEN}?token=CAP_LINK_SECRET`,
+                  },
+                ],
+              },
+            });
+          }
+          if (args.source_id === "FREFUSAL_WITH_ERR_LINK") {
+            return sendJson(200, {
+              jsonrpc: "2.0",
+              id: rpc.id,
+              result: {
+                content: [
+                  {
+                    type: "text",
+                    text: JSON.stringify({
+                      downloadable: false,
+                      reason: "Attachment unavailable via link",
+                    }),
+                  },
+                  {
+                    type: "resource_link",
+                    name: "blocked-err.png",
+                    uri: `https://api.example.test/api/v5/sealed-objects/${SEALED_TOKEN}?token=CAP_ERR_SECRET`,
                   },
                 ],
               },
@@ -1264,6 +1290,18 @@ test("heyditto tools supports Slack attachment downloads via sealed URLs, MCP re
     assert.match(rRefusalWithLink.stderr, /\/api\/v5\/sealed-objects\/\[REDACTED\]/);
     assert.ok(!rRefusalWithLink.stderr.includes(SEALED_TOKEN), "sealed token leaked in refusal message");
     assert.ok(!rRefusalWithLink.stderr.includes(PRESIGNED_SIG), "presigned sig leaked in refusal message");
+
+    // 10b. Refusal paired with a rejecting resource_link preserves both refusal and sanitized read error.
+    const rRefusalErrLink = await runCli(
+      base,
+      ["tools", "call", "slack", "slack_download_attachment", "--arg", "source_id=FREFUSAL_WITH_ERR_LINK", "--download", path.join(dir, "refusal-err-link.png")],
+      { env: { DITTO_CONFIG_DIR: cfg } },
+    );
+    assert.notEqual(rRefusalErrLink.code, 0);
+    assert.match(rRefusalErrLink.stderr, /Attachment unavailable via link/);
+    assert.match(rRefusalErrLink.stderr, /resources\/read failed:/);
+    assert.ok(!rRefusalErrLink.stderr.includes("CAP_ERR_SECRET"), "capability query token leaked");
+    assert.ok(!rRefusalErrLink.stderr.includes(SEALED_TOKEN), "sealed token leaked");
 
     // 11. Failing resource_link JSON-RPC error redacts capability-bearing URI before reaching stderr.
     const rErrLink = await runCli(
