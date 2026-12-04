@@ -52,6 +52,7 @@ import { registerT3Commands } from "./t3/setup.js";
 import { registerToolsCommands } from "./tools-commands.js";
 import { registerGammaCommands, addChatOptions, checkChatOptions } from "./gamma/commands.js";
 import { registerAccountCommands, cmdApproveLoginCode, cmdHotkeyLogin, revokeAllSessions, type HotkeyLoginOptions } from "./gamma/account-commands.js";
+import { registerLocalSlackCommands } from "./local-slack/commands.js";
 import { apiKeyOnlyMessage, resolveCredential } from "./gamma/credential.js";
 import { addProfileOption, installProfileHook, registerProfileCommands, selectedProfile } from "./profiles.js";
 
@@ -1529,6 +1530,7 @@ your own workspace or an app workspace.`,
     (name, args, output, render) => callToolRendered(name, args, parseOutputFormat(output), render));
   registerGammaCommands(program, addExamples);
   registerAccountCommands(program, addExamples);
+  registerLocalSlackCommands(program, addExamples, outputOption);
 
   addExamples(
     addChatOptions(program
