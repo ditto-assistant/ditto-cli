@@ -113,14 +113,37 @@ function sanitizeError(error: unknown, secret: string): Error {
   return new Error(sanitizeSecret(String(error), secret));
 }
 
-/** Strips query string and fragment from a URL so presigned signatures are never printed. */
+function redactUrlsInText(text: string): string {
+  return text.replace(/https?:\/\/[^\s"'<>)]+/g, (match) => redactUrl(match));
+}
+
+function redactSealedObjectUrlsInText(text: string): string {
+  return text.replace(/https?:\/\/[^\s"'<>)]*\/api\/v5\/sealed-objects\/[^\s"'<>)]+/g, (match) => redactUrl(match));
+}
+
+function sanitizeResourceReadError(error: unknown, uri: string): Error {
+  const raw = error instanceof Error ? error.message : String(error);
+  const redactedUri = uri.includes("://") ? redactUrl(uri) : "[REDACTED_URI]";
+  const withoutUri = uri ? raw.split(uri).join(redactedUri) : raw;
+  return new Error(redactUrlsInText(withoutUri));
+}
+
+/**
+ * Strips query string, fragment, userinfo, and Ditto sealed-object capability
+ * path tokens from a URL so presigned signatures and capability tokens are
+ * never printed.
+ */
 export function redactUrl(rawUrl: string): string {
+  const sealedPrefix = "/api/v5/sealed-objects/";
   try {
     const u = new URL(rawUrl);
-    return `${u.origin}${u.pathname}`;
+    const idx = u.pathname.indexOf(sealedPrefix);
+    const pathname = idx >= 0 ? `${u.pathname.slice(0, idx + sealedPrefix.length)}[REDACTED]` : u.pathname;
+    return `${u.origin}${pathname}`;
   } catch {
-    const idx = rawUrl.indexOf("?");
-    return idx >= 0 ? rawUrl.slice(0, idx) : rawUrl;
+    const withoutQuery = rawUrl.split(/[?#]/, 1)[0] ?? rawUrl;
+    const idx = withoutQuery.indexOf(sealedPrefix);
+    return idx >= 0 ? `${withoutQuery.slice(0, idx + sealedPrefix.length)}[REDACTED]` : withoutQuery;
   }
 }
 
@@ -422,7 +445,8 @@ export async function parseToolCallArgs(
 
 export type DownloadTarget =
   | { kind: "url"; url: string; filename?: string; mimeType?: string }
-  | { kind: "base64"; data: string; filename?: string; mimeType?: string };
+  | { kind: "base64"; data: string; filename?: string; mimeType?: string }
+  | { kind: "resource_link"; uri: string; filename?: string; mimeType?: string };
 
 const PRESIGNED_URL_KEYS = [
   "s3url",
@@ -506,6 +530,22 @@ function findUrlInObject(
   return undefined;
 }
 
+function filenameFromUri(rawUri: string): string | undefined {
+  let cleanPath: string;
+  try {
+    cleanPath = new URL(rawUri).pathname;
+  } catch {
+    cleanPath = rawUri.split(/[?#]/, 1)[0] ?? rawUri;
+  }
+  const base = path.posix.basename(cleanPath);
+  if (!base || base === "/" || base === ".") return undefined;
+  try {
+    return decodeURIComponent(base);
+  } catch {
+    return base;
+  }
+}
+
 /**
  * Extracts a downloadable file payload (presigned URL or embedded binary blob)
  * from an MCP `CallToolResult`.
@@ -540,7 +580,7 @@ export function extractDownloadTarget(result: unknown): DownloadTarget | undefin
     if (block.type === "resource" && isPlainObject(block.resource)) {
       const res = block.resource;
       if (typeof res.blob === "string" && res.blob.length > 0) {
-        const uriName = typeof res.uri === "string" ? path.posix.basename(res.uri) : undefined;
+        const uriName = typeof res.uri === "string" ? filenameFromUri(res.uri) : undefined;
         return {
           kind: "base64",
           data: res.blob,
@@ -558,6 +598,87 @@ export function extractDownloadTarget(result: unknown): DownloadTarget | undefin
     }
   }
 
+  // Fall back to MCP 2025-06-18 resource_link blocks (resolved via resources/read).
+  for (const block of content) {
+    if (!isPlainObject(block)) continue;
+    if (block.type === "resource_link" && typeof block.uri === "string" && block.uri.trim()) {
+      const uri = block.uri.trim();
+      const uriName = filenameFromUri(uri);
+      return {
+        kind: "resource_link",
+        uri,
+        filename: firstString(block, FILENAME_KEYS) ?? uriName,
+        mimeType: firstString(block, MIMETYPE_KEYS),
+      };
+    }
+  }
+
+  return undefined;
+}
+
+/** Extracts an actionable refusal reason when a tool returns downloadable=false / refused. */
+function extractDownloadRefusal(result: unknown): string | undefined {
+  if (!isPlainObject(result)) return undefined;
+  const check = (obj: unknown, depth = 0): string | undefined => {
+    if (depth > 6) return undefined;
+    if (Array.isArray(obj)) {
+      for (const child of obj) {
+        const hit = check(child, depth + 1);
+        if (hit) return hit;
+      }
+      return undefined;
+    }
+    if (!isPlainObject(obj)) return undefined;
+    if (typeof obj.refused === "string" && obj.refused.trim()) return obj.refused.trim();
+    if (obj.downloadable === false) {
+      for (const value of [obj.reason, obj.error]) {
+        if (typeof value === "string" && value.trim()) return value.trim();
+      }
+    }
+    for (const child of Object.values(obj)) {
+      const hit = check(child, depth + 1);
+      if (hit) return hit;
+    }
+    return undefined;
+  };
+  const fromStructured = check(result.structuredContent);
+  if (fromStructured) return fromStructured;
+  const content = Array.isArray(result.content) ? result.content : [];
+  for (const block of content) {
+    if (!isPlainObject(block) || block.type !== "text" || typeof block.text !== "string") continue;
+    try {
+      const hit = check(JSON.parse(block.text) as unknown);
+      if (hit) return hit;
+    } catch {
+      // Ignore non-JSON text.
+    }
+  }
+  return undefined;
+}
+
+/** Converts an MCP resources/read result into a downloadable base64 target. */
+export function extractResourceReadTarget(
+  readResult: unknown,
+  fallback?: { filename?: string; mimeType?: string },
+): Exclude<DownloadTarget, { kind: "resource_link" }> | undefined {
+  if (!isPlainObject(readResult) || !Array.isArray(readResult.contents)) return undefined;
+  for (const item of readResult.contents) {
+    if (!isPlainObject(item)) continue;
+    const uriName = typeof item.uri === "string" ? filenameFromUri(item.uri) : undefined;
+    const filename = fallback?.filename ?? firstString(item, FILENAME_KEYS) ?? uriName;
+    const mimeType = firstString(item, MIMETYPE_KEYS) ?? fallback?.mimeType;
+    if (typeof item.blob === "string" && item.blob.length > 0) {
+      return { kind: "base64", data: item.blob, filename, mimeType };
+    }
+    if (typeof item.text === "string" && item.text.length > 0) {
+      return {
+        kind: "base64",
+        data: Buffer.from(item.text, "utf8").toString("base64"),
+        filename,
+        mimeType: mimeType ?? "text/plain",
+      };
+    }
+  }
   return undefined;
 }
 
@@ -628,7 +749,7 @@ async function resolveDownloadPath(destArg: string, suggestedFilename: string): 
  * presigned URLs and without returning or logging any presigned URL.
  */
 export async function downloadToolPayload(
-  target: DownloadTarget,
+  target: Exclude<DownloadTarget, { kind: "resource_link" }>,
   destArg: string,
   options: { fetchImpl?: typeof fetch; timeoutMs?: number } = {},
 ): Promise<DownloadResult> {
@@ -1136,36 +1257,112 @@ export async function cmdToolsCall(
   const { endpoint, baseUrl } = await resolveMcpEndpoint({ endpoint: options.endpoint });
   const sessionId = await resolveToolsSessionId(options.session);
 
-  const { result, renderedOutput } = await withEphemeralMcpKey(endpoint, sessionId, async (apiKey) => {
+  const { resolvedTarget, downloadRefusal, renderedOutput } = await withEphemeralMcpKey(endpoint, sessionId, async (apiKey) => {
     const catalog = await fetchMcpCatalog(baseUrl, apiKey, sessionId);
     const resolved = resolveCatalogServer(catalog, serverArg);
     const client = await connectCatalogServer(resolved.server, baseUrl, apiKey, sessionId);
     let callResult: Awaited<ReturnType<Client["callTool"]>>;
+    let downloadTarget: Exclude<DownloadTarget, { kind: "resource_link" }> | undefined;
     try {
       callResult = await client.callTool(
         { name: toolName, arguments: args },
         undefined,
         { timeout: timeoutMs },
       );
+      if (callResult.isError) {
+        const message = formatCallOutput(callResult, "text");
+        throw new Error(message || `tool "${toolName}" returned an error`);
+      }
+      if (options.download !== undefined) {
+        const rawTarget = extractDownloadTarget(callResult);
+        if (rawTarget?.kind === "resource_link") {
+          const refusal = extractDownloadRefusal(callResult);
+          try {
+            const readRes = await client.readResource({ uri: rawTarget.uri }, { timeout: timeoutMs });
+            downloadTarget = extractResourceReadTarget(readRes, {
+              filename: rawTarget.filename,
+              mimeType: rawTarget.mimeType,
+            });
+          } catch (error) {
+            if (!refusal) throw sanitizeResourceReadError(error, rawTarget.uri);
+          }
+          if (!downloadTarget && !refusal) {
+            throw new Error("resource link did not return downloadable content");
+          }
+        } else if (rawTarget) {
+          downloadTarget = rawTarget;
+        }
+      }
     } finally {
       await client.close().catch(() => undefined);
     }
-    if (callResult.isError) {
-      const message = formatCallOutput(callResult, "text");
-      throw new Error(message || `tool "${toolName}" returned an error`);
-    }
+    const rawRefusal = options.download !== undefined && !downloadTarget ? extractDownloadRefusal(callResult) : undefined;
     return {
-      result: callResult,
+      resolvedTarget: downloadTarget,
+      downloadRefusal: rawRefusal ? sanitizeSecret(redactUrlsInText(rawRefusal), apiKey) : undefined,
       renderedOutput: sanitizeSecret(formatCallOutput(callResult, outputFormat), apiKey),
     };
   });
 
   if (options.download !== undefined) {
-    const target = extractDownloadTarget(result);
-    if (!target) {
+    if (!resolvedTarget) {
       throw new Error(
-        `tool "${toolName}" did not return a downloadable file payload (expected downloaded_file_content.s3url, download_url, or binary resource)`,
+        downloadRefusal ??
+          `tool "${toolName}" did not return a downloadable file payload (expected downloaded_file_content.s3url, download_url, resource_link, or binary resource)`,
       );
+    }
+    const downloaded = await downloadToolPayload(resolvedTarget, options.download, { timeoutMs });
+    if (outputFormat === "json" || outputFormat === "raw") {
+      writeJSON(downloaded);
+    } else {
+      const mimeNote = downloaded.contentType ? ` (${downloaded.contentType})` : "";
+      process.stdout.write(`Downloaded ${downloaded.bytes} bytes to ${downloaded.path}${mimeNote}\n`);
+    }
+    return;
+  }
+
+  process.stdout.write(`${renderedOutput}\n`);
+}
+
+export interface ToolsReadResourceOptions extends ToolsBaseOptions {
+  timeout?: string;
+  download?: string;
+}
+
+export async function cmdToolsReadResource(
+  serverArg: string,
+  uriArg: string,
+  options: ToolsReadResourceOptions,
+): Promise<void> {
+  const outputFormat = options.output === "raw" ? "raw" : wantsJSON(options) ? "json" : "text";
+  const timeoutSeconds = parseTimeoutSeconds(options.timeout);
+  const timeoutMs = timeoutSeconds * 1000;
+  const uri = uriArg.trim();
+  if (!uri) throw new Error("provide a resource URI");
+
+  const { endpoint, baseUrl } = await resolveMcpEndpoint({ endpoint: options.endpoint });
+  const sessionId = await resolveToolsSessionId(options.session);
+
+  const readRes = await withEphemeralMcpKey(endpoint, sessionId, async (apiKey) => {
+    const catalog = await fetchMcpCatalog(baseUrl, apiKey, sessionId);
+    const resolved = resolveCatalogServer(catalog, serverArg);
+    const client = await connectCatalogServer(resolved.server, baseUrl, apiKey, sessionId);
+    try {
+      const res = await client.readResource({ uri }, { timeout: timeoutMs });
+      return options.download === undefined
+        ? (JSON.parse(redactSealedObjectUrlsInText(sanitizeSecret(JSON.stringify(res), apiKey))) as typeof res)
+        : res;
+    } catch (error) {
+      throw sanitizeResourceReadError(error, uri);
+    } finally {
+      await client.close().catch(() => undefined);
+    }
+  });
+
+  if (options.download !== undefined) {
+    const target = extractResourceReadTarget(readRes);
+    if (!target) {
+      throw new Error("resource did not return downloadable content");
     }
     const downloaded = await downloadToolPayload(target, options.download, { timeoutMs });
     if (outputFormat === "json" || outputFormat === "raw") {
@@ -1177,7 +1374,24 @@ export async function cmdToolsCall(
     return;
   }
 
-  process.stdout.write(`${renderedOutput}\n`);
+  if (outputFormat === "raw" || outputFormat === "json") {
+    writeJSON(readRes);
+    return;
+  }
+  const contents = Array.isArray(readRes.contents) ? readRes.contents : [];
+  for (const item of contents) {
+    if ("text" in item && typeof item.text === "string") {
+      process.stdout.write(`${item.text}\n`);
+      return;
+    }
+    if ("blob" in item && typeof item.blob === "string") {
+      const bytes = Buffer.from(item.blob, "base64").length;
+      const mimeNote = typeof item.mimeType === "string" && item.mimeType ? ` (${item.mimeType})` : "";
+      process.stdout.write(`Binary resource (${bytes} bytes${mimeNote}). Pass --download <path-or-dir> to save it to disk.\n`);
+      return;
+    }
+  }
+  writeJSON(readRes);
 }
 
 // ---------------------------------------------------------------------------
@@ -1289,7 +1503,7 @@ aliases (\`googledrive\`, \`google-drive\`, \`gmail\`, \`ditto\`).`,
       )
       .option(
         "--download <path-or-dir>",
-        "stream a returned presigned file (e.g. downloaded_file_content.s3url) or binary resource to disk without printing presigned URLs",
+        "stream a returned presigned file (e.g. download_url, downloaded_file_content.s3url), MCP resource_link, or binary resource to disk without printing presigned URLs",
       )
       .option("--timeout <seconds>", `tool call timeout in seconds (default ${DEFAULT_CALL_TIMEOUT_SECONDS})`)
       .option("-e, --endpoint <endpoint>", "endpoint slug, name, or id")
@@ -1301,9 +1515,30 @@ aliases (\`googledrive\`, \`google-drive\`, \`gmail\`, \`ditto\`).`,
     callCmd,
     `  heyditto tools call googledrive list_files --arg page_size=10 --output json
   heyditto tools call googledrive download_file --arg file_id=1abc --download ./downloads/
+  heyditto tools call slack slack_download_attachment --arg connection_id=<uuid> --arg account_binding=<hex> --arg session_id=<session> --arg source_id=F0123456789 --download ./downloads/
   heyditto tools call gmail search_messages --json '{"query":"from:alice"}' --output json
   echo '{"query":"roadmap"}' | heyditto tools call googledrive search_files --stdin --output json
   heyditto tools call jira create_issue @issue.json --output json`,
+  );
+
+  const readResourceCmd = addProfileOption(
+    tools
+      .command("read-resource")
+      .alias("resource")
+      .description("read an MCP resource URI from a connected MCP server (supports --download)")
+      .argument("<server>", "MCP server name or alias (e.g. slack, ditto-slack, ditto)")
+      .argument("<uri>", "MCP resource URI (e.g. ditto-slack://attachments/...)")
+      .option("--download <path-or-dir>", "write the returned resource bytes to disk")
+      .option("--timeout <seconds>", `resource read timeout in seconds (default ${DEFAULT_CALL_TIMEOUT_SECONDS})`)
+      .option("-e, --endpoint <endpoint>", "endpoint slug, name, or id")
+      .option("--session <id>", "MCP session id (default: T3CODE_THREAD_ID, active session, or auto-generated)")
+      .option("--json", "print machine-readable JSON output")
+      .addOption(outputOption())
+      .action(cmdToolsReadResource),
+  );
+  addExamples(
+    readResourceCmd,
+    `  heyditto tools read-resource slack ditto-slack://attachments/<conn>/<binding>/<session>/<message>/<source_id> --download ./downloads/`,
   );
 
   const refreshCmd = addProfileOption(

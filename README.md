@@ -249,7 +249,7 @@ heyditto review set owner/repo --max-minutes 20 --skip-rules-file rules.json --o
 ### Tools, Apps, Teleport, Storage & Feedback
 
 ```bash
-heyditto tools list [server] [--search <q>] | describe <server> <tool> | call <server> <tool> [--arg k=v] [--download <path>]
+heyditto tools list [server] [--search <q>] | describe <server> <tool> | call <server> <tool> [--arg k=v] [--download <path>] | read-resource <server> <uri> [--download <path>]
 heyditto apps list|create|show|update|oidc|icon|origins|secret|consent|endpoints ...
 heyditto teleport push|list|... | offload ... | archive ... | storage list
 heyditto feedback "<concise report>" --title "<title>" [--tool <name> --include-recent-traces]
