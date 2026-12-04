@@ -398,7 +398,9 @@ test("gamma info prints the hotkey, publisher, URLs and btcli funding steps with
 test("gamma --help works without any key or network", async () => {
   const r = await run(["gamma", "--help"]);
   assert.equal(r.status, 0);
-  for (const cmd of ["info", "balance", "models", "chat", "memories"]) assert.match(r.stdout, new RegExp(`\\b${cmd}\\b`));
+  for (const cmd of ["info", "balance", "models"]) assert.match(r.stdout, new RegExp(`\\b${cmd}\\b`));
+  // chat and memories search moved to `heyditto chat` / `search` (DITTO-3520); the aliases stay, hidden.
+  assert.match(r.stdout, /heyditto login --hotkey/);
   assert.match(r.stdout, /Exit status: 0 ok, 3/);
 });
 

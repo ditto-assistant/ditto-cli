@@ -50,7 +50,9 @@ import { registerRelayCommands } from "./relay/commands.js";
 import { registerMcpConfigCommand } from "./agents/mcp-config.js";
 import { registerT3Commands } from "./t3/setup.js";
 import { registerToolsCommands } from "./tools-commands.js";
-import { registerGammaCommands } from "./gamma/commands.js";
+import { registerGammaCommands, addChatOptions, checkChatOptions } from "./gamma/commands.js";
+import { registerAccountCommands, cmdApproveLoginCode, cmdHotkeyLogin, revokeAllSessions, type HotkeyLoginOptions } from "./gamma/account-commands.js";
+import { apiKeyOnlyMessage, resolveCredential } from "./gamma/credential.js";
 import { addProfileOption, installProfileHook, registerProfileCommands, selectedProfile } from "./profiles.js";
 
 type OutputFormat = "json" | "text" | "markdown" | "raw";
@@ -165,11 +167,15 @@ interface InitOptions extends CommonOptions {
   json?: boolean;
 }
 
-interface LoginOptions extends CommonOptions {
+interface LoginOptions extends CommonOptions, HotkeyLoginOptions {
   paste?: boolean;
   stdin?: boolean;
   /** Approve key access too (device intent "keys"). */
   keys?: boolean;
+  /** A browser login code to approve with the current login. */
+  approve?: string;
+  yes?: boolean;
+  expires?: string;
 }
 
 function outputOption(): Option {
@@ -269,6 +275,10 @@ function formatToolResult(result: unknown, format: OutputFormat): string {
 async function getClient(): Promise<Client> {
   const { key, source } = await resolveApiKey();
   if (!key) {
+    if ((await readStoredAuth().catch(() => undefined))?.hotkey) {
+      process.stderr.write(`error: ${apiKeyOnlyMessage("This command")}\n`);
+      process.exit(1);
+    }
     process.stderr.write(`error: ${NO_KEY_MESSAGE}  Human-owned keys are also available at ${newKeyURL()}.\n`);
     process.exit(1);
   }
@@ -314,6 +324,25 @@ async function callAndPrint(
   } finally {
     await client.close();
   }
+}
+
+/**
+ * One memory tool call with whichever login is saved: the API host's MCP
+ * server for an API key, or the Router's btauth/1-signed MCP surface for a
+ * hotkey login. Output is formatted the same way for both.
+ */
+async function callUnified(name: string, args: Record<string, unknown>, format: OutputFormat): Promise<void> {
+  const credential = await resolveCredential();
+  if (credential.kind !== "hotkey") {
+    await callAndPrint(name, args, format);
+    return;
+  }
+  const { storedHotkeyClient } = await import("./gamma/credential.js");
+  const { callRouterTool } = await import("./gamma/client.js");
+  const client = await storedHotkeyClient(credential.stored);
+  const result = await callRouterTool(client, name, args);
+  // Same as callAndPrint's default: a tool error is printed, not thrown.
+  process.stdout.write(`${formatToolResult(result, format)}\n`);
 }
 
 /**
@@ -376,6 +405,16 @@ const withMcp: WithMcp = async (fn) => {
   }
 };
 
+interface ChatOptions extends CommonOptions {
+  model?: string;
+  session?: string;
+  newSession?: boolean;
+  stream?: boolean;
+  streamTimeout?: string;
+  idleTimeout?: string;
+  agent?: string;
+}
+
 interface AgentChatOptions extends CommonOptions {
   space?: string;
   agent?: string;
@@ -427,6 +466,25 @@ async function promptForKey(message: string): Promise<string> {
 
 async function cmdLogin(keyArg: string | undefined, options: LoginOptions): Promise<void> {
   parseOutputFormat(options.output); // validate but ignored: login is interactive
+
+  const hotkeyFlags = options.hotkey !== undefined || options.hotkeyFile !== undefined || options.hotkeyEnv === true;
+  const hotkeyOnly = options.bind !== undefined || options.coldkey !== undefined || options.coldkeyWallet !== undefined || options.coldkeySignature !== undefined || options.bindChallenge !== undefined || options.coldkeyCrypto !== undefined || options.acceptTerms || options.walletPath !== undefined || options.services !== undefined || options.receiver !== undefined || options.crypto !== undefined || options.allowUntrustedOrigin === true;
+  if (options.approve !== undefined) {
+    if (keyArg || hotkeyFlags || hotkeyOnly || options.paste || options.stdin || options.keys) {
+      throw new Error("--approve approves a browser code with the login you already have; drop the other login options");
+    }
+    await cmdApproveLoginCode(options.approve, { yes: options.yes, expires: options.expires, output: options.output });
+    return;
+  }
+  if (options.yes || options.expires !== undefined) throw new Error("--yes and --expires go with --approve");
+  if (hotkeyFlags) {
+    if (keyArg || options.paste || options.stdin || options.keys) {
+      throw new Error("a hotkey login takes no API key; drop the key, --paste, --stdin and --keys");
+    }
+    await cmdHotkeyLogin(options);
+    return;
+  }
+  if (hotkeyOnly) throw new Error("--bind, --coldkey, --coldkey-wallet, --coldkey-signature, --bind-challenge, --coldkey-crypto, --accept-terms, --wallet-path, --services, --receiver, --crypto and --allow-untrusted-origin go with --hotkey, --hotkey-file or --hotkey-env");
 
   let key = keyArg?.trim();
   let viaDevice = false;
@@ -555,8 +613,8 @@ async function cmdInit(graphs: string[], options: InitOptions): Promise<void> {
     }
     return;
   }
-  if (stored?.apiKey) {
-    throw new Error(`a Ditto API key is already saved at ${authFilePath()}; run 'heyditto logout' before creating an agent account`);
+  if (stored?.apiKey || stored?.hotkey) {
+    throw new Error(`a ${stored.hotkey ? "hotkey login" : "Ditto API key"} is already saved at ${authFilePath()}; run 'heyditto logout' before creating an agent account`);
   }
 
   const agentCaller = options.name?.trim() || options.agentCaller?.trim() || defaultAgentCaller();
@@ -647,13 +705,29 @@ async function cmdInit(graphs: string[], options: InitOptions): Promise<void> {
   process.stdout.write(`Claim later: ${signup.claimURL}\n`);
 }
 
-async function cmdLogout(options: CommonOptions): Promise<void> {
+async function cmdLogout(options: CommonOptions & { allSessions?: boolean }): Promise<void> {
   parseOutputFormat(options.output);
+  // Revoke first: if it fails the local login stays, so the user can retry.
+  // A 401 means the saved credential itself is no longer accepted, which a
+  // retry cannot fix, so the local login is removed anyway.
+  if (options.allSessions) {
+    try {
+      await revokeAllSessions();
+    } catch (error) {
+      // Only a refusal of the credential itself: a btauth/1 refusal such as
+      // stale_request or wrong_receiver is fixable and keeps the login.
+      const e = error as { status?: unknown; code?: unknown };
+      // Only a hotkey login reaches the server here (an API-key login revokes
+      // nothing), so the refusal must name itself; an uncoded 401 keeps it.
+      if (e.status !== 401 || (e.code !== "unauthorized" && e.code !== "hotkey_linked")) throw error;
+      process.stderr.write(`warning: browser sessions were not revoked: the saved login is no longer accepted (${error instanceof Error ? error.message : String(error)}). Revoke them from the app or another login.\n`);
+    }
+  }
   const removed = await clearStoredKey();
   if (removed) {
     process.stdout.write(`Removed ${authFilePath()}\n`);
   } else {
-    process.stdout.write(`No saved key found at ${authFilePath()}\n`);
+    process.stdout.write(`No saved login found at ${authFilePath()}\n`);
   }
   if (process.env.DITTO_API_KEY) {
     process.stderr.write(`note: DITTO_API_KEY is still set in your environment and will continue to be used.\n`);
@@ -662,6 +736,7 @@ async function cmdLogout(options: CommonOptions): Promise<void> {
 
 async function cmdSave(content: string[], options: SaveOptions): Promise<void> {
   const format = parseOutputFormat(options.output);
+  if ((await resolveCredential()).kind === "hotkey") throw new Error(apiKeyOnlyMessage("`heyditto save`"));
   const args: Record<string, unknown> = {
     content: content.join(" "),
     source: options.source ?? "cli",
@@ -683,7 +758,7 @@ async function cmdSearch(queries: string[], options: SearchOptions): Promise<voi
   if (options.until) args.until = options.until;
   if (options.timezone) args.timezone = options.timezone;
   if (options.filter) args.filter = parseJSONOption(options.filter, "--filter");
-  await callAndPrint("search_memories", args, format);
+  await callUnified("search_memories", args, format);
 }
 
 async function cmdAggregate(groupBy: string, options: AggregateOptions): Promise<void> {
@@ -703,7 +778,7 @@ async function cmdAggregate(groupBy: string, options: AggregateOptions): Promise
 async function cmdFetch(ids: string[], options: FetchOptions): Promise<void> {
   const format = parseOutputFormat(options.output);
   const memoryFormat = parseMemoryFormat(options.memoryFormat);
-  await callAndPrint("fetch_memories", { ids, format: memoryFormat }, format);
+  await callUnified("fetch_memories", { ids, format: memoryFormat }, format);
 }
 
 async function cmdList(options: ListOptions): Promise<void> {
@@ -857,6 +932,8 @@ interface StatusReport {
   version: string;
   endpoint: string;
   apiKey: { present: boolean; source: ApiKeySource };
+  hotkey?: { address: string; source: string };
+  hotkeyError?: string;
   agent?: {
     enabled: boolean;
     accountID?: string;
@@ -884,6 +961,17 @@ async function cmdStatus(options: CommonOptions): Promise<void> {
     apiKey: { present: !!key, source },
   };
   if (session) report.session = { id: session.id, name: session.name, source: session.source };
+  // A saved hotkey login is a login too: search, fetch and chat sign with it.
+  // Reported only if the saved reference still loads to that address.
+  if (!key && stored?.hotkey?.address) {
+    try {
+      const { loadStoredHotkey } = await import("./gamma/credential.js");
+      await loadStoredHotkey(stored.hotkey, false);
+      report.hotkey = { address: stored.hotkey.address, source: stored.hotkey.source };
+    } catch (err) {
+      report.hotkeyError = err instanceof Error ? err.message : String(err);
+    }
+  }
   const profile = await selectedProfile();
   if (profile.profile.endpoint) report.defaultEndpoint = profile.profile.endpoint;
   if (!profile.implicit || profile.source !== "active") {
@@ -920,7 +1008,7 @@ async function cmdStatus(options: CommonOptions): Promise<void> {
       report.connect = { ok: false, error: err instanceof Error ? err.message : String(err) };
       process.exitCode = 1;
     }
-  } else {
+  } else if (!report.hotkey) {
     process.exitCode = 1;
   }
 
@@ -934,7 +1022,11 @@ async function cmdStatus(options: CommonOptions): Promise<void> {
     `endpoint:  ${report.endpoint}`,
     `api key:   ${report.apiKey.present ? "set" : "MISSING"}  (source: ${report.apiKey.source})`,
   ];
-  if (!report.apiKey.present) {
+  if (report.hotkeyError) {
+    lines.push(`hotkey:    saved login no longer loads (${report.hotkeyError}); run 'heyditto login --hotkey' again`);
+  } else if (report.hotkey) {
+    lines.push(`hotkey:    ${report.hotkey.address}  (source: ${report.hotkey.source}; search, fetch, chat and terms sign with it; API-key commands need 'heyditto login')`);
+  } else if (!report.apiKey.present) {
     lines.push(``, `Run 'heyditto login' to sign in through your browser, 'heyditto init --json' for no-human agent setup, or get a key at ${newKeyURL()} and run 'heyditto login <key>'.`);
   } else if (report.tools) {
     lines.push(`tools:     ${report.tools.join(", ")}`);
@@ -1392,6 +1484,25 @@ your own workspace or an app workspace.`,
     .option("--paste", "open the key creation page and paste a key instead of the device flow")
     .option("--stdin", "read the API key from stdin")
     .option("--keys", "also let this sign-in manage your provider keys ('heyditto keys')")
+    .option("--hotkey <wallet/hotkey>", "log in with a Bittensor hotkey from a btcli wallet (saves the wallet reference, never the key)")
+    .option("--hotkey-file <path>", "log in with an unencrypted btcli hotkey file")
+    .option("--hotkey-env", "log in with the hotkey in DITTO_HOTKEY_MNEMONIC or DITTO_HOTKEY_SEED (read again on every command)")
+    .option("--wallet-path <dir>", "btcli wallets directory for --hotkey (default: BT_WALLET_PATH or ~/.bittensor/wallets)")
+    .addOption(new Option("--crypto <scheme>", "key scheme for --hotkey-env").choices(["sr25519", "ed25519"]))
+    .option("--bind", "bind the hotkey to its coldkey's Ditto account, without asking; the coldkey signs a one-time challenge (another coldkey than the on-chain owner needs --coldkey)")
+    .option("--no-bind", "keep the hotkey as its own account, without asking")
+    .option("--coldkey <ss58>", "with --bind: the coldkey to bind to, when Ditto cannot find it")
+    .option("--coldkey-wallet <name>", "with --bind: sign the challenge here with this btcli wallet's coldkey file (password typed at the terminal, or DITTO_COLDKEY_PASSWORD; never saved)")
+    .option("--coldkey-signature <hex>", "with --bind and --bind-challenge: the coldkey's signature over a challenge an earlier run printed (btcli wallet sign output)")
+    .option("--bind-challenge <id>", "with --coldkey-signature: the challenge id that signature is for")
+    .addOption(new Option("--coldkey-crypto <scheme>", "with --coldkey-signature: the coldkey's key scheme (default sr25519)").choices(["sr25519", "ed25519"]))
+    .option("--accept-terms", "accept Ditto's terms without the I agree prompt (recorded as a flag acceptance)")
+    .addOption(new Option("--services <url>", "services document URL for a hotkey login").hideHelp())
+    .addOption(new Option("--receiver <ss58>", "publisher hotkey to sign for (hotkey login)").hideHelp())
+    .addOption(new Option("--allow-untrusted-origin", "with --services: sign for an API host outside heyditto.ai that you run (saved with this login)").hideHelp())
+    .option("--approve <code>", "approve a browser sign-in code (ABCD-EFGH) with the hotkey login you already have; asks at a terminal")
+    .option("--yes", "with --approve: skip the confirmation")
+    .option("--expires <duration>", "with --approve: how long that browser stays signed in (e.g. 24h, max 7d)")
     .addOption(hiddenOutputOption())
     .action(cmdLogin);
 
@@ -1417,6 +1528,44 @@ your own workspace or an app workspace.`,
   registerWorkflowCommands(program, addExamples, outputOption,
     (name, args, output, render) => callToolRendered(name, args, parseOutputFormat(output), render));
   registerGammaCommands(program, addExamples);
+  registerAccountCommands(program, addExamples);
+
+  addExamples(
+    addChatOptions(program
+      .command("chat")
+      .description("send one prompt and print the answer (hotkey login: Ditto Router, billed to the hotkey's account; API-key login: your Main Agent)")
+      .argument("<prompt...>", "the prompt"))
+      .option("--agent <id>", "API-key login: agent to ask (default: main)")
+      .addOption(outputOption())
+      .action(async (parts: string[], options: ChatOptions) => {
+        const prompt = parts.join(" ");
+        const credential = await resolveCredential();
+        if (credential.kind === "hotkey") {
+          if (options.agent) throw new Error("--agent applies to an API-key login; a hotkey chat goes to Ditto Router");
+          const hotkeyOutput = options.output === "json" ? "json" : options.output === undefined || options.output === "text" || options.output === "markdown" ? "text" : undefined;
+          if (!hotkeyOutput) throw new Error("--output for a hotkey chat is text or json");
+          const o = { ...options, output: hotkeyOutput };
+          const limits = await checkChatOptions(prompt, o);
+          const { storedHotkeyClient } = await import("./gamma/credential.js");
+          const { runChat } = await import("./gamma/commands.js");
+          await runChat(await storedHotkeyClient(credential.stored), prompt, o, limits);
+          return;
+        }
+        if (credential.kind === "none") {
+          throw new Error("not logged in. Run `heyditto login --hotkey <wallet>/<hotkey>` to chat with a Bittensor hotkey, or `heyditto login` to ask your Main Agent.");
+        }
+        if (options.model || options.session || options.newSession || options.stream === false || options.streamTimeout || options.idleTimeout) {
+          throw new Error("--model, --session, --new-session, --no-stream and the timeouts apply to a hotkey login; with an API key, chat asks your Main Agent (see heyditto agents send)");
+        }
+        if (!prompt.trim()) throw new Error("the prompt is empty");
+        const args: Record<string, unknown> = { message: prompt };
+        if (options.agent) args.agent = options.agent;
+        await callToolRendered<AgentMessageResult>("send_message_to_agent", args, parseOutputFormat(options.output), printAgentMessage);
+      }),
+    `  heyditto chat "what did I decide about the launch?"
+  heyditto chat --new-session "start a fresh thread"      # hotkey login
+  heyditto chat --model openai/gpt-6-luna --no-stream "hi"   # hotkey login`,
+  );
 
   addExamples(
     program
@@ -1564,7 +1713,8 @@ your own workspace or an app workspace.`,
 
   program
     .command("logout")
-    .description("delete the saved API key")
+    .description("delete the saved login (API key or hotkey)")
+    .option("--all-sessions", "first revoke every browser session made by login links and approved codes")
     .addOption(hiddenOutputOption())
     .action(cmdLogout);
 

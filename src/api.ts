@@ -45,7 +45,8 @@ export const NO_KEY_MESSAGE =
   "no Ditto API key configured.\n\n" +
   "  Run: heyditto login                 (opens your browser)\n" +
   "  Or:  heyditto login <key>           (save an existing key)\n" +
-  "  Or:  heyditto init --json           (create a claimable agent account, no browser)\n";
+  "  Or:  heyditto init --json           (create a claimable agent account, no browser)\n" +
+  "  Or:  heyditto login --hotkey <wallet>/<hotkey>   (a Bittensor hotkey; search, fetch and chat)\n";
 
 async function requireKey(): Promise<string> {
   const { key } = await resolveApiKey();
