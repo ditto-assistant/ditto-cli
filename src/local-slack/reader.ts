@@ -481,7 +481,10 @@ function readLevelDbWal(buf: Buffer, emitEntry: LevelDbEmit): void {
       const length = buf.readUInt16LE(pos + 4);
       const fragType = buf[pos + 6]!;
       pos += 7;
-      if (fragType === 0 || pos + length > blockEnd) break;
+      if (fragType === 0 || fragType > 4 || pos + length > blockEnd) {
+        pending = [];
+        break;
+      }
       const slice = buf.subarray(pos, pos + length);
       pos += length;
       if (fragType === 1) {
@@ -615,11 +618,14 @@ function readSlackIndexedDbManifest(leveldbDir: string) {
     latest.set(composite, { seq, type, parsed, value: Buffer.from(value) });
   };
 
-  // Process newest files first so bounded scans always include recent WAL/SST writes.
+  // Process newest LevelDB file numbers first (numeric order so 1000000.ldb > 999999.ldb).
+  const parseFileNum = (name: string) => {
+    const m = /^(\d+)\.(?:ldb|sst|log)$/.exec(name);
+    return m ? Number.parseInt(m[1]!, 10) : -1;
+  };
   const candidates = names
     .filter((n) => n.endsWith(".ldb") || n.endsWith(".sst") || n.endsWith(".log"))
-    .sort()
-    .reverse();
+    .sort((a, b) => parseFileNum(b) - parseFileNum(a) || b.localeCompare(a));
 
   let filesRead = 0;
   let bytesRead = 0;
@@ -1729,15 +1735,23 @@ export class LocalSlackReader {
     };
   }
 
+  private assertReadable(snap: { probe: ProbeResult; permissionDenied: boolean }): void {
+    if (snap.permissionDenied || snap.probe.state === "unsupported_platform") {
+      throw new Error(snap.probe.detail);
+    }
+  }
+
   listWorkspaces(): LocalSlackWorkspaceSummary[] {
     const status = this.status();
-    if (status.permissionDenied) throw new Error(status.detail);
+    if (status.permissionDenied || status.reason === "unsupported_platform") {
+      throw new Error(status.detail);
+    }
     return status.workspaces;
   }
 
   listChannels(options: { workspace?: string; query?: string; limit?: number } = {}): LocalSlackConversation[] {
     const snap = this.loadSnapshot();
-    if (snap.permissionDenied) throw new Error(snap.probe.detail);
+    this.assertReadable(snap);
     const targetWorkspaces = this.resolveWorkspaces(snap, options.workspace);
     const q = options.query?.trim().toLowerCase() ?? "";
     const safeLimit = Math.max(1, Math.min(500, Math.trunc(options.limit ?? 100) || 100));
@@ -1763,8 +1777,14 @@ export class LocalSlackReader {
     options: { workspace?: string; limit?: number; before?: string } = {},
   ): LocalSlackMessage[] {
     if (!channelId?.trim()) throw new Error("Choose a Slack channel or DM id.");
+    const before = options.before?.trim();
+    if (before && !SLACK_TS_PATTERN.test(before)) {
+      throw new Error(
+        `Invalid --before timestamp "${options.before}". Expected a Slack message timestamp such as 1760000010.000100.`,
+      );
+    }
     const snap = this.loadSnapshot();
-    if (snap.permissionDenied) throw new Error(snap.probe.detail);
+    this.assertReadable(snap);
     const targetWorkspaces = this.resolveWorkspaces(snap, options.workspace);
     const safeLimit = Math.max(1, Math.min(200, Math.trunc(options.limit ?? 80) || 80));
 
@@ -1777,7 +1797,7 @@ export class LocalSlackReader {
     }
     if (!list) return [];
 
-    const filtered = options.before ? list.filter((msg) => compareSlackTsAsc(msg.id, options.before!) < 0) : list;
+    const filtered = before ? list.filter((msg) => compareSlackTsAsc(msg.id, before) < 0) : list;
     const start = Math.max(0, filtered.length - safeLimit);
     const page = filtered.slice(start);
     if (page.length > 0 && start > 0) {
@@ -1793,7 +1813,7 @@ export class LocalSlackReader {
     const q = query?.trim() ?? "";
     if (!q) return [];
     const snap = this.loadSnapshot();
-    if (snap.permissionDenied) throw new Error(snap.probe.detail);
+    this.assertReadable(snap);
     const targetWorkspaces = this.resolveWorkspaces(snap, options.workspace);
     const channelFilter = options.channelId?.trim() ?? "";
     const safeLimit = Math.max(1, Math.min(100, Math.trunc(options.limit ?? 30) || 30));
@@ -1827,7 +1847,7 @@ export class LocalSlackReader {
 
   listFiles(options: { workspace?: string; channelId?: string; downloadedOnly?: boolean; limit?: number } = {}): LocalSlackFile[] {
     const snap = this.loadSnapshot();
-    if (snap.permissionDenied) throw new Error(snap.probe.detail);
+    this.assertReadable(snap);
     const targetWorkspaces = this.resolveWorkspaces(snap, options.workspace);
     const channelFilter = options.channelId?.trim() ?? "";
     const downloadedOnly = Boolean(options.downloadedOnly);

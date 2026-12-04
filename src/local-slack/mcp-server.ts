@@ -38,7 +38,7 @@ export function createLocalSlackMcpServer(options: LocalSlackReaderOptions = {})
       if (listKey) {
         const items = record[listKey] as unknown[];
         let lo = 0;
-        let hi = items.length;
+        let hi = Math.max(0, items.length - 1);
         let best = "";
         while (lo <= hi) {
           const mid = Math.floor((lo + hi) / 2);
@@ -46,7 +46,7 @@ export function createLocalSlackMcpServer(options: LocalSlackReaderOptions = {})
             {
               ...record,
               [listKey]: items.slice(0, mid),
-              truncated: true,
+              truncated: mid < items.length,
               totalCount: items.length,
               returnedCount: mid,
             },

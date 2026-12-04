@@ -399,4 +399,17 @@ test("local-slack parser hardens Snappy bounds, multi-byte IDB keys, newest snap
     { env },
   );
   assert.match(textSearch, /\[group:/);
+
+  // 6. Malformed --before timestamp must fail instead of returning empty list.
+  await assert.rejects(
+    execFileAsync(
+      process.execPath,
+      [CLI_ENTRY, "local-slack", "messages", "G0GRP00001", "--before", "yesterday", "--data-dir", slackDir],
+      { env },
+    ),
+  );
+
+  // 7. Unsupported platform must throw in listWorkspaces() rather than returning empty array.
+  const linuxReader = new LocalSlackReader({ platform: "linux", homeDir: emptyHome });
+  assert.throws(() => linuxReader.listWorkspaces(), /supported on macOS/i);
 });
