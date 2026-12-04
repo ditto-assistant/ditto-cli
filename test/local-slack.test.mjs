@@ -73,6 +73,28 @@ function buildBlobEntryValue(blobNumber) {
   ]);
 }
 
+const TEST_CRC32C_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let i = 0; i < 256; i += 1) {
+    let c = i;
+    for (let k = 0; k < 8; k += 1) {
+      c = (c & 1) !== 0 ? 0x82f63b78 ^ (c >>> 1) : c >>> 1;
+    }
+    table[i] = c >>> 0;
+  }
+  return table;
+})();
+
+function levelDbMaskedCrc32c(fragType, payload) {
+  let crc = 0xffffffff;
+  crc = TEST_CRC32C_TABLE[(crc ^ fragType) & 0xff] ^ (crc >>> 8);
+  for (let i = 0; i < payload.length; i += 1) {
+    crc = TEST_CRC32C_TABLE[(crc ^ payload[i]) & 0xff] ^ (crc >>> 8);
+  }
+  crc = (crc ^ 0xffffffff) >>> 0;
+  return ((((crc >>> 15) | (crc << 17)) >>> 0) + 0xa282ead8) >>> 0;
+}
+
 function buildLevelDbWal(entries) {
   const parts = [];
   const hdr = Buffer.alloc(12);
@@ -91,6 +113,7 @@ function buildLevelDbWal(entries) {
   }
   const batch = Buffer.concat(parts);
   const recHdr = Buffer.alloc(7);
+  recHdr.writeUInt32LE(levelDbMaskedCrc32c(1, batch), 0);
   recHdr.writeUInt16LE(batch.length, 4);
   recHdr[6] = 1;
   return Buffer.concat([recHdr, batch]);
@@ -412,4 +435,20 @@ test("local-slack parser hardens Snappy bounds, multi-byte IDB keys, newest snap
   // 7. Unsupported platform must throw in listWorkspaces() rather than returning empty array.
   const linuxReader = new LocalSlackReader({ platform: "linux", homeDir: emptyHome });
   assert.throws(() => linuxReader.listWorkspaces(), /supported on macOS/i);
+
+  // 8. Corrupted WAL CRC32C record must be rejected so its entries are not adopted.
+  const badCrcRoot = fs.mkdtempSync(path.join(os.tmpdir(), "heyditto-local-slack-badcrc-"));
+  t.after(() => fs.rmSync(badCrcRoot, { recursive: true, force: true }));
+  const { slackDir: badSlackDir } = createFixture(badCrcRoot);
+  const walPath = path.join(badSlackDir, "IndexedDB", "https_app.slack.com_0.indexeddb.leveldb", "000001.log");
+  const badWal = Buffer.from(fs.readFileSync(walPath));
+  badWal[0] ^= 0xff; // corrupt CRC32C
+  fs.writeFileSync(walPath, badWal);
+  // Remove blobs outside manifest fallback so we verify WAL itself rejected the corrupted record.
+  fs.rmSync(path.join(badSlackDir, "IndexedDB", "https_app.slack.com_0.indexeddb.blob"), {
+    recursive: true,
+    force: true,
+  });
+  const badReader = new LocalSlackReader({ dataDir: badSlackDir });
+  assert.equal(badReader.status().connected, false);
 });

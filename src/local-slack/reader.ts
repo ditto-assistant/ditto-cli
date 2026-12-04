@@ -442,6 +442,28 @@ function parseBlobEntryValue(valBuf: Buffer): { blobNumber: number } | null {
 
 type LevelDbEmit = (entry: { seq: number; type: number; key: Buffer; value: Buffer }) => void;
 
+const CRC32C_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let i = 0; i < 256; i += 1) {
+    let c = i;
+    for (let k = 0; k < 8; k += 1) {
+      c = (c & 1) !== 0 ? 0x82f63b78 ^ (c >>> 1) : c >>> 1;
+    }
+    table[i] = c >>> 0;
+  }
+  return table;
+})();
+
+function levelDbMaskedCrc32c(fragType: number, payload: Buffer): number {
+  let crc = 0xffffffff;
+  crc = CRC32C_TABLE[(crc ^ fragType) & 0xff]! ^ (crc >>> 8);
+  for (let i = 0; i < payload.length; i += 1) {
+    crc = CRC32C_TABLE[(crc ^ payload[i]!) & 0xff]! ^ (crc >>> 8);
+  }
+  crc = (crc ^ 0xffffffff) >>> 0;
+  return ((((crc >>> 15) | (crc << 17)) >>> 0) + 0xa282ead8) >>> 0;
+}
+
 function readLevelDbWal(buf: Buffer, emitEntry: LevelDbEmit): void {
   const BLOCK_SIZE = 32768;
   let blockStart = 0;
@@ -478,6 +500,7 @@ function readLevelDbWal(buf: Buffer, emitEntry: LevelDbEmit): void {
     const blockEnd = Math.min(blockStart + BLOCK_SIZE, buf.length);
     let pos = blockStart;
     while (pos + 7 <= blockEnd) {
+      const storedCrc = buf.readUInt32LE(pos);
       const length = buf.readUInt16LE(pos + 4);
       const fragType = buf[pos + 6]!;
       pos += 7;
@@ -487,6 +510,10 @@ function readLevelDbWal(buf: Buffer, emitEntry: LevelDbEmit): void {
       }
       const slice = buf.subarray(pos, pos + length);
       pos += length;
+      if (levelDbMaskedCrc32c(fragType, slice) !== storedCrc) {
+        pending = [];
+        continue;
+      }
       if (fragType === 1) {
         pending = [];
         processRecord(slice);
