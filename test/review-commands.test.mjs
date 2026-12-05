@@ -37,7 +37,7 @@ const FINDING_EARLIER = { ...FINDING_OPEN, id: "f_earlier", title: "Raised on th
 const EARLIER_DETAIL = { run: ORUN, result: { findings: [FINDING_EARLIER] }, repository: DETAIL.repository };
 const FINDING_BASE = `/api/v5/review/runs/${FRUN.id}/findings/${FINDING_OPEN.id}`;
 
-function startStub({ statuses = ["completed"], refusal, detailDelay = 0, skipEcho = "saved" } = {}) {
+function startStub({ statuses = ["completed"], refusal, detailDelay = 0, skipEcho = "saved", keepMode = false } = {}) {
   let detailReads = 0;
   const calls = [];
   const server = http.createServer((req, res) => {
@@ -53,6 +53,7 @@ function startStub({ statuses = ["completed"], refusal, detailDelay = 0, skipEch
         const saved = { ...REPO, ...JSON.parse(body), revision: 8 };
         if (skipEcho === "null") saved.skipRules = null;
         if (skipEcho === "omitted") delete saved.skipRules;
+        if (keepMode) saved.mode = REPO.mode;
         return json(200, saved);
       }
       const query = `?company=${COMPANY.id}`;
@@ -435,6 +436,20 @@ test("review set --mode turns autofix on and off, keeping every other setting", 
     assert.notEqual(bad.status, 0);
     assert.match(bad.stderr, /--mode.*(suggest|autofix)/);
     assert.equal(stub.calls.filter((c) => c.method === "PUT").length, 2, "an invalid mode sends nothing");
+  } finally {
+    stub.close();
+  }
+});
+
+test("review set --mode fails, in text and JSON, when the backend does not save the mode", async () => {
+  const stub = await startStub({ keepMode: true });
+  try {
+    for (const extra of [[], ["--output", "json"]]) {
+      const out = await run(stub.base, ["review", "set", "ditto-assistant/console", "--mode", "autofix", "--org", "omni-aura", ...extra]);
+      assert.notEqual(out.status, 0, out.stdout);
+      assert.match(out.stderr, /Mode was not saved \(the backend kept suggest\)/);
+      assert.equal(out.stdout, "", "nothing is reported as saved");
+    }
   } finally {
     stub.close();
   }

@@ -786,6 +786,9 @@ export async function cmdReviewSet(fullName: string, options: SetOptions): Promi
       throw new Error("Skip rules were not saved by this backend. Update the backend and retry.");
     }
   }
+  if ("mode" in changes && saved.mode !== changes.mode) {
+    throw new Error(`Mode was not saved (the backend kept ${saved.mode}). Update the backend and retry.`);
+  }
   if (isJSON(options)) return writeJSON(saved);
   const after = { ...repo, ...changes } as ReviewRepository;
   const lines = [`Saved ${repo.fullName}:`];
@@ -794,7 +797,6 @@ export async function cmdReviewSet(fullName: string, options: SetOptions): Promi
   if ("budgetCents" in changes) lines.push(`  budget/run  ${money(repo.budgetCents)} → ${money(after.budgetCents)}`);
   if ("enabled" in changes) lines.push(`  enabled     ${repo.enabled ? "on" : "off"} → ${after.enabled ? "on" : "off"}`);
   if ("mode" in changes) {
-    if (saved.mode !== changes.mode) throw new Error(`Mode was not saved (the backend kept ${saved.mode}). Update the backend and retry.`);
     lines.push(`  mode        ${repo.mode} → ${saved.mode}${saved.mode === "suggest" ? " (comments only; Ditto pushes no fix commits)" : " (Ditto may push fix commits to pull requests)"}`);
   }
   if ("fastMode" in changes) {
