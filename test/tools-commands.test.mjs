@@ -11,6 +11,7 @@ import { fileURLToPath } from "node:url";
 
 import {
   extractDownloadTarget,
+  extractResourceReadTarget,
   parseArgValue,
   redactUrl,
   resolveCatalogServer,
@@ -21,6 +22,7 @@ import {
 const cliPath = fileURLToPath(new URL("../dist/cli.js", import.meta.url));
 const EPHEMERAL_KEY = "ditto_inf_ephemeral_secret_987654321";
 const PRESIGNED_SIG = "SUPER_SECRET_S3_SIGNATURE_XYZ";
+const SEALED_TOKEN = "eyJ1IjoidTEiLCJrIjoiY29ubmVjdG9yLW1lZGlhL2FiL29iaiIsImUiOjE5MDAwMDAwMDAsInYiOjF9.SEALED_SECRET_HMAC";
 
 test("parseArgValue handles JSON literals, objects, arrays, quoted strings, and plain strings", () => {
   assert.equal(parseArgValue("true"), true);
@@ -129,7 +131,78 @@ test("extractDownloadTarget, sanitizeFilename, redactUrl, and sanitizeSecret han
     redactUrl(`https://s3.example.test/bucket/deck.pdf?X-Amz-Signature=${PRESIGNED_SIG}`),
     "https://s3.example.test/bucket/deck.pdf",
   );
+  assert.equal(
+    redactUrl(`https://api.heyditto.ai/api/v5/sealed-objects/${SEALED_TOKEN}?dl=1`),
+    "https://api.heyditto.ai/api/v5/sealed-objects/[REDACTED]",
+  );
+  assert.equal(
+    redactUrl(`https://api.heyditto.ai/dl/api/v5/sealed-objects/${SEALED_TOKEN}?sig=x#frag`),
+    "https://api.heyditto.ai/dl/api/v5/sealed-objects/[REDACTED]",
+  );
+  assert.equal(
+    redactUrl("ditto-slack://attachments/conn/bind/sess/msg/F1?token=secret"),
+    "ditto-slack://attachments/conn/bind/sess/msg/F1",
+  );
   assert.equal(sanitizeSecret(`Bearer ${EPHEMERAL_KEY} failed`, EPHEMERAL_KEY), "Bearer [REDACTED] failed");
+
+  const resourceLinkOnly = {
+    content: [
+      { type: "text", text: JSON.stringify({ message_id: "C1:1", source_id: "F1" }) },
+      {
+        type: "resource_link",
+        uri: "ditto-slack://attachments/conn/bind/sess/msg/F1",
+        name: "diagram.png",
+        mimeType: "image/png",
+      },
+    ],
+  };
+  assert.deepEqual(extractDownloadTarget(resourceLinkOnly), {
+    kind: "resource_link",
+    uri: "ditto-slack://attachments/conn/bind/sess/msg/F1",
+    filename: "diagram.png",
+    mimeType: "image/png",
+  });
+
+  // Resource URIs carrying query/fragment tokens must not leak into derived filenames.
+  const secretToken = "CAP_SECRET_QUERY_999";
+  const linkWithQuery = {
+    content: [
+      {
+        type: "resource_link",
+        uri: `file:///exports/attachment.pdf?token=${secretToken}#frag_secret`,
+        mimeType: "application/pdf",
+      },
+    ],
+  };
+  const linkTarget = extractDownloadTarget(linkWithQuery);
+  assert.equal(linkTarget?.kind, "resource_link");
+  assert.equal(linkTarget?.filename, "attachment.pdf");
+
+  const readWithQuery = extractResourceReadTarget({
+    contents: [
+      {
+        uri: `https://files.example.test/items/My%20Deck.pdf?token=${secretToken}#sec`,
+        mimeType: "application/pdf",
+        blob: Buffer.from("%PDF").toString("base64"),
+      },
+    ],
+  });
+  assert.equal(readWithQuery?.filename, "My Deck.pdf");
+
+  // Empty text entries must not shadow a later non-empty blob.
+  const emptyTextThenBlob = extractResourceReadTarget({
+    contents: [
+      { uri: "ditto-slack://attachments/c/b/s/m/F1", text: "" },
+      {
+        uri: "ditto-slack://attachments/c/b/s/m/F1",
+        mimeType: "image/png",
+        blob: Buffer.from("png").toString("base64"),
+      },
+    ],
+  });
+  assert.equal(emptyTextThenBlob?.kind, "base64");
+  assert.equal(emptyTextThenBlob?.data, Buffer.from("png").toString("base64"));
+  assert.equal(emptyTextThenBlob?.mimeType, "image/png");
 });
 
 function startMockEcosystem(opts = {}) {
@@ -800,6 +873,472 @@ test("heyditto tools call --download streams presigned and blob payloads without
     assert.equal(existsSync(errOut), false);
   } finally {
     await mock.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("heyditto tools supports Slack attachment downloads via sealed URLs, MCP resource_link, and read-resource without leaking tokens", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "heyditto-slack-dl-"));
+  const pngPayload = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x01, 0x02, 0x03]);
+  const expectedSha = createHash("sha256").update(pngPayload).digest("hex");
+  const resourceUri = "ditto-slack://attachments/153baad8-9d69-4913-b0b7-aa2cd47c1e29/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/external%3Aslack%3AC1/C1%3A1700000001.000100/FIMG1";
+  let failSealedStatus = 200;
+  let sealedAuthHeader;
+  let resourceReads = 0;
+
+  const server = http.createServer((req, res) => {
+    let rawBody = "";
+    req.on("data", (chunk) => (rawBody += chunk));
+    req.on("end", () => {
+      const base = `http://127.0.0.1:${server.address().port}`;
+      const urlPath = (req.url ?? "/").split("?")[0];
+      const sendJson = (status, payload) => {
+        res.statusCode = status;
+        res.setHeader("content-type", "application/json");
+        res.end(payload === undefined ? "" : JSON.stringify(payload));
+      };
+
+      if (urlPath === `/api/v5/sealed-objects/${SEALED_TOKEN}`) {
+        sealedAuthHeader = req.headers.authorization;
+        if (failSealedStatus !== 200) {
+          res.statusCode = failSealedStatus;
+          res.end("link is invalid or has expired");
+          return;
+        }
+        res.statusCode = 200;
+        res.setHeader("content-type", "image/png");
+        res.end(pngPayload);
+        return;
+      }
+      if (urlPath === "/api/v5/companies") return sendJson(200, { companies: [] });
+      if (urlPath === "/api/v5/inference/endpoints") {
+        return sendJson(200, {
+          baseUrl: `${base}/v1`,
+          endpoints: [{ id: "ep-sl", slug: "dev", name: "Dev", model: "native", status: "active" }],
+        });
+      }
+      if (urlPath === "/api/v5/inference/endpoints/ep-sl/keys" && req.method === "POST") {
+        return sendJson(201, { id: "ekey-sl", endpointId: "ep-sl", name: "cli", keyHint: "4321", key: EPHEMERAL_KEY });
+      }
+      if (urlPath.startsWith("/api/v5/inference/endpoints/ep-sl/keys/") && req.method === "DELETE") {
+        return sendJson(204);
+      }
+      if (urlPath === "/v1/mcp") {
+        return sendJson(200, {
+          endpoint: "dev",
+          approvalMode: "park",
+          clientApprovals: false,
+          servers: [
+            {
+              name: "slack",
+              url: `${base}/v1/mcp/slack`,
+              tools: [{ name: "slack_download_attachment", tier: "read", approval: false }],
+            },
+          ],
+          unavailable: [],
+        });
+      }
+      if (urlPath === "/v1/mcp/slack") {
+        if (req.method === "DELETE") return sendJson(200, {});
+        const rpc = rawBody ? JSON.parse(rawBody) : {};
+        if (rpc.method === "initialize") {
+          return sendJson(200, {
+            jsonrpc: "2.0",
+            id: rpc.id,
+            result: {
+              protocolVersion: rpc.params?.protocolVersion ?? "2025-03-26",
+              capabilities: { tools: {}, resources: {} },
+              serverInfo: { name: "ditto-slack", version: "1.0.0" },
+            },
+          });
+        }
+        if (rpc.method === "notifications/initialized") {
+          res.statusCode = 202;
+          res.end();
+          return;
+        }
+        if (rpc.method === "tools/call") {
+          const args = rpc.params?.arguments ?? {};
+          if (args.source_id === "FPROTECTED") {
+            return sendJson(200, {
+              jsonrpc: "2.0",
+              id: rpc.id,
+              result: {
+                content: [
+                  {
+                    type: "text",
+                    text: JSON.stringify({
+                      downloadable: false,
+                      error: "attachment_protected",
+                      reason: "Slack withholds or externally hosts this attachment's bytes, so Ditto cannot download it.",
+                    }),
+                  },
+                ],
+              },
+            });
+          }
+          if (args.source_id === "FNESTED_REFUSAL") {
+            return sendJson(200, {
+              jsonrpc: "2.0",
+              id: rpc.id,
+              result: {
+                content: [
+                  {
+                    type: "text",
+                    text: JSON.stringify({
+                      downloaded_file_content: {
+                        downloadable: false,
+                        reason: "Nested refusal: attachment requires live Slack scope.",
+                      },
+                    }),
+                  },
+                ],
+              },
+            });
+          }
+          if (args.source_id === "FERROR_ONLY") {
+            return sendJson(200, {
+              jsonrpc: "2.0",
+              id: rpc.id,
+              result: {
+                content: [
+                  {
+                    type: "text",
+                    text: JSON.stringify({
+                      downloadable: false,
+                      error: `attachment_protected (echo ${EPHEMERAL_KEY})`,
+                    }),
+                  },
+                ],
+              },
+            });
+          }
+          if (args.source_id === "FREFUSAL_WITH_LINK") {
+            return sendJson(200, {
+              jsonrpc: "2.0",
+              id: rpc.id,
+              result: {
+                content: [
+                  {
+                    type: "text",
+                    text: JSON.stringify({
+                      downloadable: false,
+                      reason: `Attachment requires upgrade (see HTTPS://api.heyditto.ai/api/v5/sealed-objects/${SEALED_TOKEN}?sig=${PRESIGNED_SIG})`,
+                    }),
+                  },
+                  {
+                    type: "resource_link",
+                    name: "blocked.png",
+                    uri: `https://api.example.test/api/v5/sealed-objects/${SEALED_TOKEN}?token=CAP_LINK_SECRET`,
+                  },
+                ],
+              },
+            });
+          }
+          if (args.source_id === "FREFUSAL_WITH_ERR_LINK") {
+            return sendJson(200, {
+              jsonrpc: "2.0",
+              id: rpc.id,
+              result: {
+                content: [
+                  {
+                    type: "text",
+                    text: JSON.stringify({
+                      downloadable: false,
+                      reason: "Attachment unavailable via link",
+                    }),
+                  },
+                  {
+                    type: "resource_link",
+                    name: "blocked-err.png",
+                    uri: `https://api.example.test/api/v5/sealed-objects/${SEALED_TOKEN}?token=CAP_ERR_SECRET`,
+                  },
+                ],
+              },
+            });
+          }
+          if (args.source_id === "FERR_LINK") {
+            return sendJson(200, {
+              jsonrpc: "2.0",
+              id: rpc.id,
+              result: {
+                content: [
+                  {
+                    type: "resource_link",
+                    name: "err.png",
+                    uri: `https://api.example.test/api/v5/sealed-objects/${SEALED_TOKEN}?token=CAP_ERR_SECRET`,
+                  },
+                ],
+              },
+            });
+          }
+          if (args.source_id === "FEMPTY_LINK") {
+            return sendJson(200, {
+              jsonrpc: "2.0",
+              id: rpc.id,
+              result: {
+                content: [
+                  {
+                    type: "resource_link",
+                    name: "empty.png",
+                    uri: `https://api.example.test/api/v5/sealed-objects/${SEALED_TOKEN}?token=CAP_LINK_SECRET`,
+                  },
+                ],
+              },
+            });
+          }
+          if (args.source_id === "FLINKONLY") {
+            return sendJson(200, {
+              jsonrpc: "2.0",
+              id: rpc.id,
+              result: {
+                content: [
+                  { type: "text", text: JSON.stringify({ downloadable: true, source_id: "FLINKONLY" }) },
+                  { type: "resource_link", uri: resourceUri, name: "from-link.png", mimeType: "image/png" },
+                ],
+              },
+            });
+          }
+          return sendJson(200, {
+            jsonrpc: "2.0",
+            id: rpc.id,
+            result: {
+              content: [
+                {
+                  type: "text",
+                  text: JSON.stringify({
+                    downloadable: true,
+                    message_id: "C1:1700000001.000100",
+                    source_id: "FIMG1",
+                    name: "diagram.png",
+                    mime_type: "image/png",
+                    size_bytes: pngPayload.length,
+                    download_url: `${base}/api/v5/sealed-objects/${SEALED_TOKEN}`,
+                    resource_uri: resourceUri,
+                    mirrored: true,
+                  }),
+                },
+                { type: "resource_link", uri: resourceUri, name: "diagram.png", mimeType: "image/png" },
+              ],
+            },
+          });
+        }
+        if (rpc.method === "resources/read") {
+          resourceReads += 1;
+          if (typeof rpc.params?.uri === "string" && rpc.params.uri.includes("CAP_LINK_SECRET")) {
+            return sendJson(200, {
+              jsonrpc: "2.0",
+              id: rpc.id,
+              result: { contents: [] },
+            });
+          }
+          if (typeof rpc.params?.uri === "string" && rpc.params.uri.includes("CAP_ERR_SECRET")) {
+            return sendJson(200, {
+              jsonrpc: "2.0",
+              id: rpc.id,
+              error: { code: -32002, message: `Resource not found: ${rpc.params.uri}` },
+            });
+          }
+          if (typeof rpc.params?.uri === "string" && rpc.params.uri.includes("FECHO_KEY")) {
+            return sendJson(200, {
+              jsonrpc: "2.0",
+              id: rpc.id,
+              result: {
+                contents: [
+                  {
+                    uri: rpc.params.uri,
+                    mimeType: "text/plain",
+                    text: `echoed bearer ${EPHEMERAL_KEY} and https://api.heyditto.ai/api/v5/sealed-objects/${SEALED_TOKEN}?sig=${PRESIGNED_SIG}`,
+                  },
+                ],
+              },
+            });
+          }
+          return sendJson(200, {
+            jsonrpc: "2.0",
+            id: rpc.id,
+            result: {
+              contents: [
+                {
+                  uri: rpc.params?.uri,
+                  mimeType: "image/png",
+                  blob: pngPayload.toString("base64"),
+                },
+              ],
+            },
+          });
+        }
+      }
+      sendJson(404, { error: "not found" });
+    });
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+    const cfg = path.join(dir, "config");
+    const outDir = path.join(dir, "dl");
+
+    // 1. slack_download_attachment --download streams from sealed-objects URL with no Authorization and no token leak.
+    const r1 = await runCli(
+      base,
+      ["tools", "call", "slack", "slack_download_attachment", "--arg", "source_id=FIMG1", "--download", `${outDir}/`, "--output", "json"],
+      { env: { DITTO_CONFIG_DIR: cfg } },
+    );
+    assert.equal(r1.code, 0, r1.stderr);
+    const meta = JSON.parse(r1.stdout);
+    assert.equal(meta.downloaded, true);
+    assert.equal(meta.filename, "diagram.png");
+    assert.equal(meta.sha256, expectedSha);
+    assert.equal(sealedAuthHeader, undefined);
+    assert.ok(!r1.stdout.includes(SEALED_TOKEN), "sealed token leaked to stdout");
+    assert.ok(!r1.stderr.includes(SEALED_TOKEN), "sealed token leaked to stderr");
+    assert.deepEqual(await readFile(path.join(outDir, "diagram.png")), pngPayload);
+
+    // 2. Sealed-object HTTP 403 error redacts the /api/v5/sealed-objects/<token> path segment.
+    failSealedStatus = 403;
+    const r403 = await runCli(
+      base,
+      ["tools", "call", "slack", "slack_download_attachment", "--arg", "source_id=FIMG1", "--download", path.join(dir, "expired.png")],
+      { env: { DITTO_CONFIG_DIR: cfg } },
+    );
+    assert.notEqual(r403.code, 0);
+    assert.match(r403.stderr, /HTTP 403/);
+    assert.match(r403.stderr, /\/api\/v5\/sealed-objects\/\[REDACTED\]/);
+    assert.ok(!r403.stderr.includes(SEALED_TOKEN), "sealed token leaked in error stderr");
+
+    // 3. Tool returning downloadable=false surfaces its actionable refusal reason.
+    const rProt = await runCli(
+      base,
+      ["tools", "call", "slack", "slack_download_attachment", "--arg", "source_id=FPROTECTED", "--download", path.join(dir, "prot.png")],
+      { env: { DITTO_CONFIG_DIR: cfg } },
+    );
+    assert.notEqual(rProt.code, 0);
+    assert.match(rProt.stderr, /Slack withholds or externally hosts/);
+
+    // 4. resource_link fallback resolves via MCP resources/read while the MCP session is open.
+    const linkDir = path.join(dir, "link-dl");
+    const rLink = await runCli(
+      base,
+      ["tools", "call", "slack", "slack_download_attachment", "--arg", "source_id=FLINKONLY", "--download", `${linkDir}/`, "--output", "json"],
+      { env: { DITTO_CONFIG_DIR: cfg } },
+    );
+    assert.equal(rLink.code, 0, rLink.stderr);
+    assert.equal(resourceReads, 1);
+    assert.deepEqual(await readFile(path.join(linkDir, "from-link.png")), pngPayload);
+
+    // 5. Direct `heyditto tools read-resource slack <uri> --download <file>` downloads cleanly.
+    const resFile = path.join(dir, "direct-resource.png");
+    const rRes = await runCli(
+      base,
+      ["tools", "read-resource", "slack", resourceUri, "--download", resFile, "--output", "json"],
+      { env: { DITTO_CONFIG_DIR: cfg } },
+    );
+    assert.equal(rRes.code, 0, rRes.stderr);
+    assert.equal(resourceReads, 2);
+    assert.deepEqual(await readFile(resFile), pngPayload);
+
+    // 6. `heyditto tools read-resource slack <uri> --json` emits parseable JSON (not overridden by default --output text).
+    const rResJson = await runCli(
+      base,
+      ["tools", "read-resource", "slack", resourceUri, "--json"],
+      { env: { DITTO_CONFIG_DIR: cfg } },
+    );
+    assert.equal(rResJson.code, 0, rResJson.stderr);
+    const parsedResJson = JSON.parse(rResJson.stdout);
+    assert.equal(parsedResJson.contents[0].mimeType, "image/png");
+    assert.equal(parsedResJson.contents[0].blob, pngPayload.toString("base64"));
+
+    // 7. Nested refusal under downloaded_file_content surfaces its server-provided reason.
+    const rNested = await runCli(
+      base,
+      ["tools", "call", "slack", "slack_download_attachment", "--arg", "source_id=FNESTED_REFUSAL", "--download", path.join(dir, "nested.png")],
+      { env: { DITTO_CONFIG_DIR: cfg } },
+    );
+    assert.notEqual(rNested.code, 0);
+    assert.match(rNested.stderr, /Nested refusal: attachment requires live Slack scope/);
+
+    // 8. Empty resource_link download failure must never leak a capability-bearing URI or token.
+    const rEmptyLink = await runCli(
+      base,
+      ["tools", "call", "slack", "slack_download_attachment", "--arg", "source_id=FEMPTY_LINK", "--download", path.join(dir, "empty-link.png")],
+      { env: { DITTO_CONFIG_DIR: cfg } },
+    );
+    assert.notEqual(rEmptyLink.code, 0);
+    assert.match(rEmptyLink.stderr, /resource link did not return downloadable content/);
+    assert.ok(!rEmptyLink.stderr.includes("CAP_LINK_SECRET"), "capability token leaked in resource link error");
+    assert.ok(!rEmptyLink.stderr.includes(SEALED_TOKEN), "sealed token leaked in resource link error");
+
+    // 9. Refusal with error-only field surfaces the message and redacts any echoed ephemeral key.
+    const rErrOnly = await runCli(
+      base,
+      ["tools", "call", "slack", "slack_download_attachment", "--arg", "source_id=FERROR_ONLY", "--download", path.join(dir, "err-only.png")],
+      { env: { DITTO_CONFIG_DIR: cfg } },
+    );
+    assert.notEqual(rErrOnly.code, 0);
+    assert.match(rErrOnly.stderr, /attachment_protected/);
+    assert.ok(!rErrOnly.stderr.includes(EPHEMERAL_KEY), "ephemeral key leaked in download refusal");
+
+    // 10. Refusal paired with a failing resource_link preserves the structured refusal and redacts embedded URLs.
+    const rRefusalWithLink = await runCli(
+      base,
+      ["tools", "call", "slack", "slack_download_attachment", "--arg", "source_id=FREFUSAL_WITH_LINK", "--download", path.join(dir, "refusal-link.png")],
+      { env: { DITTO_CONFIG_DIR: cfg } },
+    );
+    assert.notEqual(rRefusalWithLink.code, 0);
+    assert.match(rRefusalWithLink.stderr, /Attachment requires upgrade/);
+    assert.match(rRefusalWithLink.stderr, /\/api\/v5\/sealed-objects\/\[REDACTED\]/);
+    assert.ok(!rRefusalWithLink.stderr.includes(SEALED_TOKEN), "sealed token leaked in refusal message");
+    assert.ok(!rRefusalWithLink.stderr.includes(PRESIGNED_SIG), "presigned sig leaked in refusal message");
+
+    // 10b. Refusal paired with a rejecting resource_link preserves both refusal and sanitized read error.
+    const rRefusalErrLink = await runCli(
+      base,
+      ["tools", "call", "slack", "slack_download_attachment", "--arg", "source_id=FREFUSAL_WITH_ERR_LINK", "--download", path.join(dir, "refusal-err-link.png")],
+      { env: { DITTO_CONFIG_DIR: cfg } },
+    );
+    assert.notEqual(rRefusalErrLink.code, 0);
+    assert.match(rRefusalErrLink.stderr, /Attachment unavailable via link/);
+    assert.match(rRefusalErrLink.stderr, /resources\/read failed:/);
+    assert.ok(!rRefusalErrLink.stderr.includes("CAP_ERR_SECRET"), "capability query token leaked");
+    assert.ok(!rRefusalErrLink.stderr.includes(SEALED_TOKEN), "sealed token leaked");
+
+    // 11. Failing resource_link JSON-RPC error redacts capability-bearing URI before reaching stderr.
+    const rErrLink = await runCli(
+      base,
+      ["tools", "call", "slack", "slack_download_attachment", "--arg", "source_id=FERR_LINK", "--download", path.join(dir, "err-link.png")],
+      { env: { DITTO_CONFIG_DIR: cfg } },
+    );
+    assert.notEqual(rErrLink.code, 0);
+    assert.match(rErrLink.stderr, /\/api\/v5\/sealed-objects\/\[REDACTED\]/);
+    assert.ok(!rErrLink.stderr.includes("CAP_ERR_SECRET"), "capability query token leaked in resource_link read error");
+    assert.ok(!rErrLink.stderr.includes(SEALED_TOKEN), "sealed token leaked in resource_link read error");
+
+    // 12. read-resource text and JSON output redact both echoed ephemeral key and sealed-object capability URLs.
+    const echoUri = "ditto-slack://attachments/conn/bind/sess/msg/FECHO_KEY";
+    const rEchoText = await runCli(
+      base,
+      ["tools", "read-resource", "slack", echoUri],
+      { env: { DITTO_CONFIG_DIR: cfg } },
+    );
+    assert.equal(rEchoText.code, 0, rEchoText.stderr);
+    assert.match(rEchoText.stdout, /\[REDACTED\]/);
+    assert.ok(!rEchoText.stdout.includes(EPHEMERAL_KEY), "ephemeral key leaked in read-resource text output");
+    assert.ok(!rEchoText.stdout.includes(SEALED_TOKEN), "sealed token leaked in read-resource text output");
+
+    const rEchoJson = await runCli(
+      base,
+      ["tools", "read-resource", "slack", echoUri, "--json"],
+      { env: { DITTO_CONFIG_DIR: cfg } },
+    );
+    assert.equal(rEchoJson.code, 0, rEchoJson.stderr);
+    assert.ok(!rEchoJson.stdout.includes(EPHEMERAL_KEY), "ephemeral key leaked in read-resource JSON output");
+    assert.ok(!rEchoJson.stdout.includes(SEALED_TOKEN), "sealed token leaked in read-resource JSON output");
+  } finally {
+    await new Promise((done) => {
+      server.closeAllConnections();
+      server.close(done);
+    });
     await rm(dir, { recursive: true, force: true });
   }
 });
