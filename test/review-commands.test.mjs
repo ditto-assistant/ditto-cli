@@ -37,7 +37,7 @@ const FINDING_EARLIER = { ...FINDING_OPEN, id: "f_earlier", title: "Raised on th
 const EARLIER_DETAIL = { run: ORUN, result: { findings: [FINDING_EARLIER] }, repository: DETAIL.repository };
 const FINDING_BASE = `/api/v5/review/runs/${FRUN.id}/findings/${FINDING_OPEN.id}`;
 
-function startStub({ statuses = ["completed"], refusal, detailDelay = 0, skipEcho = "saved" } = {}) {
+function startStub({ statuses = ["completed"], refusal, detailDelay = 0, skipEcho = "saved", keepMode = false } = {}) {
   let detailReads = 0;
   const calls = [];
   const server = http.createServer((req, res) => {
@@ -53,6 +53,7 @@ function startStub({ statuses = ["completed"], refusal, detailDelay = 0, skipEch
         const saved = { ...REPO, ...JSON.parse(body), revision: 8 };
         if (skipEcho === "null") saved.skipRules = null;
         if (skipEcho === "omitted") delete saved.skipRules;
+        if (keepMode) saved.mode = REPO.mode;
         return json(200, saved);
       }
       const query = `?company=${COMPANY.id}`;
@@ -410,6 +411,60 @@ test("review set --fast on sends fastMode and reports the cost", async () => {
     const bad = await run(stub.base, ["review", "set", "ditto-assistant/console", "--fast", "yes", "--org", "omni-aura"]);
     assert.notEqual(bad.status, 0);
     assert.match(bad.stderr, /--fast must be on or off/);
+  } finally {
+    stub.close();
+  }
+});
+
+test("review set --mode turns autofix on and off, keeping every other setting", async () => {
+  const stub = await startStub();
+  try {
+    const on = await run(stub.base, ["review", "set", "ditto-assistant/console", "--mode", "autofix", "--org", "omni-aura"]);
+    assert.equal(on.status, 0, on.stderr);
+    const put = stub.calls.find((c) => c.method === "PUT");
+    assert.equal(put.body.mode, "autofix");
+    assert.equal(put.body.ifRevision, REPO.revision);
+    assert.equal(put.body.autofixCi, REPO.autofixCi, "other settings are sent back unchanged");
+    assert.equal(put.body.maxMinutes, REPO.maxMinutes);
+    assert.match(on.stdout, /mode\s+suggest → autofix \(Ditto may push fix commits to pull requests\)/);
+
+    const off = await run(stub.base, ["review", "set", "ditto-assistant/console", "--mode", "suggest", "--org", "omni-aura", "--output", "json"]);
+    assert.equal(off.status, 0, off.stderr);
+    assert.equal(JSON.parse(off.stdout).mode, "suggest");
+
+    const bad = await run(stub.base, ["review", "set", "ditto-assistant/console", "--mode", "off", "--org", "omni-aura"]);
+    assert.notEqual(bad.status, 0);
+    assert.match(bad.stderr, /--mode.*(suggest|autofix)/);
+    assert.equal(stub.calls.filter((c) => c.method === "PUT").length, 2, "an invalid mode sends nothing");
+  } finally {
+    stub.close();
+  }
+});
+
+test("review set --mode fails, in text and JSON, when the backend does not save the mode", async () => {
+  const stub = await startStub({ keepMode: true });
+  try {
+    for (const extra of [[], ["--output", "json"]]) {
+      const out = await run(stub.base, ["review", "set", "ditto-assistant/console", "--mode", "autofix", "--org", "omni-aura", ...extra]);
+      assert.notEqual(out.status, 0, out.stdout);
+      assert.match(out.stderr, /Mode was not saved \(the backend kept suggest\)/);
+      assert.equal(out.stdout, "", "nothing is reported as saved");
+    }
+  } finally {
+    stub.close();
+  }
+});
+
+test("review repos shows each repository's mode, in the table and in JSON", async () => {
+  const stub = await startStub();
+  try {
+    const table = await run(stub.base, ["review", "repos", "--org", "omni-aura"]);
+    assert.equal(table.status, 0, table.stderr);
+    assert.match(table.stdout, /MODE/);
+    assert.match(table.stdout, /ditto-assistant\/console\s+on\s+10 min\s+\$2\.00\s+suggest\s+push/);
+    const json = await run(stub.base, ["review", "repos", "--org", "omni-aura", "--output", "json"]);
+    assert.equal(json.status, 0, json.stderr);
+    assert.equal(JSON.parse(json.stdout).repositories[0].mode, "suggest");
   } finally {
     stub.close();
   }

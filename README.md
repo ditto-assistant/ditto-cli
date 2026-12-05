@@ -244,7 +244,13 @@ heyditto review start owner/repo <pr> --org acme --watch
 heyditto review runs owner/repo --org acme --output json
 heyditto review status|watch|retry|cancel <run-id> --org acme
 heyditto review set owner/repo --max-minutes 20 --skip-rules-file rules.json --org acme
+heyditto review set owner/repo --mode suggest --org acme   # autofix off: comments only
+heyditto review set owner/repo --mode autofix --org acme   # Ditto may push fix commits
 ```
+
+`review repos` shows each repository's `MODE` (`suggest` or `autofix`; `mode` in `--output json`).
+`review set` changes only the flags you pass; every other setting is kept as saved. Only
+organization owners and admins can change settings.
 
 ### Tools, Apps, Teleport, Storage & Feedback
 

@@ -2,7 +2,7 @@ import { readFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import type { Command, Option } from "commander";
+import { type Command, Option } from "commander";
 import { ApiError, apiFetch, type Company, resolveCompany } from "./api.js";
 import { cmdReviewAccess, diagnoseLinkRefusal, guideAccessForAdd } from "./github-access.js";
 import { registerReviewFindingCommands } from "./review-findings.js";
@@ -76,7 +76,11 @@ interface SetOptions extends ScopeOptions {
   budgetCents?: string;
   enabled?: string;
   fast?: string;
+  mode?: string;
 }
+
+/** Review modes (backend reviewRepositoryInput.mode): suggest only comments; autofix also pushes fix commits. */
+const REVIEW_MODES = ["suggest", "autofix"] as const;
 
 /** The server's bounds (backend reviewLimits). */
 const MIN_MAX_MINUTES = 5;
@@ -754,6 +758,11 @@ export async function cmdReviewSet(fullName: string, options: SetOptions): Promi
     if (options.fast !== "on" && options.fast !== "off") throw new Error("--fast must be on or off");
     changes.fastMode = options.fast === "on";
   }
+  if (options.mode !== undefined) {
+    const mode = options.mode.trim().toLowerCase();
+    if (!(REVIEW_MODES as readonly string[]).includes(mode)) throw new Error("--mode must be suggest or autofix");
+    changes.mode = mode;
+  }
   if (Object.keys(changes).length === 0) {
     throw new Error("nothing to change; pass at least one --flag (see `heyditto review set --help`)");
   }
@@ -777,6 +786,9 @@ export async function cmdReviewSet(fullName: string, options: SetOptions): Promi
       throw new Error("Skip rules were not saved by this backend. Update the backend and retry.");
     }
   }
+  if ("mode" in changes && saved.mode !== changes.mode) {
+    throw new Error(`Mode was not saved (the backend kept ${saved.mode}). Update the backend and retry.`);
+  }
   if (isJSON(options)) return writeJSON(saved);
   const after = { ...repo, ...changes } as ReviewRepository;
   const lines = [`Saved ${repo.fullName}:`];
@@ -784,6 +796,9 @@ export async function cmdReviewSet(fullName: string, options: SetOptions): Promi
   if ("maxMinutes" in changes) lines.push(`  time limit  ${repo.maxMinutes} → ${after.maxMinutes} min`);
   if ("budgetCents" in changes) lines.push(`  budget/run  ${money(repo.budgetCents)} → ${money(after.budgetCents)}`);
   if ("enabled" in changes) lines.push(`  enabled     ${repo.enabled ? "on" : "off"} → ${after.enabled ? "on" : "off"}`);
+  if ("mode" in changes) {
+    lines.push(`  mode        ${repo.mode} → ${saved.mode}${saved.mode === "suggest" ? " (comments only; Ditto pushes no fix commits)" : " (Ditto may push fix commits to pull requests)"}`);
+  }
   if ("fastMode" in changes) {
     if (saved.fastMode === undefined) {
       lines.push("  fast mode   not saved: this Ditto backend does not support fast mode yet");
@@ -1009,12 +1024,15 @@ export function registerReviewCommands(
       .option("--skip-rules-file <file>", "replace PR skip rules from a JSON file (headBranches, baseBranches, titles, authors, labels, bots)")
       .option("--clear-skip-rules", "remove all PR skip rules")
       .option("--fast <on|off>", "fast mode: review on GLM-5.3-FlashX (faster, about 2.5x the per-token cost)")
+      .addOption(new Option("--mode <mode>", "suggest: comment only; autofix: Ditto also pushes fix commits to the PR").choices([...REVIEW_MODES]))
       .addOption(orgOption())
       .addOption(outputOption())
       .action(cmdReviewSet),
     `  heyditto review set acme/api --max-minutes 20 --org acme
   heyditto review set acme/api --budget-cents 300 --enabled on
-  heyditto review set acme/api --fast on --org acme`,
+  heyditto review set acme/api --fast on --org acme
+  heyditto review set acme/api --mode suggest --org acme   # turn autofix off
+  heyditto review set acme/api --mode autofix --org acme   # let Ditto push fix commits`,
   );
   registerReviewFindingCommands(review, addExamples, outputOption, orgOption);
 }
