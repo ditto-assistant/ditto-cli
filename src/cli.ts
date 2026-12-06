@@ -37,6 +37,7 @@ import { openInBrowser } from "./browser.js";
 import { runConsent } from "./consent.js";
 import { registerOrgCommands } from "./org-commands.js";
 import { registerReviewCommands } from "./review-commands.js";
+import { registerComputerCommands } from "./computer-commands.js";
 import { registerTeleportCommands } from "./teleport/commands.js";
 import { registerForkCommand } from "./remote/fork-command.js";
 import { registerCodexAppCommand } from "./agents/codexapp.js";
@@ -1515,6 +1516,7 @@ your own workspace or an app workspace.`,
   registerOrgCommands(program, addExamples, outputOption, orgOption,
     (name, args, output) => callAndPrint(name, args, parseOutputFormat(output), true));
   registerReviewCommands(program, addExamples, outputOption, orgOption);
+  registerComputerCommands(program, addExamples, outputOption);
   registerSelfUpdateCommands(program, outputOption);
   registerHarnessCommands(program, addExamples);
   registerRelayCommands(program);
