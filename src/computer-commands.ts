@@ -380,6 +380,9 @@ export function registerComputerCommands(
       .option("--thread <id>", "optional chat thread ID for Cloud checkpointing", "main")
       .addOption(outputOption())
       .action(async (computer: string | undefined, options: { all?: boolean; thread?: string; output?: string }) => {
+        if (options.all && computer !== undefined) {
+          throw new Error("cannot combine a computer target with --all; omit the target to stop all computers");
+        }
         if (options.all) {
           const data = await apiFetch<StopAllComputersResponse>("/api/v5/computers/stop-all", {
             method: "POST",

@@ -222,6 +222,10 @@ test("heyditto computers list, primary, activity, run, control, and stop", async
     res = await runCLI(["computers", "run", "cloud", "computer_browser", "--timeout", "301"], stub.baseUrl);
     assert.notEqual(res.code, 0);
     assert.match(res.stderr, /between 1 and 300/);
+
+    res = await runCLI(["computers", "stop", "MacBook Pro", "--all"], stub.baseUrl);
+    assert.notEqual(res.code, 0);
+    assert.match(res.stderr, /cannot combine a computer target with --all/i);
   } finally {
     await stub.close();
   }
