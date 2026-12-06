@@ -133,7 +133,9 @@ function formatCapabilities(caps?: ComputerCapabilities): string {
 
 function resolveTargetComputerId(target: string, list: ComputersListResponse): string {
   const trimmed = target.trim();
-  if (!trimmed) return list.primaryComputerId || list.defaultComputerId;
+  if (!trimmed) {
+    throw new Error("computer target cannot be empty");
+  }
   if (trimmed.toLowerCase() === "cloud" || trimmed.toLowerCase() === "cloud computer") {
     return list.defaultComputerId;
   }
@@ -202,6 +204,9 @@ export function registerComputerCommands(
       .addOption(outputOption())
       .action(async (computer: string, options: { output?: string }) => {
         let computerId = computer.trim();
+        if (!computerId) {
+          throw new Error("computer target cannot be empty");
+        }
         if (computerId.toLowerCase() !== "cloud" && !computerId.includes(":")) {
           const list = await apiFetch<ComputersListResponse>("/api/v5/computers?threadId=main");
           computerId = resolveTargetComputerId(computerId, list);
@@ -269,6 +274,14 @@ export function registerComputerCommands(
       .option("--timeout <seconds>", "timeout in seconds (max 300)", "120")
       .addOption(outputOption())
       .action(async (computer: string, action: string, options: { args?: string; thread?: string; timeout?: string; output?: string }) => {
+        const target = computer.trim();
+        if (!target) {
+          throw new Error("computer target cannot be empty");
+        }
+        const actionName = action.trim();
+        if (!actionName) {
+          throw new Error("action name cannot be empty");
+        }
         let parsedArgs: unknown = {};
         if (options.args?.trim()) {
           try {
@@ -280,15 +293,19 @@ export function registerComputerCommands(
             throw new Error("--args must be a JSON object");
           }
         }
-        const timeoutSeconds = Number.parseInt(options.timeout ?? "120", 10);
-        if (!Number.isFinite(timeoutSeconds) || timeoutSeconds <= 0) {
-          throw new Error("--timeout must be a positive integer");
+        const rawTimeout = (options.timeout ?? "120").trim();
+        if (!/^\d+$/.test(rawTimeout)) {
+          throw new Error("--timeout must be an integer between 1 and 300");
+        }
+        const timeoutSeconds = Number.parseInt(rawTimeout, 10);
+        if (!Number.isFinite(timeoutSeconds) || timeoutSeconds < 1 || timeoutSeconds > 300) {
+          throw new Error("--timeout must be an integer between 1 and 300");
         }
         const data = await apiFetch<RunComputerActionResponse>("/api/v5/computers/run", {
           method: "POST",
           body: {
-            computer: computer.trim(),
-            action: action.trim(),
+            computer: target,
+            action: actionName,
             arguments: parsedArgs,
             threadId: options.thread?.trim() || "main",
             timeoutSeconds,
@@ -325,6 +342,9 @@ export function registerComputerCommands(
           throw new Error("mode must be one of: status, take-over, hand-back, resume");
         }
         let computerId = computer.trim();
+        if (!computerId) {
+          throw new Error("computer target cannot be empty");
+        }
         if (!computerId.includes(":")) {
           const list = await apiFetch<ComputersListResponse>("/api/v5/computers?threadId=main");
           computerId = resolveTargetComputerId(computerId, list);
@@ -378,6 +398,9 @@ export function registerComputerCommands(
           throw new Error("specify a computer name/ID to stop, or pass --all to stop all computers");
         }
         let computerId = computer.trim();
+        if (!computerId) {
+          throw new Error("computer target cannot be empty");
+        }
         if (!computerId.includes(":")) {
           const list = await apiFetch<ComputersListResponse>("/api/v5/computers?threadId=main");
           computerId = resolveTargetComputerId(computerId, list);

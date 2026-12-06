@@ -213,6 +213,15 @@ test("heyditto computers list, primary, activity, run, control, and stop", async
     res = await runCLI(["computers", "stop", "--all"], stub.baseUrl);
     assert.equal(res.code, 0, res.stderr);
     assert.match(res.stdout, /Stopped all computers: 1 Mac\(s\) disabled/);
+
+    // 8. Reject empty computer targets and out-of-range timeouts
+    res = await runCLI(["computers", "control", "   ", "take-over"], stub.baseUrl);
+    assert.notEqual(res.code, 0);
+    assert.match(res.stderr, /computer target cannot be empty/);
+
+    res = await runCLI(["computers", "run", "cloud", "computer_browser", "--timeout", "301"], stub.baseUrl);
+    assert.notEqual(res.code, 0);
+    assert.match(res.stderr, /between 1 and 300/);
   } finally {
     await stub.close();
   }
