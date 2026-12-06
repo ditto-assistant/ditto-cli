@@ -332,14 +332,19 @@ export function registerComputerCommands(
   addExamples(
     computers
       .command("control <computer> <mode>")
-      .description("Manage human control arbitration on a computer: status, take-over, hand-back, or resume")
-      .option("--note <text>", "optional note recorded on hand-back or reason on take-over")
+      .description("Manage human control arbitration on a computer: status or take-over (hand-back and resume are human-only in the Ditto app)")
+      .option("--note <text>", "optional reason recorded on take-over")
       .option("--thread <id>", "optional chat thread ID for lifecycle attribution")
       .addOption(outputOption())
       .action(async (computer: string, mode: string, options: { note?: string; thread?: string; output?: string }) => {
         const normalizedMode = mode.trim().toLowerCase();
-        if (!["status", "take-over", "hand-back", "resume"].includes(normalizedMode)) {
-          throw new Error("mode must be one of: status, take-over, hand-back, resume");
+        if (normalizedMode === "hand-back" || normalizedMode === "resume") {
+          throw new Error(
+            `${normalizedMode} is human-only and cannot be triggered with a CLI API key; hand control back or resume from the Ditto app.`,
+          );
+        }
+        if (!["status", "take-over"].includes(normalizedMode)) {
+          throw new Error("mode must be one of: status, take-over");
         }
         let computerId = computer.trim();
         if (!computerId) {
@@ -355,10 +360,9 @@ export function registerComputerCommands(
           data = await apiFetch<ControlStateResponse>(`/api/v5/computers/${encoded}/control`);
         } else {
           const body: Record<string, string> = {};
-          if (options.thread?.trim()) body.threadId = options.thread.trim();
-          if (normalizedMode === "hand-back" && options.note?.trim()) body.note = options.note.trim();
-          if (normalizedMode === "take-over" && options.note?.trim()) body.reason = options.note.trim();
-          data = await apiFetch<ControlStateResponse>(`/api/v5/computers/${encoded}/control/${normalizedMode}`, {
+          if (options.thread?.trim()) body.chatId = options.thread.trim();
+          if (options.note?.trim()) body.reason = options.note.trim();
+          data = await apiFetch<ControlStateResponse>(`/api/v5/computers/${encoded}/control/take-over`, {
             method: "POST",
             body,
           });
@@ -369,7 +373,7 @@ export function registerComputerCommands(
         }
         process.stdout.write(`${data.computerId}: control state is ${data.state}${data.pausedReason ? ` (${data.pausedReason})` : ""}\n`);
       }),
-    '  heyditto computers control "MacBook Pro" take-over\n  heyditto computers control "MacBook Pro" hand-back --note "Finished sign-in"',
+    '  heyditto computers control "MacBook Pro" status\n  heyditto computers control "MacBook Pro" take-over --note "Pause agent"',
   );
 
   addExamples(

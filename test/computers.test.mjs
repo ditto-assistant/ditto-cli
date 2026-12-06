@@ -121,6 +121,12 @@ function startStub() {
         });
       }
       if (req.method === "POST" && req.url === `/api/v5/computers/${encodeURIComponent(MAC_ID)}/control/take-over`) {
+        const parsed = body ? JSON.parse(body) : {};
+        const allowed = new Set(["kgId", "chatId", "reason"]);
+        const unknown = Object.keys(parsed).filter((k) => !allowed.has(k));
+        if (unknown.length > 0) {
+          return json(400, { message: `unknown field(s): ${unknown.join(", ")}` });
+        }
         return json(200, { computerId: MAC_ID, state: "human" });
       }
       if (req.method === "POST" && req.url === `/api/v5/computers/${encodeURIComponent(MAC_ID)}/stop`) {
@@ -200,10 +206,19 @@ test("heyditto computers list, primary, activity, run, control, and stop", async
     assert.notEqual(res.code, 0);
     assert.match(res.stderr, /Studio.*asleep/i);
 
-    // 6. control take-over by Mac name
-    res = await runCLI(["computers", "control", "MacBook Pro", "take-over", "--note", "manual"], stub.baseUrl);
+    // 6. control take-over by Mac name with --thread sends chatId (strict backend schema),
+    //    and hand-back/resume are refused as human-only.
+    res = await runCLI(["computers", "control", "MacBook Pro", "take-over", "--note", "manual", "--thread", "thread-42"], stub.baseUrl);
     assert.equal(res.code, 0, res.stderr);
     assert.match(res.stdout, /control state is human/);
+
+    res = await runCLI(["computers", "control", "MacBook Pro", "hand-back"], stub.baseUrl);
+    assert.notEqual(res.code, 0);
+    assert.match(res.stderr, /human-only/i);
+
+    res = await runCLI(["computers", "control", "MacBook Pro", "resume"], stub.baseUrl);
+    assert.notEqual(res.code, 0);
+    assert.match(res.stderr, /human-only/i);
 
     // 7. per-computer stop and stop --all
     res = await runCLI(["computers", "stop", "MacBook Pro"], stub.baseUrl);
