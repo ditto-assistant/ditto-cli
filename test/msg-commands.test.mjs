@@ -103,6 +103,15 @@ test("resolveChatPlatform, looksLikeRawChatId, pickAccountFromListResponse, and 
     () => pickAccountFromListResponse("slack", [{ id: "conn-dead", label: "Old", status: "needs_attention" }], undefined),
     /no connected slack account found/,
   );
+  // Explicit --account distinguishes a matching disconnected row from an unknown account.
+  assert.throws(
+    () => pickAccountFromListResponse("slack", [{ id: "conn-dead", label: "Old", status: "needs_attention" }], "Old"),
+    /slack connection "Old" exists but is not connected \(status: needs_attention\)/,
+  );
+  assert.throws(
+    () => pickAccountFromListResponse("slack", [{ id: "conn-dead", label: "Old", status: "needs_attention" }], "Missing"),
+    /no slack connection matching "Missing"/,
+  );
 });
 
 function runCli(base, args, { env = {}, stdin } = {}) {
@@ -348,8 +357,8 @@ test("heyditto msg ls, read, send (--stdin, #channel resolution, auto operation_
             id: rpc.id,
             result: {
               tools: [
-                { name: "groupme_list_groups", inputSchema: { type: "object", properties: { page_size: { type: "integer" } } } },
-                { name: "groupme_list_chats", inputSchema: { type: "object", properties: { page_size: { type: "integer" } } } },
+                { name: "groupme_list_groups", inputSchema: { type: "object", properties: { page: { type: "integer" }, page_size: { type: "integer" } } } },
+                { name: "groupme_list_chats", inputSchema: { type: "object", properties: { page: { type: "integer" }, page_size: { type: "integer" } } } },
                 {
                   name: "groupme_read_messages",
                   inputSchema: {
@@ -365,7 +374,12 @@ test("heyditto msg ls, read, send (--stdin, #channel resolution, auto operation_
           calls.push(rpc.params);
           const { name, arguments: args } = rpc.params;
           if (name === "groupme_list_groups") {
-            return sendJson(200, { jsonrpc: "2.0", id: rpc.id, result: { content: [{ type: "text", text: JSON.stringify({ items: [] }) }] } });
+            const page = args?.page ?? 1;
+            const payload =
+              page === 1
+                ? { items: [{ id: "1111111", name: "First Page Group" }], has_more: true }
+                : { items: [{ id: "2222222", name: "Second Page Group" }], has_more: false };
+            return sendJson(200, { jsonrpc: "2.0", id: rpc.id, result: { content: [{ type: "text", text: JSON.stringify(payload) }] } });
           }
           if (name === "groupme_list_chats") {
             return sendJson(200, {
@@ -442,6 +456,18 @@ test("heyditto msg ls, read, send (--stdin, #channel resolution, auto operation_
     const gmParsed = JSON.parse(gmRead.stdout);
     assert.equal(gmParsed.received.other_user_id, "9876543");
     assert.equal(gmParsed.received.group_id, undefined);
+
+    // Numeric GroupMe group ID on page 2 resolves via paginated groupme_list_groups when DM lookup has no match.
+    const gmGroupRead = await runCli(base, ["msg", "read", "groupme", "2222222", "--json"], { env: { DITTO_CONFIG_DIR: cfg } });
+    assert.equal(gmGroupRead.code, 0, gmGroupRead.stderr);
+    const gmGroupParsed = JSON.parse(gmGroupRead.stdout);
+    assert.equal(gmGroupParsed.received.group_id, "2222222");
+    assert.equal(gmGroupParsed.received.other_user_id, undefined);
+
+    // Unknown numeric GroupMe ID not present in DM or group listings fails closed instead of assuming group_id.
+    const gmUnknown = await runCli(base, ["msg", "read", "groupme", "7777777", "--json"], { env: { DITTO_CONFIG_DIR: cfg } });
+    assert.notEqual(gmUnknown.code, 0);
+    assert.match(gmUnknown.stderr, /could not confirm whether GroupMe ID "7777777" is a DM or group/);
 
     const react = await runCli(base, ["msg", "react", "discord", "1499448472246419608", "m-1", "🔥", "--json"], {
       env: { DITTO_CONFIG_DIR: cfg },

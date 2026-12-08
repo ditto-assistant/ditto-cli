@@ -300,6 +300,16 @@ export function pickAccountFromListResponse(
       return id === wanted || label === wanted;
     });
     if (!hit) {
+      const inactive = list.find((c) => {
+        const id = String(c.connection_id ?? c.id ?? "").toLowerCase();
+        const label = String(c.label ?? "").toLowerCase();
+        return id === wanted || label === wanted;
+      });
+      if (inactive) {
+        throw new Error(
+          `${platform} connection "${requestedAccount}" exists but is not connected (status: ${String(inactive.status)})`,
+        );
+      }
       throw new Error(`no ${platform} connection matching "${requestedAccount}"`);
     }
     return {
@@ -693,12 +703,32 @@ async function resolveTargetChat(
   if (looksLikeRawChatId(spec.id, target)) {
     const trimmed = target.trim();
     if (spec.id === "groupme" && spec.listDmChatsTool) {
-      const dmArgs: Record<string, unknown> = { page_size: 100 };
-      attachAccountArgs(dmArgs, acct, tools.get(spec.listDmChatsTool));
+      const MAX_GROUPME_PAGES = 20;
+      const findInPagedGroupMe = async (
+        toolName: string,
+        isDm: boolean,
+      ): Promise<NormalizedChat | undefined> => {
+        const schema = tools.get(toolName);
+        const props = isRecord(schema?.inputSchema?.properties) ? schema.inputSchema.properties : {};
+        const supportsPage = Object.prototype.hasOwnProperty.call(props, "page");
+        for (let page = 1; page <= MAX_GROUPME_PAGES; page += 1) {
+          const pageArgs: Record<string, unknown> = { page_size: 100 };
+          if (supportsPage || page > 1) pageArgs.page = page;
+          attachAccountArgs(pageArgs, acct, schema);
+          const res = await callMcpJson(client, toolName, pageArgs);
+          const rows = normalizeChatsFromPayload(spec.id, res.data, isDm);
+          const hit = rows.find((c) => c.id === trimmed);
+          if (hit) return hit;
+          const hasMore = isRecord(res.data) && res.data.has_more === true;
+          if (!hasMore || rows.length === 0) break;
+        }
+        return undefined;
+      };
+
       let dmErr: unknown;
+      let dmHit: NormalizedChat | undefined;
       try {
-        const dmRes = await callMcpJson(client, spec.listDmChatsTool, dmArgs);
-        const dmHit = normalizeChatsFromPayload(spec.id, dmRes.data, true).find((c) => c.id === trimmed);
+        dmHit = await findInPagedGroupMe(spec.listDmChatsTool, true);
         if (dmHit) {
           const out = { id: dmHit.id, isDm: true, title: dmHit.title };
           emitWriteTarget(out);
@@ -707,21 +737,17 @@ async function resolveTargetChat(
       } catch (err) {
         dmErr = err;
       }
-      if (dmErr) {
-        // Verify the numeric ID is an actual group before treating it as a group_id.
-        const grpArgs: Record<string, unknown> = { page_size: 100 };
-        attachAccountArgs(grpArgs, acct, tools.get(spec.listChatsTool));
-        const grpRes = await callMcpJson(client, spec.listChatsTool, grpArgs);
-        const grpHit = normalizeChatsFromPayload(spec.id, grpRes.data, false).find((c) => c.id === trimmed);
-        if (!grpHit) {
-          throw new Error(
-            `could not confirm whether GroupMe ID "${trimmed}" is a DM or group (DM lookup failed: ${dmErr instanceof Error ? dmErr.message : String(dmErr)})`,
-          );
-        }
+      // Verify the numeric ID against groupme_list_groups before treating it as a group_id.
+      const grpHit = await findInPagedGroupMe(spec.listChatsTool, false);
+      if (grpHit) {
         const out = { id: grpHit.id, title: grpHit.title };
         emitWriteTarget(out);
         return out;
       }
+      const dmStatus = dmErr
+        ? `DM lookup failed: ${dmErr instanceof Error ? dmErr.message : String(dmErr)}`
+        : "ID was not found in GroupMe DM or group listings";
+      throw new Error(`could not confirm whether GroupMe ID "${trimmed}" is a DM or group (${dmStatus})`);
     }
     const out = { id: trimmed };
     emitWriteTarget(out);
