@@ -265,6 +265,86 @@ export function resolveCatalogServer(catalog: McpCatalog, wanted: string): Resol
   );
 }
 
+/**
+ * Resolves a tool name on a catalog server. Accepts exact names,
+ * case-insensitive names, and unprefixed shorthands (e.g. `send_message` on
+ * `discord` → `discord_send_message`, `list_conversations` on `googlemessages`
+ * → `google_messages_list_conversations`) when unambiguous.
+ */
+export function resolveCatalogToolName(resolved: ResolvedCatalogServer, wanted: string): string {
+  const raw = wanted.trim();
+  if (!raw) return raw;
+  const tools = resolved.server.tools ?? [];
+  if (tools.length === 0) return raw;
+
+  const exact = tools.find((t) => t.name === raw);
+  if (exact) return exact.name;
+
+  const lower = raw.toLowerCase();
+  const ci = tools.filter((t) => t.name.toLowerCase() === lower);
+  if (ci.length === 1) return ci[0].name;
+
+  // Try matching `<server-prefix>_<shorthand>` using normalized server token
+  // (handles `googlemessages` -> `google_messages_`, `discord` -> `discord_`, etc.).
+  const serverNorm = normalizeServerToken(resolved.alias);
+  const suffixNorm = `_${lower}`;
+  const prefixed = tools.filter((t) => {
+    const tLower = t.name.toLowerCase();
+    if (!tLower.endsWith(suffixNorm)) return false;
+    const prefix = tLower.slice(0, tLower.length - suffixNorm.length);
+    return prefix.length > 0 && normalizeServerToken(prefix) === serverNorm;
+  });
+  if (prefixed.length === 1) return prefixed[0].name;
+
+  return raw;
+}
+
+/**
+ * Resolves a `(serverArg, toolArg)` pair, allowing callers to omit `<server>`
+ * when `<tool>` uniquely identifies a tool across the endpoint's MCP catalog
+ * (e.g. `heyditto tools call discord_send_message ...`).
+ */
+export function resolveServerAndTool(
+  catalog: McpCatalog,
+  serverOrTool: string,
+  maybeTool: string | undefined,
+): { resolved: ResolvedCatalogServer; toolName: string } {
+  const first = serverOrTool.trim();
+  const second = maybeTool?.trim();
+  if (second) {
+    const resolved = resolveCatalogServer(catalog, first);
+    return { resolved, toolName: resolveCatalogToolName(resolved, second) };
+  }
+  if (!first) {
+    throw new Error("provide a server and tool name (or a unique tool name)");
+  }
+  const active = catalog.servers.filter((s) => s.tools.length > 0);
+  const lower = first.toLowerCase();
+  const exactMatches: Array<{ server: McpCatalogServer; toolName: string }> = [];
+  for (const s of active) {
+    const hit = s.tools.find((t) => t.name === first) ?? s.tools.find((t) => t.name.toLowerCase() === lower);
+    if (hit) exactMatches.push({ server: s, toolName: hit.name });
+  }
+  if (exactMatches.length === 1) {
+    const match = exactMatches[0];
+    return {
+      resolved: {
+        server: match.server,
+        displayName: claudeServerName(match.server.name),
+        alias: match.server.name,
+      },
+      toolName: match.toolName,
+    };
+  }
+  if (exactMatches.length > 1) {
+    const servers = exactMatches.map((m) => claudeServerName(m.server.name)).join(", ");
+    throw new Error(`tool "${first}" exists on multiple servers (${servers}); specify the server explicitly`);
+  }
+  throw new Error(
+    `provide both <server> and <tool> (no single connected server advertises a tool named "${first}")`,
+  );
+}
+
 /** Opens a Streamable HTTP MCP client session against one catalog server. */
 export async function connectCatalogServer(
   server: McpCatalogServer,
@@ -317,14 +397,20 @@ export async function listAllServerTools(client: Client): Promise<McpListedTool[
 // ---------------------------------------------------------------------------
 
 /**
- * Parses a single `--arg key=value` value: JSON booleans, null, strict finite
- * numbers, quoted strings, arrays and objects parse as JSON; everything else
- * stays a plain string.
+ * Parses a single `--arg key=value` value: JSON booleans, null, strict safe
+ * finite numbers, quoted strings, arrays and objects parse as JSON; everything
+ * else stays a plain string. Integers outside `Number.MAX_SAFE_INTEGER` (such
+ * as 64-bit Discord snowflakes) stay strings to avoid silent precision loss.
  */
 export function parseArgValue(raw: string): unknown {
   if (raw === "true") return true;
   if (raw === "false") return false;
   if (raw === "null") return null;
+  if (/^-?(?:0|[1-9]\d*)$/.test(raw)) {
+    const n = Number(raw);
+    if (Number.isSafeInteger(n) && String(n) === raw) return n;
+    return raw;
+  }
   if (/^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(raw)) {
     const n = Number(raw);
     if (Number.isFinite(n)) return n;
@@ -341,6 +427,58 @@ export function parseArgValue(raw: string): unknown {
     }
   }
   return raw;
+}
+
+function schemaPropertyExpectsStringOnly(prop: unknown): boolean {
+  if (!isPlainObject(prop)) return false;
+  if (prop.type === "string") return true;
+  if (Array.isArray(prop.type)) {
+    const nonNull = prop.type.filter((t) => t !== "null");
+    return nonNull.length > 0 && nonNull.every((t) => t === "string");
+  }
+  return false;
+}
+
+/**
+ * Re-coerces `--arg` values against the tool's JSON `inputSchema` so string
+ * identifiers that happen to look numeric or boolean (e.g. `group_id=12345`,
+ * `channel_id=1499448472246419608`, `text=true`) are preserved as strings
+ * without requiring `--raw-arg`.
+ */
+export function applySchemaArgCoercion(
+  args: Record<string, unknown>,
+  rawArgPairs: readonly [string, string][],
+  inputSchema: Record<string, unknown> | undefined,
+): void {
+  if (!inputSchema || !isPlainObject(inputSchema.properties)) return;
+  const props = inputSchema.properties;
+  const lastByKey = new Map<string, string>();
+  for (const [key, rawValue] of rawArgPairs) {
+    lastByKey.set(key, rawValue);
+  }
+  for (const [key, rawValue] of lastByKey) {
+    if (schemaPropertyExpectsStringOnly(props[key]) && typeof args[key] !== "string") {
+      args[key] = rawValue;
+    }
+  }
+}
+
+/**
+ * Auto-populates a lowercase UUIDv4 `operation_id` when the tool's schema
+ * requires it and the caller omitted it. Returns the minted UUID or undefined.
+ */
+export function applyAutoOperationId(
+  args: Record<string, unknown>,
+  inputSchema: Record<string, unknown> | undefined,
+  generateId: () => string = randomUUID,
+): string | undefined {
+  if (!inputSchema || !Array.isArray(inputSchema.required)) return undefined;
+  if (!inputSchema.required.includes("operation_id")) return undefined;
+  const existing = args.operation_id;
+  if (typeof existing === "string" && existing.trim() !== "") return undefined;
+  const generated = generateId().toLowerCase();
+  args.operation_id = generated;
+  return generated;
 }
 
 function splitKeyValue(pair: string, flagName: string): [string, string] {
@@ -402,12 +540,20 @@ export interface ToolCallInputOptions {
   stdin?: boolean;
   arg?: string[];
   rawArg?: string[];
+  argStdin?: string;
+  argFile?: string[];
 }
 
-export async function parseToolCallArgs(
+export interface ParsedToolCallArgs {
+  args: Record<string, unknown>;
+  /** Raw `--arg key=value` pairs retained so schema-aware coercion can recover string IDs. */
+  argPairs: Array<[string, string]>;
+}
+
+export async function parseToolCallArgsDetailed(
   positionalInput: string | undefined,
   options: ToolCallInputOptions,
-): Promise<Record<string, unknown>> {
+): Promise<ParsedToolCallArgs> {
   const baseSources = [
     positionalInput !== undefined ? "positional input" : undefined,
     options.json !== undefined ? "--json" : undefined,
@@ -415,6 +561,15 @@ export async function parseToolCallArgs(
   ].filter(Boolean);
   if (baseSources.length > 1) {
     throw new Error(`use only one JSON payload source (got ${baseSources.join(" and ")})`);
+  }
+
+  const stdinUsedForJson = Boolean(options.stdin) || options.json === "-" || positionalInput === "-";
+  const argStdinKey = options.argStdin?.trim();
+  if (options.argStdin !== undefined && !argStdinKey) {
+    throw new Error("--arg-stdin requires an argument key name (e.g. --arg-stdin text)");
+  }
+  if (argStdinKey && stdinUsedForJson) {
+    throw new Error("cannot combine --arg-stdin with --stdin or '-' JSON input (both consume stdin)");
   }
 
   let args: Record<string, unknown> = {};
@@ -427,15 +582,39 @@ export async function parseToolCallArgs(
     args = await loadJsonSource(positionalInput, "input");
   }
 
+  const argPairs: Array<[string, string]> = [];
   for (const pair of options.arg ?? []) {
     const [key, value] = splitKeyValue(pair, "--arg");
+    argPairs.push([key, value]);
     args[key] = parseArgValue(value);
   }
   for (const pair of options.rawArg ?? []) {
     const [key, value] = splitKeyValue(pair, "--raw-arg");
     args[key] = value;
   }
+  for (const pair of options.argFile ?? []) {
+    const [key, filePath] = splitKeyValue(pair, "--arg-file");
+    if (!filePath.trim()) {
+      throw new Error(`--arg-file "${pair}" must include a file path after "="`);
+    }
+    try {
+      args[key] = await readFile(filePath, "utf8");
+    } catch (err) {
+      throw new Error(`failed to read ${filePath}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+  if (argStdinKey) {
+    args[argStdinKey] = await readAllStdin();
+  }
 
+  return { args, argPairs };
+}
+
+export async function parseToolCallArgs(
+  positionalInput: string | undefined,
+  options: ToolCallInputOptions,
+): Promise<Record<string, unknown>> {
+  const { args } = await parseToolCallArgsDetailed(positionalInput, options);
   return args;
 }
 
@@ -1140,21 +1319,19 @@ export async function cmdToolsList(
 
 export async function cmdToolsDescribe(
   serverArg: string,
-  toolArg: string,
+  toolArg: string | undefined,
   options: ToolsBaseOptions,
 ): Promise<void> {
   const { endpoint, baseUrl } = await resolveMcpEndpoint({ endpoint: options.endpoint });
   const sessionId = await resolveToolsSessionId(options.session);
-  const wantedTool = toolArg.trim();
-  if (!wantedTool) throw new Error("provide a tool name");
 
-  const { resolved, listed } = await withEphemeralMcpKey(endpoint, sessionId, async (apiKey) => {
+  const { resolved, wantedTool, listed } = await withEphemeralMcpKey(endpoint, sessionId, async (apiKey) => {
     const catalog = await fetchMcpCatalog(baseUrl, apiKey, sessionId);
-    const resolvedServer = resolveCatalogServer(catalog, serverArg);
+    const { resolved: resolvedServer, toolName } = resolveServerAndTool(catalog, serverArg, toolArg);
     const client = await connectCatalogServer(resolvedServer.server, baseUrl, apiKey, sessionId);
     try {
       const tools = await listAllServerTools(client);
-      return { resolved: resolvedServer, listed: tools };
+      return { resolved: resolvedServer, wantedTool: toolName, listed: tools };
     } finally {
       await client.close().catch(() => undefined);
     }
@@ -1239,31 +1416,85 @@ export interface ToolsCallOptions extends ToolCallInputOptions {
   download?: string;
 }
 
+function looksLikePositionalJsonInput(token: string | undefined): boolean {
+  if (!token) return false;
+  const t = token.trim();
+  return t === "-" || t.startsWith("@") || t.startsWith("{");
+}
+
+function shouldInspectSchemaForCall(
+  resolved: ResolvedCatalogServer,
+  toolName: string,
+  args: Record<string, unknown>,
+  argPairs: ReadonlyArray<[string, string]>,
+): boolean {
+  // Inspect schema when any `--arg` parsed as a non-string scalar (number,
+  // boolean, null) so string IDs like `group_id=12345` stay strings.
+  for (const [key] of argPairs) {
+    const val = args[key];
+    if (typeof val === "number" || typeof val === "boolean" || val === null) {
+      return true;
+    }
+  }
+  // Inspect schema when `operation_id` was omitted on a gated write or
+  // download tool so the CLI can auto-mint a lowercase UUIDv4 when required.
+  if (args.operation_id === undefined) {
+    const meta = resolved.server.tools.find((t) => t.name === toolName);
+    if (meta?.tier === "gated" || meta?.approval) return true;
+    if (/(?:^|_)(?:send|reply|edit|delete|react|unlike|pin|unpin|create|vote|rsvp|add|download_attachment)(?:_|$)/i.test(toolName)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export async function cmdToolsCall(
   serverArg: string,
-  toolArg: string,
+  toolArg: string | undefined,
   positionalInput: string | undefined,
   options: ToolsCallOptions,
 ): Promise<void> {
   const outputFormat = options.output ?? "text";
   const timeoutSeconds = parseTimeoutSeconds(options.timeout);
   const timeoutMs = timeoutSeconds * 1000;
-  const toolName = toolArg.trim();
-  if (!toolName) throw new Error("provide a tool name");
+
+  // Allow `heyditto tools call <unique_tool> [json-input]` without repeating the server name.
+  let effectiveToolArg = toolArg;
+  let effectiveInput = positionalInput;
+  if (effectiveInput === undefined && looksLikePositionalJsonInput(effectiveToolArg)) {
+    effectiveInput = effectiveToolArg;
+    effectiveToolArg = undefined;
+  }
 
   // Parse and validate local arguments BEFORE minting an ephemeral key.
-  const args = await parseToolCallArgs(positionalInput, options);
+  const { args, argPairs } = await parseToolCallArgsDetailed(effectiveInput, options);
 
   const { endpoint, baseUrl } = await resolveMcpEndpoint({ endpoint: options.endpoint });
   const sessionId = await resolveToolsSessionId(options.session);
 
+  let resolvedToolName = effectiveToolArg?.trim() || serverArg.trim();
+  let generatedOperationId: string | undefined;
+
   const { resolvedTarget, downloadRefusal, renderedOutput } = await withEphemeralMcpKey(endpoint, sessionId, async (apiKey) => {
     const catalog = await fetchMcpCatalog(baseUrl, apiKey, sessionId);
-    const resolved = resolveCatalogServer(catalog, serverArg);
+    const { resolved, toolName } = resolveServerAndTool(catalog, serverArg, effectiveToolArg);
+    resolvedToolName = toolName;
     const client = await connectCatalogServer(resolved.server, baseUrl, apiKey, sessionId);
     let callResult: Awaited<ReturnType<Client["callTool"]>>;
     let downloadTarget: Exclude<DownloadTarget, { kind: "resource_link" }> | undefined;
     try {
+      if (shouldInspectSchemaForCall(resolved, toolName, args, argPairs)) {
+        try {
+          const listed = await listAllServerTools(client);
+          const match = listed.find((t) => t.name === toolName);
+          if (match?.inputSchema) {
+            applySchemaArgCoercion(args, argPairs, match.inputSchema);
+            generatedOperationId = applyAutoOperationId(args, match.inputSchema);
+          }
+        } catch {
+          // Best-effort schema inspection: older/minimal MCP servers may not serve tools/list.
+        }
+      }
       callResult = await client.callTool(
         { name: toolName, arguments: args },
         undefined,
@@ -1308,11 +1539,15 @@ export async function cmdToolsCall(
     };
   });
 
+  if (generatedOperationId) {
+    process.stderr.write(`note: auto-generated operation_id=${generatedOperationId}\n`);
+  }
+
   if (options.download !== undefined) {
     if (!resolvedTarget) {
       throw new Error(
         downloadRefusal ??
-          `tool "${toolName}" did not return a downloadable file payload (expected downloaded_file_content.s3url, download_url, resource_link, or binary resource)`,
+          `tool "${resolvedToolName}" did not return a downloadable file payload (expected downloaded_file_content.s3url, download_url, resource_link, or binary resource)`,
       );
     }
     const downloaded = await downloadToolPayload(resolvedTarget, options.download, { timeoutMs });
@@ -1470,8 +1705,8 @@ aliases (\`googledrive\`, \`google-drive\`, \`gmail\`, \`ditto\`).`,
       .alias("inspect")
       .alias("show")
       .description("inspect one tool's description, required parameters, and JSON input schema")
-      .argument("<server>", "MCP server name or alias (e.g. googledrive, gmail, ditto)")
-      .argument("<tool>", "tool name")
+      .argument("<server>", "MCP server name/alias (or a unique tool name across all servers)")
+      .argument("[tool]", "tool name or unprefixed shorthand (e.g. send_message on discord)")
       .option("-e, --endpoint <endpoint>", "endpoint slug, name, or id")
       .option("--session <id>", "MCP session id (default: T3CODE_THREAD_ID, active session, or auto-generated)")
       .option("--json", "print machine-readable JSON output")
@@ -1481,6 +1716,8 @@ aliases (\`googledrive\`, \`google-drive\`, \`gmail\`, \`ditto\`).`,
   addExamples(
     describeCmd,
     `  heyditto tools describe googledrive download_file
+  heyditto tools describe discord send_message
+  heyditto tools describe discord_send_message
   heyditto tools schema gmail search_messages --json`,
   );
 
@@ -1490,19 +1727,28 @@ aliases (\`googledrive\`, \`google-drive\`, \`gmail\`, \`ditto\`).`,
       .alias("run")
       .alias("invoke")
       .description("call a tool on a connected MCP server over Streamable HTTP")
-      .argument("<server>", "MCP server name or alias (e.g. googledrive, gmail, ditto)")
-      .argument("<tool>", "tool name")
+      .argument("<server>", "MCP server name/alias (or a unique tool name across all servers)")
+      .argument("[tool]", "tool name or unprefixed shorthand (e.g. send_message on discord)")
       .argument("[input]", "optional JSON object, @file.json, or - for stdin")
       .option("--json <payload>", "tool arguments as a JSON object string, @file.json, or - for stdin")
       .option("--stdin", "read tool arguments JSON object from stdin")
       .option(
         "-a, --arg <key=value>",
-        "set one tool argument (repeatable; parses JSON numbers, booleans, arrays, and objects)",
+        "set one tool argument (repeatable; schema-aware for strings/IDs, parses safe numbers/booleans/JSON)",
         collectOption,
       )
       .option(
         "--raw-arg <key=value>",
         "set one string tool argument without JSON parsing (repeatable)",
+        collectOption,
+      )
+      .option(
+        "--arg-stdin <key>",
+        "read raw UTF-8 stdin into one string tool argument (e.g. --arg-stdin text for multiline messages)",
+      )
+      .option(
+        "--arg-file <key=path>",
+        "read a UTF-8 file verbatim into one string tool argument (repeatable)",
         collectOption,
       )
       .option(
@@ -1519,7 +1765,8 @@ aliases (\`googledrive\`, \`google-drive\`, \`gmail\`, \`ditto\`).`,
     callCmd,
     `  heyditto tools call googledrive list_files --arg page_size=10 --output json
   heyditto tools call googledrive download_file --arg file_id=1abc --download ./downloads/
-  heyditto tools call slack slack_download_attachment --arg connection_id=<uuid> --arg account_binding=<hex> --arg session_id=<session> --arg source_id=F0123456789 --download ./downloads/
+  heyditto tools call discord send_message -a channel_id=1499448472246419608 --arg-stdin text <<'EOF'
+  heyditto tools call slack download_attachment -a source_id=F0123456789 --download ./downloads/
   heyditto tools call gmail search_messages --json '{"query":"from:alice"}' --output json
   echo '{"query":"roadmap"}' | heyditto tools call googledrive search_files --stdin --output json
   heyditto tools call jira create_issue @issue.json --output json`,
