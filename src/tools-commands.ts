@@ -457,25 +457,28 @@ export function applySchemaArgCoercion(
     lastByKey.set(key, rawValue);
   }
   for (const [key, rawValue] of lastByKey) {
-    if (schemaPropertyExpectsStringOnly(props[key]) && typeof args[key] !== "string") {
+    const val = args[key];
+    const lostStringness = typeof val === "number" || typeof val === "boolean" || val === null;
+    if (schemaPropertyExpectsStringOnly(props[key]) && lostStringness) {
       args[key] = rawValue;
     }
   }
 }
 
 /**
- * Auto-populates a lowercase UUIDv4 `operation_id` when the tool's schema
- * requires it and the caller omitted it. Returns the minted UUID or undefined.
+ * Auto-populates a lowercase UUIDv4 `operation_id` whenever the tool's schema
+ * declares a string-only `operation_id` property (required or optional) and
+ * the caller omitted it. Preserves any caller-supplied value (including empty
+ * or non-string) so invalid input fails loudly instead of being overwritten.
  */
 export function applyAutoOperationId(
   args: Record<string, unknown>,
   inputSchema: Record<string, unknown> | undefined,
   generateId: () => string = randomUUID,
 ): string | undefined {
-  if (!inputSchema || !Array.isArray(inputSchema.required)) return undefined;
-  if (!inputSchema.required.includes("operation_id")) return undefined;
-  const existing = args.operation_id;
-  if (typeof existing === "string" && existing.trim() !== "") return undefined;
+  if (!inputSchema || !isPlainObject(inputSchema.properties)) return undefined;
+  if (!schemaPropertyExpectsStringOnly(inputSchema.properties.operation_id)) return undefined;
+  if (args.operation_id !== undefined) return undefined;
   const generated = generateId().toLowerCase();
   args.operation_id = generated;
   return generated;
@@ -1473,7 +1476,6 @@ export async function cmdToolsCall(
   const sessionId = await resolveToolsSessionId(options.session);
 
   let resolvedToolName = effectiveToolArg?.trim() || serverArg.trim();
-  let generatedOperationId: string | undefined;
 
   const { resolvedTarget, downloadRefusal, renderedOutput } = await withEphemeralMcpKey(endpoint, sessionId, async (apiKey) => {
     const catalog = await fetchMcpCatalog(baseUrl, apiKey, sessionId);
@@ -1489,7 +1491,12 @@ export async function cmdToolsCall(
           const match = listed.find((t) => t.name === toolName);
           if (match?.inputSchema) {
             applySchemaArgCoercion(args, argPairs, match.inputSchema);
-            generatedOperationId = applyAutoOperationId(args, match.inputSchema);
+            const generatedOperationId = applyAutoOperationId(args, match.inputSchema);
+            if (generatedOperationId) {
+              process.stderr.write(
+                `note: auto-generated operation_id=${generatedOperationId} (re-run with --arg operation_id=${generatedOperationId} to retry safely)\n`,
+              );
+            }
           }
         } catch {
           // Best-effort schema inspection: older/minimal MCP servers may not serve tools/list.
@@ -1538,10 +1545,6 @@ export async function cmdToolsCall(
       renderedOutput: sanitizeSecret(formatCallOutput(callResult, outputFormat), apiKey),
     };
   });
-
-  if (generatedOperationId) {
-    process.stderr.write(`note: auto-generated operation_id=${generatedOperationId}\n`);
-  }
 
   if (options.download !== undefined) {
     if (!resolvedTarget) {
@@ -1748,7 +1751,7 @@ aliases (\`googledrive\`, \`google-drive\`, \`gmail\`, \`ditto\`).`,
       )
       .option(
         "--arg-file <key=path>",
-        "read a UTF-8 file verbatim into one string tool argument (repeatable)",
+        "read a UTF-8 file verbatim into one string tool argument (repeatable; precedence: --arg < --raw-arg < --arg-file < --arg-stdin)",
         collectOption,
       )
       .option(

@@ -66,6 +66,7 @@ test("applySchemaArgCoercion, applyAutoOperationId, resolveCatalogToolName, and 
     text: true,
     limit: 25,
     remove: false,
+    obj_str: { nested: 1 },
   };
   applySchemaArgCoercion(
     args,
@@ -75,20 +76,57 @@ test("applySchemaArgCoercion, applyAutoOperationId, resolveCatalogToolName, and 
       ["text", "true"],
       ["limit", "25"],
       ["remove", "false"],
+      ["obj_str", '{"nested":1}'],
     ],
-    schema,
+    {
+      ...schema,
+      properties: { ...schema.properties, obj_str: { type: "string" } },
+    },
   );
   assert.equal(args.group_id, "12345");
   assert.equal(args.text, "true");
   assert.equal(args.limit, 25);
   assert.equal(args.remove, false);
+  // Parsed JSON objects/arrays are not overwritten back into raw text.
+  assert.deepEqual(args.obj_str, { nested: 1 });
 
   const minted = applyAutoOperationId(args, schema, () => "550E8400-E29B-41D4-A716-446655440000");
   assert.equal(minted, "550e8400-e29b-41d4-a716-446655440000");
   assert.equal(args.operation_id, "550e8400-e29b-41d4-a716-446655440000");
-  // Existing operation_id is preserved.
+  // Existing operation_id (including empty string or non-string) is preserved.
   assert.equal(applyAutoOperationId(args, schema, () => "11111111-1111-4111-8111-111111111111"), undefined);
   assert.equal(args.operation_id, "550e8400-e29b-41d4-a716-446655440000");
+
+  const emptySupplied = { operation_id: "" };
+  assert.equal(applyAutoOperationId(emptySupplied, schema, () => "22222222-2222-4222-8222-222222222222"), undefined);
+  assert.equal(emptySupplied.operation_id, "");
+
+  const numericSupplied = { operation_id: 5 };
+  assert.equal(applyAutoOperationId(numericSupplied, schema, () => "22222222-2222-4222-8222-222222222222"), undefined);
+  assert.equal(numericSupplied.operation_id, 5);
+
+  // Optional string operation_id (not in `required`, matching backend#5561) still mints when omitted.
+  const optionalOpSchema = {
+    type: "object",
+    required: ["channel_id", "text"],
+    properties: { channel_id: { type: "string" }, text: { type: "string" }, operation_id: { type: "string" } },
+  };
+  const optionalArgs = { channel_id: "c1", text: "hi" };
+  assert.equal(
+    applyAutoOperationId(optionalArgs, optionalOpSchema, () => "33333333-3333-4333-8333-333333333333"),
+    "33333333-3333-4333-8333-333333333333",
+  );
+  assert.equal(optionalArgs.operation_id, "33333333-3333-4333-8333-333333333333");
+
+  // Non-string operation_id schema (e.g. integer) must NOT mint a UUID string.
+  const intOpSchema = {
+    type: "object",
+    required: ["operation_id"],
+    properties: { operation_id: { type: "integer" } },
+  };
+  const intOpArgs = {};
+  assert.equal(applyAutoOperationId(intOpArgs, intOpSchema, () => "44444444-4444-4444-8444-444444444444"), undefined);
+  assert.equal(intOpArgs.operation_id, undefined);
 
   const catalog = {
     endpoint: "dev",
@@ -1522,6 +1560,13 @@ test("heyditto tools call supports --arg-stdin, --arg-file, schema-aware string 
         }
         if (rpc.method === "tools/call") {
           calls.push(rpc.params);
+          if (rpc.params.arguments?.text === "TRIGGER_ERROR") {
+            return sendJson(200, {
+              jsonrpc: "2.0",
+              id: rpc.id,
+              result: { isError: true, content: [{ type: "text", text: "provider uncertain timeout" }] },
+            });
+          }
           return sendJson(200, {
             jsonrpc: "2.0",
             id: rpc.id,
@@ -1601,6 +1646,16 @@ test("heyditto tools call supports --arg-stdin, --arg-file, schema-aware string 
     );
     assert.notEqual(rConflict.code, 0);
     assert.match(rConflict.stderr, /cannot combine --arg-stdin with --stdin/);
+
+    // 4. Auto-generated operation_id is printed to stderr BEFORE callTool even if the call fails.
+    const rErr = await runCli(
+      base,
+      ["tools", "call", "discord", "send_message", "-a", "channel_id=1499448472246419608", "-a", "text=TRIGGER_ERROR"],
+      { env: { DITTO_CONFIG_DIR: cfg } },
+    );
+    assert.notEqual(rErr.code, 0);
+    assert.match(rErr.stderr, /auto-generated operation_id=[0-9a-f-]{36}/);
+    assert.match(rErr.stderr, /provider uncertain timeout/);
   } finally {
     await new Promise((done) => {
       server.closeAllConnections();
