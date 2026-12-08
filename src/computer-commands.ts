@@ -131,6 +131,17 @@ function formatCapabilities(caps?: ComputerCapabilities): string {
   return tags.length > 0 ? tags.join(",") : "-";
 }
 
+const CANONICAL_COMPUTER_ID_RE =
+  /^(?:cloud|host):[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
+const NIL_UUID = "00000000-0000-0000-0000-000000000000";
+
+export function isCanonicalComputerId(target: string): boolean {
+  const trimmed = target.trim();
+  if (!CANONICAL_COMPUTER_ID_RE.test(trimmed)) return false;
+  const rest = trimmed.slice(trimmed.indexOf(":") + 1);
+  return rest.toLowerCase() !== NIL_UUID;
+}
+
 function resolveTargetComputerId(target: string, list: ComputersListResponse): string {
   const trimmed = target.trim();
   if (!trimmed) {
@@ -145,14 +156,32 @@ function resolveTargetComputerId(target: string, list: ComputersListResponse): s
   if (byHostId) return byHostId.id;
   const matches = list.computers.filter(
     (c) =>
-      c.displayName.toLowerCase() === trimmed.toLowerCase() ||
-      c.name.toLowerCase() === trimmed.toLowerCase(),
+      c.displayName.trim().toLowerCase() === trimmed.toLowerCase() ||
+      c.name.trim().toLowerCase() === trimmed.toLowerCase(),
   );
   if (matches.length === 1) return matches[0]!.id;
   if (matches.length > 1) {
     throw new Error(`multiple computers match ${JSON.stringify(trimmed)}; specify the canonical ID (host:<uuid>)`);
   }
   return trimmed;
+}
+
+async function resolveComputerTarget(
+  target: string,
+  options?: { allowBareCloud?: boolean },
+): Promise<string> {
+  const trimmed = target.trim();
+  if (!trimmed) {
+    throw new Error("computer target cannot be empty");
+  }
+  if (options?.allowBareCloud && trimmed.toLowerCase() === "cloud") {
+    return "cloud";
+  }
+  if (isCanonicalComputerId(trimmed)) {
+    return trimmed;
+  }
+  const list = await apiFetch<ComputersListResponse>("/api/v5/computers?threadId=main");
+  return resolveTargetComputerId(trimmed, list);
 }
 
 export function registerComputerCommands(
@@ -203,14 +232,7 @@ export function registerComputerCommands(
       .description("Set your account-level primary/default computer (cloud, host:<uuid>, or Mac name)")
       .addOption(outputOption())
       .action(async (computer: string, options: { output?: string }) => {
-        let computerId = computer.trim();
-        if (!computerId) {
-          throw new Error("computer target cannot be empty");
-        }
-        if (computerId.toLowerCase() !== "cloud" && !computerId.includes(":")) {
-          const list = await apiFetch<ComputersListResponse>("/api/v5/computers?threadId=main");
-          computerId = resolveTargetComputerId(computerId, list);
-        }
+        const computerId = await resolveComputerTarget(computer, { allowBareCloud: true });
         const data = await apiFetch<PrimaryComputerResponse>("/api/v5/computers/primary", {
           method: "PUT",
           body: { computerId },
@@ -236,11 +258,7 @@ export function registerComputerCommands(
       .action(async (options: { computer?: string; thread?: string; limit?: string; before?: string; output?: string }) => {
         const params = new URLSearchParams();
         if (options.computer?.trim()) {
-          let computerId = options.computer.trim();
-          if (!computerId.includes(":")) {
-            const list = await apiFetch<ComputersListResponse>("/api/v5/computers?threadId=main");
-            computerId = resolveTargetComputerId(computerId, list);
-          }
+          const computerId = await resolveComputerTarget(options.computer);
           params.set("computerId", computerId);
         }
         if (options.thread?.trim()) params.set("threadId", options.thread.trim());
@@ -346,14 +364,7 @@ export function registerComputerCommands(
         if (!["status", "take-over"].includes(normalizedMode)) {
           throw new Error("mode must be one of: status, take-over");
         }
-        let computerId = computer.trim();
-        if (!computerId) {
-          throw new Error("computer target cannot be empty");
-        }
-        if (!computerId.includes(":")) {
-          const list = await apiFetch<ComputersListResponse>("/api/v5/computers?threadId=main");
-          computerId = resolveTargetComputerId(computerId, list);
-        }
+        const computerId = await resolveComputerTarget(computer);
         const encoded = encodeURIComponent(computerId);
         let data: ControlStateResponse;
         if (normalizedMode === "status") {
@@ -404,14 +415,7 @@ export function registerComputerCommands(
         if (!computer?.trim()) {
           throw new Error("specify a computer name/ID to stop, or pass --all to stop all computers");
         }
-        let computerId = computer.trim();
-        if (!computerId) {
-          throw new Error("computer target cannot be empty");
-        }
-        if (!computerId.includes(":")) {
-          const list = await apiFetch<ComputersListResponse>("/api/v5/computers?threadId=main");
-          computerId = resolveTargetComputerId(computerId, list);
-        }
+        const computerId = await resolveComputerTarget(computer);
         const data = await apiFetch<StopComputerResponse>(`/api/v5/computers/${encodeURIComponent(computerId)}/stop`, {
           method: "POST",
           body: {},

@@ -11,6 +11,8 @@ const cliPath = fileURLToPath(new URL("../dist/cli.js", import.meta.url));
 
 const CLOUD_ID = "cloud:0f4d8c3a-51be-4a62-9a14-27c68b11e301";
 const MAC_ID = "host:11111111-1111-4111-8111-111111111111";
+const COLON_MAC_ID = "host:22222222-2222-4222-8222-222222222222";
+const HOST_PREFIX_MAC_ID = "host:33333333-3333-4333-8333-333333333333";
 
 const COMPUTERS_LIST = {
   threadId: "main",
@@ -38,6 +40,34 @@ const COMPUTERS_LIST = {
       kind: "local",
       name: "MacBook Pro",
       displayName: "MacBook Pro",
+      presence: "online",
+      online: true,
+      enabled: true,
+      selected: false,
+      isPrimary: false,
+      controlState: "agent",
+      capabilities: { screen: true, input: true, browserCdp: true, shell: false },
+    },
+    {
+      id: COLON_MAC_ID,
+      hostId: "22222222-2222-4222-8222-222222222222",
+      kind: "local",
+      name: "Studio: Lab",
+      displayName: "Studio: Lab",
+      presence: "online",
+      online: true,
+      enabled: true,
+      selected: false,
+      isPrimary: false,
+      controlState: "agent",
+      capabilities: { screen: true, input: true, browserCdp: true, shell: false },
+    },
+    {
+      id: HOST_PREFIX_MAC_ID,
+      hostId: "33333333-3333-4333-8333-333333333333",
+      kind: "local",
+      name: "host:dev-box",
+      displayName: "host:dev-box",
       presence: "online",
       online: true,
       enabled: true,
@@ -120,17 +150,23 @@ function startStub() {
           result: { tabs: 2 },
         });
       }
-      if (req.method === "POST" && req.url === `/api/v5/computers/${encodeURIComponent(MAC_ID)}/control/take-over`) {
-        const parsed = body ? JSON.parse(body) : {};
-        const allowed = new Set(["kgId", "chatId", "reason"]);
-        const unknown = Object.keys(parsed).filter((k) => !allowed.has(k));
-        if (unknown.length > 0) {
-          return json(400, { message: `unknown field(s): ${unknown.join(", ")}` });
+      for (const targetId of [MAC_ID, COLON_MAC_ID, HOST_PREFIX_MAC_ID]) {
+        const encoded = encodeURIComponent(targetId);
+        if (req.method === "GET" && req.url === `/api/v5/computers/${encoded}/control`) {
+          return json(200, { computerId: targetId, state: "agent" });
         }
-        return json(200, { computerId: MAC_ID, state: "human" });
-      }
-      if (req.method === "POST" && req.url === `/api/v5/computers/${encodeURIComponent(MAC_ID)}/stop`) {
-        return json(200, { computerId: MAC_ID, kind: "local", stopped: true, revokedGrantsCount: 1, cancelledApprovalsCount: 0 });
+        if (req.method === "POST" && req.url === `/api/v5/computers/${encoded}/control/take-over`) {
+          const parsed = body ? JSON.parse(body) : {};
+          const allowed = new Set(["kgId", "chatId", "reason"]);
+          const unknown = Object.keys(parsed).filter((k) => !allowed.has(k));
+          if (unknown.length > 0) {
+            return json(400, { message: `unknown field(s): ${unknown.join(", ")}` });
+          }
+          return json(200, { computerId: targetId, state: "human" });
+        }
+        if (req.method === "POST" && req.url === `/api/v5/computers/${encoded}/stop`) {
+          return json(200, { computerId: targetId, kind: "local", stopped: true, revokedGrantsCount: 1, cancelledApprovalsCount: 0 });
+        }
       }
       if (req.method === "POST" && req.url === "/api/v5/computers/stop-all") {
         return json(200, { disabledHostIds: ["11111111-1111-4111-8111-111111111111"], disabledCount: 1, revokedGrantsCount: 2, cancelledApprovalsCount: 1, cloudPaused: true });
@@ -241,6 +277,61 @@ test("heyditto computers list, primary, activity, run, control, and stop", async
     res = await runCLI(["computers", "stop", "MacBook Pro", "--all"], stub.baseUrl);
     assert.notEqual(res.code, 0);
     assert.match(res.stderr, /cannot combine a computer target with --all/i);
+  } finally {
+    await stub.close();
+  }
+});
+
+test("heyditto computers primary, control, stop, and activity resolve Mac names containing ':'", async () => {
+  const stub = await startStub();
+  try {
+    // primary with display name containing ':'
+    let res = await runCLI(["computers", "primary", "Studio: Lab", "--output", "json"], stub.baseUrl);
+    assert.equal(res.code, 0, res.stderr);
+    assert.equal(JSON.parse(res.stdout).primaryComputerId, COLON_MAC_ID);
+
+    // primary with display name starting with 'host:' but not a canonical UUID
+    res = await runCLI(["computers", "primary", "host:dev-box", "--output", "json"], stub.baseUrl);
+    assert.equal(res.code, 0, res.stderr);
+    assert.equal(JSON.parse(res.stdout).primaryComputerId, HOST_PREFIX_MAC_ID);
+
+    // control status and take-over with display name containing ':' (case-insensitive)
+    res = await runCLI(["computers", "control", "studio: lab", "status", "--output", "json"], stub.baseUrl);
+    assert.equal(res.code, 0, res.stderr);
+    assert.deepEqual(JSON.parse(res.stdout), { computerId: COLON_MAC_ID, state: "agent" });
+
+    res = await runCLI(["computers", "control", "Studio: Lab", "take-over", "--note", "colon name"], stub.baseUrl);
+    assert.equal(res.code, 0, res.stderr);
+    assert.match(res.stdout, new RegExp(`${COLON_MAC_ID}: control state is human`));
+
+    // stop with display name containing ':'
+    res = await runCLI(["computers", "stop", "Studio: Lab", "--output", "json"], stub.baseUrl);
+    assert.equal(res.code, 0, res.stderr);
+    assert.equal(JSON.parse(res.stdout).computerId, COLON_MAC_ID);
+
+    // activity --computer with display name containing ':' resolves canonical computerId
+    const beforeActivity = stub.calls.length;
+    res = await runCLI(["computers", "activity", "--computer", "Studio: Lab", "--output", "json"], stub.baseUrl);
+    assert.equal(res.code, 0, res.stderr);
+    const activityCall = stub.calls
+      .slice(beforeActivity)
+      .find((c) => c.method === "GET" && c.url.startsWith("/api/v5/computers/actions"));
+    assert.ok(activityCall, "expected GET /api/v5/computers/actions call");
+    assert.equal(
+      new URL(activityCall.url, "http://127.0.0.1").searchParams.get("computerId"),
+      COLON_MAC_ID,
+    );
+
+    // canonical host:<uuid> skips the extra /api/v5/computers lookup
+    const beforeCanonical = stub.calls.length;
+    res = await runCLI(["computers", "stop", COLON_MAC_ID, "--output", "json"], stub.baseUrl);
+    assert.equal(res.code, 0, res.stderr);
+    const canonicalCalls = stub.calls.slice(beforeCanonical);
+    assert.equal(
+      canonicalCalls.some((c) => c.url.startsWith("/api/v5/computers?")),
+      false,
+      "canonical host:<uuid> should not require a list lookup",
+    );
   } finally {
     await stub.close();
   }
