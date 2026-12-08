@@ -292,8 +292,7 @@ export function pickAccountFromListResponse(
 
   // Array of AppConnection rows (Slack, Telegram, WhatsApp, GroupMe)
   const list = Array.isArray(payload) ? payload.filter(isRecord) : [];
-  const connected = list.filter((c) => !c.status || c.status === "connected");
-  const pool = connected.length > 0 ? connected : list;
+  const pool = list.filter((c) => !c.status || c.status === "connected");
   if (wanted) {
     const hit = pool.find((c) => {
       const id = String(c.connection_id ?? c.id ?? "").toLowerCase();
@@ -384,6 +383,8 @@ export function looksLikeRawChatId(platform: ChatPlatformId, target: string): bo
   }
   if (platform === "discord" && /^\d{16,22}$/.test(t)) return true;
   if (platform === "groupme" && /^\d{6,16}$/.test(t)) return true;
+  if (platform === "slack" && /^[CDG][A-Z0-9]{8,}$/.test(t)) return true;
+  if (platform === "telegram" && /^-?\d{5,20}$/.test(t)) return true;
   return false;
 }
 
@@ -484,11 +485,19 @@ export function attachAccountArgs(
     }
     return;
   }
+  let attached = false;
   if (acct.connectionId && (!toolDef || schemaHasProp(toolDef, "connection_id"))) {
     args.connection_id = acct.connectionId;
+    attached = true;
   }
   if (acct.accountBinding && (!toolDef || schemaHasProp(toolDef, "account_binding"))) {
     args.account_binding = acct.accountBinding;
+    attached = true;
+  }
+  if (acct.explicit && toolDef && !attached && (acct.connectionId || acct.accountBinding)) {
+    throw new Error(
+      `tool "${toolDef.name}" does not support selecting cloud account "${acct.connectionId ?? acct.accountBinding}"`,
+    );
   }
 }
 
@@ -684,9 +693,10 @@ async function resolveTargetChat(
   if (looksLikeRawChatId(spec.id, target)) {
     const trimmed = target.trim();
     if (spec.id === "groupme" && spec.listDmChatsTool) {
+      const dmArgs: Record<string, unknown> = { page_size: 100 };
+      attachAccountArgs(dmArgs, acct, tools.get(spec.listDmChatsTool));
+      let dmErr: unknown;
       try {
-        const dmArgs: Record<string, unknown> = { page_size: 100 };
-        attachAccountArgs(dmArgs, acct, tools.get(spec.listDmChatsTool));
         const dmRes = await callMcpJson(client, spec.listDmChatsTool, dmArgs);
         const dmHit = normalizeChatsFromPayload(spec.id, dmRes.data, true).find((c) => c.id === trimmed);
         if (dmHit) {
@@ -694,8 +704,23 @@ async function resolveTargetChat(
           emitWriteTarget(out);
           return out;
         }
-      } catch {
-        // Fall through to raw-ID handling.
+      } catch (err) {
+        dmErr = err;
+      }
+      if (dmErr) {
+        // Verify the numeric ID is an actual group before treating it as a group_id.
+        const grpArgs: Record<string, unknown> = { page_size: 100 };
+        attachAccountArgs(grpArgs, acct, tools.get(spec.listChatsTool));
+        const grpRes = await callMcpJson(client, spec.listChatsTool, grpArgs);
+        const grpHit = normalizeChatsFromPayload(spec.id, grpRes.data, false).find((c) => c.id === trimmed);
+        if (!grpHit) {
+          throw new Error(
+            `could not confirm whether GroupMe ID "${trimmed}" is a DM or group (DM lookup failed: ${dmErr instanceof Error ? dmErr.message : String(dmErr)})`,
+          );
+        }
+        const out = { id: grpHit.id, title: grpHit.title };
+        emitWriteTarget(out);
+        return out;
       }
     }
     const out = { id: trimmed };

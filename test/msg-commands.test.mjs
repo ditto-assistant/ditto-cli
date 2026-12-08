@@ -27,7 +27,10 @@ test("resolveChatPlatform, looksLikeRawChatId, pickAccountFromListResponse, and 
   assert.equal(looksLikeRawChatId("discord", "1499448472246419608"), true);
   assert.equal(looksLikeRawChatId("discord", "#sn118-updates"), false);
   assert.equal(looksLikeRawChatId("slack", "external:slack:C123"), true);
+  assert.equal(looksLikeRawChatId("slack", "C0123456789"), true);
   assert.equal(looksLikeRawChatId("slack", "general"), false);
+  assert.equal(looksLikeRawChatId("telegram", "-1001234567890"), true);
+  assert.equal(looksLikeRawChatId("telegram", "Saved"), false);
 
   const single = pickAccountFromListResponse(
     "discord",
@@ -82,6 +85,24 @@ test("resolveChatPlatform, looksLikeRawChatId, pickAccountFromListResponse, and 
   const autoArgs = {};
   attachAccountArgs(autoArgs, single, noAcctTool);
   assert.equal(autoArgs.account_id, undefined);
+
+  // Explicit cloud account fails when tool schema supports neither connection_id nor account_binding.
+  const explicitCloud = pickAccountFromListResponse(
+    "slack",
+    [{ id: "conn-1", label: "Work", status: "connected", account_binding: "bind-1" }],
+    "Work",
+  );
+  assert.equal(explicitCloud.explicit, true);
+  assert.throws(
+    () => attachAccountArgs({}, explicitCloud, noAcctTool),
+    /does not support selecting cloud account/,
+  );
+
+  // Disconnected-only connection lists fail instead of selecting a disconnected account.
+  assert.throws(
+    () => pickAccountFromListResponse("slack", [{ id: "conn-dead", label: "Old", status: "needs_attention" }], undefined),
+    /no connected slack account found/,
+  );
 });
 
 function runCli(base, args, { env = {}, stdin } = {}) {
