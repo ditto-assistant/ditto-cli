@@ -51,6 +51,7 @@ import { registerRelayCommands } from "./relay/commands.js";
 import { registerMcpConfigCommand } from "./agents/mcp-config.js";
 import { registerT3Commands } from "./t3/setup.js";
 import { registerToolsCommands } from "./tools-commands.js";
+import { registerMsgCommands } from "./msg-commands.js";
 import { registerGammaCommands, addChatOptions, checkChatOptions } from "./gamma/commands.js";
 import { registerAccountCommands, cmdApproveLoginCode, cmdHotkeyLogin, revokeAllSessions, type HotkeyLoginOptions } from "./gamma/account-commands.js";
 import { registerLocalSlackCommands } from "./local-slack/commands.js";
@@ -1523,6 +1524,7 @@ your own workspace or an app workspace.`,
   registerT3Commands(program);
   registerMcpConfigCommand(program);
   registerToolsCommands(program, addExamples, outputOption);
+  registerMsgCommands(program, addExamples, outputOption);
   registerCodexAppCommand(program, addExamples);
   registerSessionCommands(program, addExamples);
   registerTeleportCommands(program, addExamples);
