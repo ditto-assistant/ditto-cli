@@ -10,11 +10,15 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 import {
+  applyAutoOperationId,
+  applySchemaArgCoercion,
   extractDownloadTarget,
   extractResourceReadTarget,
   parseArgValue,
   redactUrl,
   resolveCatalogServer,
+  resolveCatalogToolName,
+  resolveServerAndTool,
   sanitizeFilename,
   sanitizeSecret,
 } from "../dist/tools-commands.js";
@@ -36,6 +40,132 @@ test("parseArgValue handles JSON literals, objects, arrays, quoted strings, and 
   assert.deepEqual(parseArgValue('{"limit":5}'), { limit: 5 });
   assert.equal(parseArgValue("application/pdf"), "application/pdf");
   assert.equal(parseArgValue("hello world"), "hello world");
+  // 64-bit Discord snowflakes exceed MAX_SAFE_INTEGER and MUST remain exact strings.
+  assert.equal(parseArgValue("1499448472246419608"), "1499448472246419608");
+  assert.equal(parseArgValue("217828620029132802"), "217828620029132802");
+  assert.equal(parseArgValue("9007199254740991"), 9007199254740991);
+  assert.equal(parseArgValue("9007199254740992"), "9007199254740992");
+});
+
+test("applySchemaArgCoercion, applyAutoOperationId, resolveCatalogToolName, and resolveServerAndTool", () => {
+  const schema = {
+    type: "object",
+    required: ["channel_id", "text", "operation_id"],
+    properties: {
+      channel_id: { type: "string" },
+      group_id: { type: "string" },
+      text: { type: "string" },
+      limit: { type: "integer" },
+      remove: { type: "boolean" },
+      operation_id: { type: "string" },
+    },
+  };
+  const args = {
+    channel_id: "1499448472246419608",
+    group_id: 12345,
+    text: true,
+    limit: 25,
+    remove: false,
+    obj_str: { nested: 1 },
+  };
+  applySchemaArgCoercion(
+    args,
+    [
+      ["group_id", "11111"],
+      ["group_id", "12345"],
+      ["text", "true"],
+      ["limit", "25"],
+      ["remove", "false"],
+      ["obj_str", '{"nested":1}'],
+    ],
+    {
+      ...schema,
+      properties: { ...schema.properties, obj_str: { type: "string" } },
+    },
+  );
+  assert.equal(args.group_id, "12345");
+  assert.equal(args.text, "true");
+  assert.equal(args.limit, 25);
+  assert.equal(args.remove, false);
+  // Parsed JSON objects/arrays are not overwritten back into raw text.
+  assert.deepEqual(args.obj_str, { nested: 1 });
+
+  const minted = applyAutoOperationId(args, schema, () => "550E8400-E29B-41D4-A716-446655440000");
+  assert.equal(minted, "550e8400-e29b-41d4-a716-446655440000");
+  assert.equal(args.operation_id, "550e8400-e29b-41d4-a716-446655440000");
+  // Existing operation_id (including empty string or non-string) is preserved.
+  assert.equal(applyAutoOperationId(args, schema, () => "11111111-1111-4111-8111-111111111111"), undefined);
+  assert.equal(args.operation_id, "550e8400-e29b-41d4-a716-446655440000");
+
+  const emptySupplied = { operation_id: "" };
+  assert.equal(applyAutoOperationId(emptySupplied, schema, () => "22222222-2222-4222-8222-222222222222"), undefined);
+  assert.equal(emptySupplied.operation_id, "");
+
+  const numericSupplied = { operation_id: 5 };
+  assert.equal(applyAutoOperationId(numericSupplied, schema, () => "22222222-2222-4222-8222-222222222222"), undefined);
+  assert.equal(numericSupplied.operation_id, 5);
+
+  // Optional string operation_id (not in `required`, matching backend#5561) still mints when omitted.
+  const optionalOpSchema = {
+    type: "object",
+    required: ["channel_id", "text"],
+    properties: { channel_id: { type: "string" }, text: { type: "string" }, operation_id: { type: "string" } },
+  };
+  const optionalArgs = { channel_id: "c1", text: "hi" };
+  assert.equal(
+    applyAutoOperationId(optionalArgs, optionalOpSchema, () => "33333333-3333-4333-8333-333333333333"),
+    "33333333-3333-4333-8333-333333333333",
+  );
+  assert.equal(optionalArgs.operation_id, "33333333-3333-4333-8333-333333333333");
+
+  // Non-string operation_id schema (e.g. integer) must NOT mint a UUID string.
+  const intOpSchema = {
+    type: "object",
+    required: ["operation_id"],
+    properties: { operation_id: { type: "integer" } },
+  };
+  const intOpArgs = {};
+  assert.equal(applyAutoOperationId(intOpArgs, intOpSchema, () => "44444444-4444-4444-8444-444444444444"), undefined);
+  assert.equal(intOpArgs.operation_id, undefined);
+
+  const catalog = {
+    endpoint: "dev",
+    approvalMode: "park",
+    clientApprovals: false,
+    servers: [
+      {
+        name: "discord",
+        url: "https://api.test/v1/mcp/discord",
+        tools: [
+          { name: "discord_send_message", tier: "gated", approval: true },
+          { name: "discord_list_channels", tier: "read", approval: false },
+        ],
+      },
+      {
+        name: "googlemessages",
+        url: "https://api.test/v1/mcp/googlemessages",
+        tools: [{ name: "google_messages_list_conversations", tier: "read", approval: false }],
+      },
+      {
+        name: "slack",
+        url: "https://api.test/v1/mcp/slack",
+        tools: [{ name: "slack_send_message", tier: "gated", approval: true }],
+      },
+    ],
+    unavailable: [],
+  };
+  const discordSrv = resolveCatalogServer(catalog, "discord");
+  assert.equal(resolveCatalogToolName(discordSrv, "send_message"), "discord_send_message");
+  assert.equal(resolveCatalogToolName(discordSrv, "discord_send_message"), "discord_send_message");
+  const gmSrv = resolveCatalogServer(catalog, "googlemessages");
+  assert.equal(resolveCatalogToolName(gmSrv, "list_conversations"), "google_messages_list_conversations");
+
+  const singleArg = resolveServerAndTool(catalog, "discord_send_message", undefined);
+  assert.equal(singleArg.resolved.alias, "discord");
+  assert.equal(singleArg.toolName, "discord_send_message");
+  const pairShorthand = resolveServerAndTool(catalog, "discord", "send_message");
+  assert.equal(pairShorthand.resolved.alias, "discord");
+  assert.equal(pairShorthand.toolName, "discord_send_message");
 });
 
 test("resolveCatalogServer matches canonical names, short aliases, separator variants, and reports disconnected servers", () => {
@@ -1334,6 +1464,198 @@ test("heyditto tools supports Slack attachment downloads via sealed URLs, MCP re
     assert.equal(rEchoJson.code, 0, rEchoJson.stderr);
     assert.ok(!rEchoJson.stdout.includes(EPHEMERAL_KEY), "ephemeral key leaked in read-resource JSON output");
     assert.ok(!rEchoJson.stdout.includes(SEALED_TOKEN), "sealed token leaked in read-resource JSON output");
+  } finally {
+    await new Promise((done) => {
+      server.closeAllConnections();
+      server.close(done);
+    });
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("heyditto tools call supports --arg-stdin, --arg-file, schema-aware string IDs, auto operation_id, and shorthand names", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "heyditto-tools-ergonomics-"));
+  const calls = [];
+  const server = http.createServer((req, res) => {
+    let rawBody = "";
+    req.on("data", (chunk) => (rawBody += chunk));
+    req.on("end", () => {
+      const base = `http://127.0.0.1:${server.address().port}`;
+      const urlPath = (req.url ?? "/").split("?")[0];
+      const sendJson = (status, payload) => {
+        res.statusCode = status;
+        res.setHeader("content-type", "application/json");
+        res.end(payload === undefined ? "" : JSON.stringify(payload));
+      };
+      if (urlPath === "/api/v5/companies") return sendJson(200, { companies: [] });
+      if (urlPath === "/api/v5/inference/endpoints") {
+        return sendJson(200, {
+          baseUrl: `${base}/v1`,
+          endpoints: [{ id: "ep-dc", slug: "dev", name: "Dev", model: "native", status: "active" }],
+        });
+      }
+      if (urlPath === "/api/v5/inference/endpoints/ep-dc/keys" && req.method === "POST") {
+        return sendJson(201, { id: "ekey-dc", endpointId: "ep-dc", name: "cli", keyHint: "4321", key: EPHEMERAL_KEY });
+      }
+      if (urlPath.startsWith("/api/v5/inference/endpoints/ep-dc/keys/") && req.method === "DELETE") {
+        return sendJson(204);
+      }
+      if (urlPath === "/v1/mcp") {
+        return sendJson(200, {
+          endpoint: "dev",
+          approvalMode: "park",
+          clientApprovals: false,
+          servers: [
+            {
+              name: "discord",
+              url: `${base}/v1/mcp/discord`,
+              tools: [{ name: "discord_send_message", tier: "gated", approval: true }],
+            },
+          ],
+          unavailable: [],
+        });
+      }
+      if (urlPath === "/v1/mcp/discord") {
+        if (req.method === "DELETE") return sendJson(200, {});
+        const rpc = rawBody ? JSON.parse(rawBody) : {};
+        if (rpc.method === "initialize") {
+          return sendJson(200, {
+            jsonrpc: "2.0",
+            id: rpc.id,
+            result: {
+              protocolVersion: rpc.params?.protocolVersion ?? "2025-03-26",
+              capabilities: { tools: {} },
+              serverInfo: { name: "ditto-discord", version: "1.0.0" },
+            },
+          });
+        }
+        if (rpc.method === "notifications/initialized") {
+          res.statusCode = 202;
+          res.end();
+          return;
+        }
+        if (rpc.method === "tools/list") {
+          return sendJson(200, {
+            jsonrpc: "2.0",
+            id: rpc.id,
+            result: {
+              tools: [
+                {
+                  name: "discord_send_message",
+                  description: "Send Discord message",
+                  inputSchema: {
+                    type: "object",
+                    required: ["channel_id", "text", "operation_id"],
+                    properties: {
+                      channel_id: { type: "string" },
+                      reply_to_message_id: { type: "string" },
+                      text: { type: "string" },
+                      operation_id: { type: "string" },
+                    },
+                  },
+                },
+              ],
+            },
+          });
+        }
+        if (rpc.method === "tools/call") {
+          calls.push(rpc.params);
+          if (rpc.params.arguments?.text === "TRIGGER_ERROR") {
+            return sendJson(200, {
+              jsonrpc: "2.0",
+              id: rpc.id,
+              result: { isError: true, content: [{ type: "text", text: "provider uncertain timeout" }] },
+            });
+          }
+          return sendJson(200, {
+            jsonrpc: "2.0",
+            id: rpc.id,
+            result: { content: [{ type: "text", text: JSON.stringify({ ok: true, received: rpc.params.arguments }) }] },
+          });
+        }
+      }
+      sendJson(404, { error: "not found" });
+    });
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+    const cfg = path.join(dir, "config");
+    const msgFile = path.join(dir, "body.md");
+    const multilineBody = "Update on v19 fixes:\n- Ready-slice-first\n- `MultipleResultsFound` fixed\n";
+    await writeFile(msgFile, multilineBody, "utf8");
+
+    // 1. Shorthand tool name + 19-digit snowflake + numeric short string ID + --arg-stdin + auto operation_id
+    const r1 = await runCli(
+      base,
+      [
+        "tools",
+        "call",
+        "discord",
+        "send_message",
+        "-a",
+        "channel_id=1499448472246419608",
+        "-a",
+        "reply_to_message_id=12345",
+        "--arg-stdin",
+        "text",
+        "--output",
+        "json",
+      ],
+      { env: { DITTO_CONFIG_DIR: cfg }, stdin: multilineBody },
+    );
+    assert.equal(r1.code, 0, r1.stderr);
+    assert.match(r1.stderr, /auto-generated operation_id=[0-9a-f-]{36}/);
+    const parsed1 = JSON.parse(r1.stdout);
+    assert.equal(parsed1.received.channel_id, "1499448472246419608");
+    assert.equal(parsed1.received.reply_to_message_id, "12345");
+    assert.equal(parsed1.received.text, multilineBody);
+    assert.match(parsed1.received.operation_id, /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
+    assert.equal(calls[0].name, "discord_send_message");
+
+    // 2. Single-arg unique tool name + --arg-file + explicit operation_id preserved
+    const r2 = await runCli(
+      base,
+      [
+        "tools",
+        "call",
+        "discord_send_message",
+        "-a",
+        "channel_id=1499448472246419608",
+        "-a",
+        "operation_id=550e8400-e29b-41d4-a716-446655440000",
+        "--arg-file",
+        `text=${msgFile}`,
+        "--output",
+        "json",
+      ],
+      { env: { DITTO_CONFIG_DIR: cfg } },
+    );
+    assert.equal(r2.code, 0, r2.stderr);
+    assert.doesNotMatch(r2.stderr, /auto-generated operation_id/);
+    const parsed2 = JSON.parse(r2.stdout);
+    assert.equal(parsed2.received.operation_id, "550e8400-e29b-41d4-a716-446655440000");
+    assert.equal(parsed2.received.text, multilineBody);
+
+    // 3. Combining --stdin and --arg-stdin fails before minting an ephemeral key.
+    const rConflict = await runCli(
+      base,
+      ["tools", "call", "discord", "send_message", "--stdin", "--arg-stdin", "text"],
+      { env: { DITTO_CONFIG_DIR: cfg }, stdin: "{}" },
+    );
+    assert.notEqual(rConflict.code, 0);
+    assert.match(rConflict.stderr, /cannot combine --arg-stdin with --stdin/);
+
+    // 4. Auto-generated operation_id is printed to stderr BEFORE callTool even if the call fails.
+    const rErr = await runCli(
+      base,
+      ["tools", "call", "discord", "send_message", "-a", "channel_id=1499448472246419608", "-a", "text=TRIGGER_ERROR"],
+      { env: { DITTO_CONFIG_DIR: cfg } },
+    );
+    assert.notEqual(rErr.code, 0);
+    assert.match(rErr.stderr, /auto-generated operation_id=[0-9a-f-]{36}/);
+    assert.match(rErr.stderr, /provider uncertain timeout/);
   } finally {
     await new Promise((done) => {
       server.closeAllConnections();
