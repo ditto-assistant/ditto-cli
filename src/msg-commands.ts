@@ -1,4 +1,3 @@
-import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import type { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import type { Command, Option } from "commander";
@@ -7,11 +6,13 @@ import { addProfileOption } from "./profiles.js";
 import {
   type DownloadTarget,
   type McpListedTool,
+  applyAutoOperationId,
   connectCatalogServer,
   downloadToolPayload,
   extractDownloadTarget,
   extractResourceReadTarget,
   listAllServerTools,
+  redactUrl,
   resolveCatalogServer,
   resolveMcpEndpoint,
   resolveToolsSessionId,
@@ -216,6 +217,7 @@ export interface ResolvedAccountContext {
   accountId?: string;
   connectionId?: string;
   accountBinding?: string;
+  explicit?: boolean;
 }
 
 export function pickAccountFromListResponse(
@@ -247,7 +249,7 @@ export function pickAccountFromListResponse(
     if (wanted) {
       const localHit = locals.find(matchLocal);
       if (localHit) {
-        return { mode: "desktop", accountId: String(localHit.account_id ?? localHit.accountId) };
+        return { mode: "desktop", accountId: String(localHit.account_id ?? localHit.accountId), explicit: true };
       }
       const cloudHit = clouds.find(matchCloud);
       if (cloudHit) {
@@ -257,6 +259,7 @@ export function pickAccountFromListResponse(
           accountBinding: typeof (cloudHit.account_binding ?? cloudHit.accountBinding) === "string"
             ? String(cloudHit.account_binding ?? cloudHit.accountBinding)
             : undefined,
+          explicit: true,
         };
       }
       throw new Error(`no ${platform} account matching "${requestedAccount}"`);
@@ -306,6 +309,7 @@ export function pickAccountFromListResponse(
       accountBinding: typeof (hit.account_binding ?? hit.accountBinding) === "string"
         ? String(hit.account_binding ?? hit.accountBinding)
         : undefined,
+      explicit: true,
     };
   }
   if (pool.length === 1) {
@@ -383,7 +387,11 @@ export function looksLikeRawChatId(platform: ChatPlatformId, target: string): bo
   return false;
 }
 
-export function matchChatCandidate(chats: NormalizedChat[], query: string): NormalizedChat {
+export function matchChatCandidate(
+  chats: NormalizedChat[],
+  query: string,
+  options?: { exactOnly?: boolean },
+): NormalizedChat {
   const trimmed = query.trim();
   const stripped = trimmed.replace(/^[#@]+/, "").toLowerCase();
   const exactId = chats.find((c) => c.id === trimmed);
@@ -391,15 +399,33 @@ export function matchChatCandidate(chats: NormalizedChat[], query: string): Norm
 
   const exactTitle = chats.filter((c) => c.title.replace(/^[#@]+/, "").toLowerCase() === stripped);
   if (exactTitle.length === 1) return exactTitle[0];
+  if (exactTitle.length > 1) {
+    const candidates = exactTitle
+      .slice(0, 8)
+      .map((c) => `${c.id} (${c.guildName ? `${c.guildName} / ` : ""}${c.title})`)
+      .join(", ");
+    throw new Error(`chat "${query}" is ambiguous. Matches: ${candidates}. Pass the exact ID.`);
+  }
 
   const partial = chats.filter((c) => {
     const label = c.guildName ? `${c.guildName} / ${c.title}` : c.title;
     return label.toLowerCase().includes(stripped);
   });
+  if (options?.exactOnly) {
+    if (partial.length > 0) {
+      const candidates = partial
+        .slice(0, 8)
+        .map((c) => `${c.id} (${c.guildName ? `${c.guildName} / ` : ""}${c.title})`)
+        .join(", ");
+      throw new Error(
+        `chat "${query}" did not match an exact chat title or ID for this write command. Close matches: ${candidates}. Pass the exact title or ID.`,
+      );
+    }
+    throw new Error(`no chat matching "${query}" found. Run \`heyditto msg ls ${chats[0]?.platform ?? ""}\` to see available chats.`);
+  }
   if (partial.length === 1) return partial[0];
-
-  if (exactTitle.length > 1 || partial.length > 1) {
-    const candidates = (exactTitle.length > 1 ? exactTitle : partial)
+  if (partial.length > 1) {
+    const candidates = partial
       .slice(0, 8)
       .map((c) => `${c.id} (${c.guildName ? `${c.guildName} / ` : ""}${c.title})`)
       .join(", ");
@@ -441,13 +467,19 @@ async function readTextBody(parts: string[] | undefined, opts: { stdin?: boolean
   return inline;
 }
 
-function attachAccountArgs(
+export function attachAccountArgs(
   args: Record<string, unknown>,
   acct: ResolvedAccountContext,
   toolDef: McpListedTool | undefined,
 ): void {
   if (acct.mode === "desktop") {
-    if (acct.accountId && (!toolDef || schemaHasProp(toolDef, "account_id"))) {
+    if (acct.accountId) {
+      if (toolDef && !schemaHasProp(toolDef, "account_id")) {
+        if (acct.explicit) {
+          throw new Error(`tool "${toolDef.name}" does not support selecting desktop account "${acct.accountId}"`);
+        }
+        return;
+      }
       args.account_id = acct.accountId;
     }
     return;
@@ -458,6 +490,44 @@ function attachAccountArgs(
   if (acct.accountBinding && (!toolDef || schemaHasProp(toolDef, "account_binding"))) {
     args.account_binding = acct.accountBinding;
   }
+}
+
+function attachOperationId(
+  args: Record<string, unknown>,
+  toolDef: McpListedTool | undefined,
+  explicitOperationId?: string,
+): void {
+  if (explicitOperationId !== undefined) {
+    args.operation_id = explicitOperationId.trim().toLowerCase();
+    return;
+  }
+  const generated = applyAutoOperationId(args, toolDef?.inputSchema);
+  if (generated) {
+    process.stderr.write(
+      `note: operation_id=${generated} (re-run with --operation-id ${generated} to retry safely)\n`,
+    );
+  }
+}
+
+function redactUrlsInPayload(value: unknown): unknown {
+  if (typeof value === "string") {
+    return /^https?:\/\/|^[a-z0-9+.-]+:\/\/.+\?/i.test(value) ? redactUrl(value) : value;
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => redactUrlsInPayload(item));
+  }
+  if (isRecord(value)) {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value)) {
+      if ((k === "download_url" || k === "s3url" || k === "url") && typeof v === "string") {
+        out[k] = redactUrl(v);
+      } else {
+        out[k] = redactUrlsInPayload(v);
+      }
+    }
+    return out;
+  }
+  return value;
 }
 
 function attachChatIdArg(
@@ -602,13 +672,41 @@ async function resolveTargetChat(
   tools: Map<string, McpListedTool>,
   acct: ResolvedAccountContext,
   target: string,
-): Promise<{ id: string; isDm?: boolean }> {
+  options?: { forWrite?: boolean },
+): Promise<{ id: string; isDm?: boolean; title?: string; guildName?: string }> {
+  const emitWriteTarget = (resolved: { id: string; title?: string; guildName?: string }) => {
+    if (!options?.forWrite) return;
+    const label = resolved.title
+      ? ` (${resolved.guildName ? `${resolved.guildName} / ` : ""}${resolved.title})`
+      : "";
+    process.stderr.write(`note: target=${resolved.id}${label}\n`);
+  };
   if (looksLikeRawChatId(spec.id, target)) {
-    return { id: target.trim() };
+    const trimmed = target.trim();
+    if (spec.id === "groupme" && spec.listDmChatsTool) {
+      try {
+        const dmArgs: Record<string, unknown> = { page_size: 100 };
+        attachAccountArgs(dmArgs, acct, tools.get(spec.listDmChatsTool));
+        const dmRes = await callMcpJson(client, spec.listDmChatsTool, dmArgs);
+        const dmHit = normalizeChatsFromPayload(spec.id, dmRes.data, true).find((c) => c.id === trimmed);
+        if (dmHit) {
+          const out = { id: dmHit.id, isDm: true, title: dmHit.title };
+          emitWriteTarget(out);
+          return out;
+        }
+      } catch {
+        // Fall through to raw-ID handling.
+      }
+    }
+    const out = { id: trimmed };
+    emitWriteTarget(out);
+    return out;
   }
   const chats = await listPlatformChats(client, spec, tools, acct, target.replace(/^[#@]+/, ""), 100);
-  const hit = matchChatCandidate(chats, target);
-  return { id: hit.id, isDm: hit.isDm };
+  const hit = matchChatCandidate(chats, target, { exactOnly: options?.forWrite });
+  const out = { id: hit.id, isDm: hit.isDm, title: hit.title, guildName: hit.guildName };
+  emitWriteTarget(out);
+  return out;
 }
 
 function formatMessageRow(m: Record<string, unknown>): string {
@@ -666,21 +764,31 @@ export function registerMsgCommands(
             const catalog = await fetchMcpCatalog(baseUrl, apiKey, sessionId);
             const out: NormalizedChat[] = [];
             for (const spec of Object.values(PLATFORMS)) {
-              const srv = catalog.servers.find((s) => s.name === spec.serverAlias && s.tools.length > 0);
-              if (!srv) continue;
-              const client = await connectCatalogServer(srv, baseUrl, apiKey, sessionId);
-              try {
-                const tools = new Map<string, McpListedTool>();
+              const srv = (() => {
                 try {
-                  for (const t of await listAllServerTools(client)) tools.set(t.name, t);
+                  return resolveCatalogServer(catalog, spec.serverAlias).server;
                 } catch {
-                  // best-effort
+                  return undefined;
                 }
-                const acct = await resolveAccountIfNeeded(client, spec, tools.get(spec.listChatsTool), opts.account);
-                const rows = await listPlatformChats(client, spec, tools, acct, opts.query, limit);
-                out.push(...rows);
-              } finally {
-                await client.close().catch(() => undefined);
+              })();
+              if (!srv || srv.tools.length === 0) continue;
+              try {
+                const client = await connectCatalogServer(srv, baseUrl, apiKey, sessionId);
+                try {
+                  const tools = new Map<string, McpListedTool>();
+                  try {
+                    for (const t of await listAllServerTools(client)) tools.set(t.name, t);
+                  } catch {
+                    // best-effort
+                  }
+                  const acct = await resolveAccountIfNeeded(client, spec, tools.get(spec.listChatsTool), opts.account);
+                  const rows = await listPlatformChats(client, spec, tools, acct, opts.query, limit);
+                  out.push(...rows);
+                } finally {
+                  await client.close().catch(() => undefined);
+                }
+              } catch (err) {
+                process.stderr.write(`warning: ${spec.id}: ${err instanceof Error ? err.message : String(err)}\n`);
               }
             }
             return out;
@@ -826,7 +934,7 @@ export function registerMsgCommands(
               // GroupMe DMs use groupme_send_composed_message when available.
               const baseSendDef = tools.get(spec.sendTool);
               const acct = await resolveAccountIfNeeded(client, spec, baseSendDef, opts.account);
-              const chat = await resolveTargetChat(client, spec, tools, acct, chatArg);
+              const chat = await resolveTargetChat(client, spec, tools, acct, chatArg, { forWrite: true });
               let toolName = spec.sendTool;
               if (spec.id === "groupme" && (chat.isDm || opts.reply) && tools.has("groupme_send_composed_message")) {
                 toolName = "groupme_send_composed_message";
@@ -842,11 +950,7 @@ export function registerMsgCommands(
                   args.reply_to_message_id = opts.reply;
                 }
               }
-              if (opts.operationId) {
-                args.operation_id = opts.operationId.trim().toLowerCase();
-              } else if (schemaRequires(sendDef, "operation_id")) {
-                args.operation_id = randomUUID();
-              }
+              attachOperationId(args, sendDef, opts.operationId);
               return (await callMcpJson(client, toolName, args)).data;
             });
             printOut(opts, data, () => JSON.stringify(data, null, 2));
@@ -869,6 +973,7 @@ export function registerMsgCommands(
         .argument("<message-id>", "message ID")
         .argument("[emoji]", "Unicode emoji (e.g. 👍)")
         .option("--remove", "remove your reaction")
+        .option("--operation-id <uuid>", "explicit idempotency UUID (auto-generated if omitted)")
         .option("--account <id|name>", "account or connection ID/handle")
         .option("-e, --endpoint <endpoint>", "endpoint slug, name, or id")
         .option("--session <id>", "MCP session id")
@@ -880,7 +985,7 @@ export function registerMsgCommands(
             chatArg: string,
             messageId: string,
             emoji: string | undefined,
-            opts: MsgBaseOptions & { remove?: boolean },
+            opts: MsgBaseOptions & { remove?: boolean; operationId?: string },
           ) => {
             const spec = resolveChatPlatform(platformArg);
             const toolName = opts.remove && spec.unlikeTool ? spec.unlikeTool : spec.reactTool;
@@ -888,7 +993,7 @@ export function registerMsgCommands(
             const data = await withPlatformClient(spec, opts, async ({ client, tools }) => {
               const def = tools.get(toolName);
               const acct = await resolveAccountIfNeeded(client, spec, def, opts.account);
-              const chat = await resolveTargetChat(client, spec, tools, acct, chatArg);
+              const chat = await resolveTargetChat(client, spec, tools, acct, chatArg, { forWrite: true });
               const args: Record<string, unknown> = { message_id: messageId };
               attachAccountArgs(args, acct, def);
               attachChatIdArg(args, spec, acct, chat, def);
@@ -903,9 +1008,7 @@ export function registerMsgCommands(
                 if (emoji) args.emoji = emoji;
                 if (opts.remove) args.remove = true;
               }
-              if (schemaRequires(def, "operation_id")) {
-                args.operation_id = randomUUID();
-              }
+              attachOperationId(args, def, opts.operationId);
               return (await callMcpJson(client, toolName, args)).data;
             });
             printOut(opts, data, () => JSON.stringify(data, null, 2));
@@ -928,6 +1031,7 @@ export function registerMsgCommands(
         .argument("[text...]", "replacement text (or pass --stdin / --file)")
         .option("--stdin", "read replacement text from stdin")
         .option("--file <path>", "read replacement text from file")
+        .option("--operation-id <uuid>", "explicit idempotency UUID (auto-generated if omitted)")
         .option("--account <id|name>", "account or connection ID/handle")
         .option("-e, --endpoint <endpoint>", "endpoint slug, name, or id")
         .option("--session <id>", "MCP session id")
@@ -939,7 +1043,7 @@ export function registerMsgCommands(
             chatArg: string,
             messageId: string,
             textParts: string[],
-            opts: MsgBaseOptions & { stdin?: boolean; file?: string },
+            opts: MsgBaseOptions & { stdin?: boolean; file?: string; operationId?: string },
           ) => {
             const spec = resolveChatPlatform(platformArg);
             if (!spec.editTool) throw new Error(`${spec.id} does not support editing messages`);
@@ -947,11 +1051,11 @@ export function registerMsgCommands(
             const data = await withPlatformClient(spec, opts, async ({ client, tools }) => {
               const def = tools.get(spec.editTool!);
               const acct = await resolveAccountIfNeeded(client, spec, def, opts.account);
-              const chat = await resolveTargetChat(client, spec, tools, acct, chatArg);
+              const chat = await resolveTargetChat(client, spec, tools, acct, chatArg, { forWrite: true });
               const args: Record<string, unknown> = { message_id: messageId, text };
               attachAccountArgs(args, acct, def);
               attachChatIdArg(args, spec, acct, chat, def);
-              if (schemaRequires(def, "operation_id")) args.operation_id = randomUUID();
+              attachOperationId(args, def, opts.operationId);
               return (await callMcpJson(client, spec.editTool!, args)).data;
             });
             printOut(opts, data, () => JSON.stringify(data, null, 2));
@@ -971,27 +1075,35 @@ export function registerMsgCommands(
         .argument("<platform>", "platform (discord, telegram, groupme)")
         .argument("<chat>", "chat name or ID")
         .argument("<message-id>", "message ID")
+        .option("--operation-id <uuid>", "explicit idempotency UUID (auto-generated if omitted)")
         .option("--account <id|name>", "account or connection ID/handle")
         .option("-e, --endpoint <endpoint>", "endpoint slug, name, or id")
         .option("--session <id>", "MCP session id")
         .option("--json", "print machine-readable JSON output")
         .addOption(outputOption())
-        .action(async (platformArg: string, chatArg: string, messageId: string, opts: MsgBaseOptions) => {
-          const spec = resolveChatPlatform(platformArg);
-          if (!spec.deleteTool) throw new Error(`${spec.id} does not support deleting messages`);
-          const data = await withPlatformClient(spec, opts, async ({ client, tools }) => {
-            const def = tools.get(spec.deleteTool!);
-            const acct = await resolveAccountIfNeeded(client, spec, def, opts.account);
-            const chat = await resolveTargetChat(client, spec, tools, acct, chatArg);
-            const args: Record<string, unknown> = { message_id: messageId };
-            attachAccountArgs(args, acct, def);
-            attachChatIdArg(args, spec, acct, chat, def);
-            if (schemaRequires(def, "operation_id")) args.operation_id = randomUUID();
-            if (schemaRequires(def, "for_everyone")) args.for_everyone = true;
-            return (await callMcpJson(client, spec.deleteTool!, args)).data;
-          });
-          printOut(opts, data, () => JSON.stringify(data, null, 2));
-        }),
+        .action(
+          async (
+            platformArg: string,
+            chatArg: string,
+            messageId: string,
+            opts: MsgBaseOptions & { operationId?: string },
+          ) => {
+            const spec = resolveChatPlatform(platformArg);
+            if (!spec.deleteTool) throw new Error(`${spec.id} does not support deleting messages`);
+            const data = await withPlatformClient(spec, opts, async ({ client, tools }) => {
+              const def = tools.get(spec.deleteTool!);
+              const acct = await resolveAccountIfNeeded(client, spec, def, opts.account);
+              const chat = await resolveTargetChat(client, spec, tools, acct, chatArg, { forWrite: true });
+              const args: Record<string, unknown> = { message_id: messageId };
+              attachAccountArgs(args, acct, def);
+              attachChatIdArg(args, spec, acct, chat, def);
+              attachOperationId(args, def, opts.operationId);
+              if (schemaRequires(def, "for_everyone")) args.for_everyone = true;
+              return (await callMcpJson(client, spec.deleteTool!, args)).data;
+            });
+            printOut(opts, data, () => JSON.stringify(data, null, 2));
+          },
+        ),
     ),
     `  heyditto msg delete discord "#sn118-updates" 14994499123456`,
   );
@@ -1008,6 +1120,7 @@ export function registerMsgCommands(
         .option("-c, --chat <chat>", "chat name or ID")
         .option("--message-id <id>", "message ID (required for GroupMe; optional for Slack)")
         .option("-o, --out <path-or-dir>", "save downloaded file to path or directory (Slack)")
+        .option("--operation-id <uuid>", "explicit idempotency UUID (auto-generated if omitted)")
         .option("--account <id|name>", "account or connection ID/handle")
         .option("-e, --endpoint <endpoint>", "endpoint slug, name, or id")
         .option("--session <id>", "MCP session id")
@@ -1017,7 +1130,7 @@ export function registerMsgCommands(
           async (
             platformArg: string,
             idArg: string,
-            opts: MsgBaseOptions & { chat?: string; messageId?: string; out?: string },
+            opts: MsgBaseOptions & { chat?: string; messageId?: string; out?: string; operationId?: string },
           ) => {
             const spec = resolveChatPlatform(platformArg);
             if (!spec.downloadTool) throw new Error(`${spec.id} does not support attachment downloads`);
@@ -1039,8 +1152,8 @@ export function registerMsgCommands(
               } else if (spec.id === "groupme") {
                 args.file_id = idArg;
                 if (opts.messageId) args.message_id = opts.messageId;
-                if (schemaRequires(def, "operation_id")) args.operation_id = randomUUID();
               }
+              attachOperationId(args, def, opts.operationId);
               const { raw, data } = await callMcpJson(client, spec.downloadTool!, args);
               if (opts.out) {
                 const target = extractDownloadTarget(raw);
@@ -1060,7 +1173,7 @@ export function registerMsgCommands(
                 const saved = await downloadToolPayload(resolvedTarget, opts.out, { timeoutMs: DEFAULT_TIMEOUT_MS });
                 return { downloaded: saved };
               }
-              return { data };
+              return { data: redactUrlsInPayload(data) };
             });
             if ("downloaded" in result && result.downloaded) {
               const d = result.downloaded;

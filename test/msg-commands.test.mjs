@@ -8,6 +8,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 import {
+  attachAccountArgs,
   looksLikeRawChatId,
   matchChatCandidate,
   pickAccountFromListResponse,
@@ -58,6 +59,29 @@ test("resolveChatPlatform, looksLikeRawChatId, pickAccountFromListResponse, and 
   assert.equal(matchChatCandidate(chats, "#sn118-updates").id, "1499448472246419608");
   assert.equal(matchChatCandidate(chats, "sn118").id, "1499448472246419608");
   assert.throws(() => matchChatCandidate(chats, "Ditto"), /ambiguous/);
+
+  // Write commands use exactOnly: never guess on a substring match.
+  assert.equal(matchChatCandidate(chats, "#sn118-updates", { exactOnly: true }).id, "1499448472246419608");
+  assert.throws(
+    () => matchChatCandidate(chats, "sn118", { exactOnly: true }),
+    /did not match an exact chat title or ID.*sn118-updates/,
+  );
+
+  // Explicit desktop account fails when tool schema omits account_id; automatic selection stays non-fatal.
+  const explicitDesktop = pickAccountFromListResponse(
+    "discord",
+    { local_accounts: [{ account_id: "217828620029132802", displayName: "Peyton", connected: true }], connections: [] },
+    "Peyton",
+  );
+  assert.equal(explicitDesktop.explicit, true);
+  const noAcctTool = { name: "discord_cloud_only", inputSchema: { type: "object", properties: { session_id: { type: "string" } } } };
+  assert.throws(
+    () => attachAccountArgs({}, explicitDesktop, noAcctTool),
+    /does not support selecting desktop account/,
+  );
+  const autoArgs = {};
+  attachAccountArgs(autoArgs, single, noAcctTool);
+  assert.equal(autoArgs.account_id, undefined);
 });
 
 function runCli(base, args, { env = {}, stdin } = {}) {
@@ -120,7 +144,7 @@ test("heyditto msg ls, read, send (--stdin, #channel resolution, auto operation_
           clientApprovals: false,
           servers: [
             {
-              name: "discord",
+              name: "Discord",
               url: `${base}/v1/mcp/discord`,
               tools: [
                 { name: "discord_list_connections", tier: "read", approval: false },
@@ -128,6 +152,24 @@ test("heyditto msg ls, read, send (--stdin, #channel resolution, auto operation_
                 { name: "discord_read_messages", tier: "read", approval: false },
                 { name: "discord_send_message", tier: "gated", approval: true },
                 { name: "discord_react_message", tier: "gated", approval: true },
+              ],
+            },
+            {
+              name: "slack",
+              url: `${base}/v1/mcp/slack`,
+              tools: [
+                { name: "slack_personal_list_connections", tier: "read", approval: false },
+                { name: "slack_personal_list_threads", tier: "read", approval: false },
+              ],
+            },
+            {
+              name: "groupme",
+              url: `${base}/v1/mcp/groupme`,
+              tools: [
+                { name: "groupme_list_connections", tier: "read", approval: false },
+                { name: "groupme_list_groups", tier: "read", approval: false },
+                { name: "groupme_list_chats", tier: "read", approval: false },
+                { name: "groupme_read_messages", tier: "read", approval: false },
               ],
             },
           ],
@@ -172,7 +214,7 @@ test("heyditto msg ls, read, send (--stdin, #channel resolution, auto operation_
                   name: "discord_send_message",
                   inputSchema: {
                     type: "object",
-                    required: ["channel_id", "text", "operation_id"],
+                    required: ["channel_id", "text"],
                     properties: {
                       account_id: { type: "string" },
                       channel_id: { type: "string" },
@@ -241,10 +283,83 @@ test("heyditto msg ls, read, send (--stdin, #channel resolution, auto operation_
             });
           }
           if (name === "discord_send_message" || name === "discord_react_message") {
+            if (args?.text === "TRIGGER_SEND_ERR") {
+              return sendJson(200, {
+                jsonrpc: "2.0",
+                id: rpc.id,
+                result: { isError: true, content: [{ type: "text", text: "uncertain timeout" }] },
+              });
+            }
             return sendJson(200, {
               jsonrpc: "2.0",
               id: rpc.id,
               result: { content: [{ type: "text", text: JSON.stringify({ sent: true, received: args }) }] },
+            });
+          }
+        }
+      }
+      if (urlPath === "/v1/mcp/slack") {
+        // Deliberately fail Slack to test all-platform `msg ls` error isolation.
+        return sendJson(503, { error: "slack temporarily down" });
+      }
+      if (urlPath === "/v1/mcp/groupme") {
+        if (req.method === "DELETE") return sendJson(200, {});
+        const rpc = rawBody ? JSON.parse(rawBody) : {};
+        if (rpc.method === "initialize") {
+          return sendJson(200, {
+            jsonrpc: "2.0",
+            id: rpc.id,
+            result: {
+              protocolVersion: rpc.params?.protocolVersion ?? "2025-03-26",
+              capabilities: { tools: {} },
+              serverInfo: { name: "ditto-groupme", version: "1.0.0" },
+            },
+          });
+        }
+        if (rpc.method === "notifications/initialized") {
+          res.statusCode = 202;
+          res.end();
+          return;
+        }
+        if (rpc.method === "tools/list") {
+          return sendJson(200, {
+            jsonrpc: "2.0",
+            id: rpc.id,
+            result: {
+              tools: [
+                { name: "groupme_list_groups", inputSchema: { type: "object", properties: { page_size: { type: "integer" } } } },
+                { name: "groupme_list_chats", inputSchema: { type: "object", properties: { page_size: { type: "integer" } } } },
+                {
+                  name: "groupme_read_messages",
+                  inputSchema: {
+                    type: "object",
+                    properties: { group_id: { type: "string" }, other_user_id: { type: "string" }, limit: { type: "integer" } },
+                  },
+                },
+              ],
+            },
+          });
+        }
+        if (rpc.method === "tools/call") {
+          calls.push(rpc.params);
+          const { name, arguments: args } = rpc.params;
+          if (name === "groupme_list_groups") {
+            return sendJson(200, { jsonrpc: "2.0", id: rpc.id, result: { content: [{ type: "text", text: JSON.stringify({ items: [] }) }] } });
+          }
+          if (name === "groupme_list_chats") {
+            return sendJson(200, {
+              jsonrpc: "2.0",
+              id: rpc.id,
+              result: {
+                content: [{ type: "text", text: JSON.stringify({ items: [{ other_user: { id: "9876543", name: "Alex" } }] }) }],
+              },
+            });
+          }
+          if (name === "groupme_read_messages") {
+            return sendJson(200, {
+              jsonrpc: "2.0",
+              id: rpc.id,
+              result: { content: [{ type: "text", text: JSON.stringify({ messages: [], received: args }) }] },
             });
           }
         }
@@ -271,12 +386,41 @@ test("heyditto msg ls, read, send (--stdin, #channel resolution, auto operation_
       stdin: body,
     });
     assert.equal(send.code, 0, send.stderr);
+    assert.match(send.stderr, /note: target=1499448472246419608 \(Ditto \/ sn118-updates\)/);
+    assert.match(send.stderr, /note: operation_id=[0-9a-f-]{36}/);
     const sendParsed = JSON.parse(send.stdout);
     assert.equal(sendParsed.received.channel_id, "1499448472246419608");
     assert.equal(sendParsed.received.account_id, "217828620029132802");
     assert.equal(sendParsed.received.reply_to_message_id, "m-1");
     assert.equal(sendParsed.received.text, body);
     assert.match(sendParsed.received.operation_id, /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
+
+    // Write commands reject substring guesses fail-closed.
+    const sendPartial = await runCli(base, ["msg", "send", "discord", "sn118", "oops"], { env: { DITTO_CONFIG_DIR: cfg } });
+    assert.notEqual(sendPartial.code, 0);
+    assert.match(sendPartial.stderr, /did not match an exact chat title or ID/);
+
+    // Failed send STILL prints operation_id to stderr before the call so the user can retry safely.
+    const sendErr = await runCli(base, ["msg", "send", "discord", "#sn118-updates", "TRIGGER_SEND_ERR"], {
+      env: { DITTO_CONFIG_DIR: cfg },
+    });
+    assert.notEqual(sendErr.code, 0);
+    assert.match(sendErr.stderr, /note: operation_id=[0-9a-f-]{36}/);
+    assert.match(sendErr.stderr, /uncertain timeout/);
+
+    // All-platform `msg ls` matches case-insensitive `Discord` and survives `slack` failing.
+    const lsAll = await runCli(base, ["msg", "ls", "--json"], { env: { DITTO_CONFIG_DIR: cfg } });
+    assert.equal(lsAll.code, 0, lsAll.stderr);
+    assert.match(lsAll.stderr, /warning: slack:/);
+    const allParsed = JSON.parse(lsAll.stdout);
+    assert.ok(allParsed.chats.some((c) => c.platform === "discord" && c.id === "1499448472246419608"));
+
+    // Numeric GroupMe DM ID resolves via groupme_list_chats and sends other_user_id (not group_id).
+    const gmRead = await runCli(base, ["msg", "read", "groupme", "9876543", "--json"], { env: { DITTO_CONFIG_DIR: cfg } });
+    assert.equal(gmRead.code, 0, gmRead.stderr);
+    const gmParsed = JSON.parse(gmRead.stdout);
+    assert.equal(gmParsed.received.other_user_id, "9876543");
+    assert.equal(gmParsed.received.group_id, undefined);
 
     const react = await runCli(base, ["msg", "react", "discord", "1499448472246419608", "m-1", "🔥", "--json"], {
       env: { DITTO_CONFIG_DIR: cfg },
