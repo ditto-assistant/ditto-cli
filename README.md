@@ -259,7 +259,8 @@ heyditto code run "<prompt>" [--repo <url> --harness pi|claude-code|codex --mode
 heyditto code followup <job-id> "<prompt>" [--repo <url> --publish --deploy --space <alias>]
 heyditto code list | status <job-id> | events <job-id> | artifacts <job-id> | files <job-id> | read-file <job-id> <path> | cancel <job-id>
 heyditto code settle <thread-id> | unsettle <thread-id> | prs <thread-id> [--refresh]
-heyditto tools list [server] [--search <q>] | describe <server> <tool> | call <server> <tool> [--arg k=v] [--download <path>] | read-resource <server> <uri> [--download <path>]
+heyditto tools [servers] [--endpoint <slug> | --personal] [--json]
+heyditto tools list [server] [--search <q>] [--endpoint <slug> | --personal] | describe <server> <tool> | call <server> <tool> [--arg k=v] [--download <path>] | read-resource <server> <uri> [--download <path>] | refresh [server] [--all]
 heyditto apps list|create|show|update|oidc|icon|origins|secret|consent|endpoints ...
 heyditto teleport [path] [--cloud | --cloud-local --host <id> --harness pi|claude-code|codex]
 heyditto teleport push|pull|list|status|verify|generations|targets|plan|archive|rm ...
@@ -270,10 +271,18 @@ heyditto feedback "<concise report>" --title "<title>" [--tool <name> --include-
 heyditto status | config | logout
 ```
 
+By default, `heyditto tools` (`servers`, `list`, `describe`, `call`, `read-resource`) resolves
+your signed-in **personal Ditto account's** connected apps, personal custom MCP servers, and
+personal chat connectors — independent of any active Router endpoint or repository `.ditto`
+profile. Pass `--endpoint <slug>` (or `--profile <name>` / `DITTO_PROFILE=<name>`) to attach
+to a specific Router endpoint's MCP catalog instead; pass `--personal` to force personal
+account mode even when `DITTO_PROFILE` is set.
+
 ## Environment Variables
 
 - `DITTO_API_KEY`: static `ditto_mcp_` API key (overrides config file).
 - `DITTO_API_BASE`: API origin (default `https://api.heyditto.ai`).
+- `DITTO_PROFILE`: named endpoint profile override for the current shell (overridden by `--endpoint` or `--personal` on `heyditto tools`).
 - `DITTO_CONFIG_DIR`: config and `updates/` directory (default `~/.config/heyditto/cli`).
 - `DITTO_CLI_AUTO_UPDATE=0` / `DISABLE_AUTOUPDATER=1`: disable background update checks.
 - `DITTO_CLI_PINNED=1`: bypass cached self-updates and run the installed package.

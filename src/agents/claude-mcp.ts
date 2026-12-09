@@ -67,6 +67,8 @@ export interface McpUnavailableSource {
 
 /** GET /v1/mcp. */
 export interface McpCatalog {
+  /** "personal" (signed-in account) or "endpoint" (explicit Router endpoint); absent on older backends. */
+  scope?: "personal" | "endpoint" | string;
   endpoint: string;
   approvalMode: string;
   clientApprovals: boolean;
