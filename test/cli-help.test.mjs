@@ -219,13 +219,22 @@ test("endpoints set --help documents the enum choices it validates", () => {
   }
 });
 
-test("tools and mcp --help expose connected-app tool discovery, schema, call, and download", () => {
+test("tools and mcp --help expose personal-account default, endpoint attachment, schema, call, and download", () => {
   const toolsHelp = run(["tools", "--help"]);
   assert.equal(toolsHelp.status, 0);
   assert.match(toolsHelp.stdout, /servers/);
   assert.match(toolsHelp.stdout, /list/);
   assert.match(toolsHelp.stdout, /describe/);
   assert.match(toolsHelp.stdout, /call/);
+  assert.match(toolsHelp.stdout, /personal/i);
+  assert.match(toolsHelp.stdout, /--endpoint/);
+  assert.match(toolsHelp.stdout, /--personal/);
+
+  const serversHelp = run(["tools", "servers", "--help"]);
+  assert.equal(serversHelp.status, 0);
+  assert.match(serversHelp.stdout, /--endpoint/);
+  assert.match(serversHelp.stdout, /--personal/);
+  assert.match(serversHelp.stdout, /--profile/);
 
   const callHelp = run(["tools", "call", "--help"]);
   assert.equal(callHelp.status, 0);
@@ -233,6 +242,8 @@ test("tools and mcp --help expose connected-app tool discovery, schema, call, an
   assert.match(callHelp.stdout, /--stdin/);
   assert.match(callHelp.stdout, /--arg/);
   assert.match(callHelp.stdout, /--download/);
+  assert.match(callHelp.stdout, /--endpoint/);
+  assert.match(callHelp.stdout, /--personal/);
 
   const mcpHelp = run(["mcp", "--help"]);
   assert.equal(mcpHelp.status, 0);

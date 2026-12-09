@@ -8,6 +8,8 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import type { Command, Option } from "commander";
 import {
   type InferenceEndpoint,
+  NO_KEY_MESSAGE,
+  apiBase,
   createKey,
   findEndpoint,
   listEndpoints,
@@ -21,11 +23,11 @@ import {
   fetchMcpCatalog,
   mcpUnavailableLines,
 } from "./agents/claude-mcp.js";
-import { clientHeaders, packageName, packageVersion } from "./config.js";
+import { clientHeaders, packageName, packageVersion, resolveApiKey } from "./config.js";
 import { findProfileEndpoint, repoDefaultProfile } from "./dittoconfig/profiles.js";
 import { SESSION_ID_PATTERN, resolveActiveSession } from "./mcp-session.js";
 import { cmdMCPRefresh } from "./mcp-refresh-command.js";
-import { addProfileOption, explicitProfileEndpoint, readDefaultEndpoint } from "./profiles.js";
+import { addProfileOption, explicitProfileEndpoint, readDefaultEndpoint, requestedProfile } from "./profiles.js";
 
 const DEFAULT_CALL_TIMEOUT_SECONDS = 120;
 const MAX_TOOL_LIST_PAGES = 50;
@@ -35,9 +37,56 @@ export interface ResolvedMcpEndpoint {
   baseUrl: string;
 }
 
+export type ResolvedToolsTarget =
+  | { mode: "personal"; baseUrl: string; explicitPersonal?: boolean }
+  | { mode: "endpoint"; endpoint: InferenceEndpoint; baseUrl: string };
+
 /**
- * Resolves the active inference endpoint for MCP catalog commands (`mcp-config`
- * and `tools`). Precedence matches `heyditto claude` / `mcp-config`:
+ * Resolves the target for `heyditto tools` (`servers`, `list`, `describe`,
+ * `call`, `read-resource`):
+ *   1. `--personal` (errors with `--endpoint` or `--profile`; overrides `DITTO_PROFILE`)
+ *   2. explicit `--endpoint <slug|name|id>`
+ *   3. explicit `--profile <name>` or `DITTO_PROFILE=<name>`
+ *   4. default: the signed-in user's personal Ditto account (not scoped to an
+ *      active Router endpoint or repository `.ditto` profile)
+ */
+export async function resolveToolsTarget(
+  options: { endpoint?: string; personal?: boolean } = {},
+): Promise<ResolvedToolsTarget> {
+  const explicitEndpoint = options.endpoint?.trim();
+  if (options.endpoint !== undefined && !explicitEndpoint) {
+    throw new Error("--endpoint requires a non-empty endpoint slug (omit it to use your personal account)");
+  }
+  const profileReq = requestedProfile();
+  if (options.personal) {
+    if (explicitEndpoint) {
+      throw new Error("cannot combine --personal with --endpoint");
+    }
+    if (profileReq?.source === "flag") {
+      throw new Error("cannot combine --personal with --profile");
+    }
+    return { mode: "personal", baseUrl: `${apiBase()}/v1`, explicitPersonal: true };
+  }
+
+  const explicit = explicitEndpoint || (await explicitProfileEndpoint())?.endpoint;
+  if (!explicit) {
+    return { mode: "personal", baseUrl: `${apiBase()}/v1` };
+  }
+
+  const { endpoints, baseUrl } = await listEndpoints();
+  const endpoint = findEndpoint(endpoints, explicit);
+  if (!endpoint) {
+    const available = endpoints.map((e) => e.slug).join(", ");
+    throw new Error(
+      `No endpoint named "${explicit}"${available ? `. Available: ${available}` : " (no endpoints configured; create one with `heyditto endpoints create`)"}`,
+    );
+  }
+  return { mode: "endpoint", endpoint, baseUrl };
+}
+
+/**
+ * Resolves the active inference endpoint for Router-scoped MCP commands
+ * (`mcp-config`, `org`, `msg`). Precedence matches `heyditto claude`:
  *   1. explicit `--endpoint <slug|name|id>`
  *   2. explicit `--profile <name>` / `DITTO_PROFILE`
  *   3. repository `.ditto` default endpoint profile
@@ -100,6 +149,34 @@ export async function resolveToolsSessionId(explicit?: string): Promise<string> 
 export function sanitizeSecret(text: string, secret: string): string {
   if (!secret) return text;
   return text.split(secret).join("[REDACTED]");
+}
+
+/**
+ * Recursively replaces any occurrence of a secret token in strings, arrays,
+ * and plain objects. Uses a WeakMap so shared references (e.g. a resolved
+ * server object inside a catalog) and cyclic graphs return the sanitized copy
+ * rather than leaking the original unsanitized object.
+ */
+export function sanitizeSecretValue<T>(value: T, secret: string, seen = new WeakMap<object, unknown>()): T {
+  if (!secret || value === null || value === undefined) return value;
+  if (typeof value === "string") return sanitizeSecret(value, secret) as T;
+  if (typeof value !== "object") return value;
+  if (seen.has(value)) return seen.get(value) as T;
+  if (Array.isArray(value)) {
+    const out: unknown[] = [];
+    seen.set(value, out);
+    for (const item of value) {
+      out.push(sanitizeSecretValue(item, secret, seen));
+    }
+    return out as T;
+  }
+  if (!isPlainObject(value)) return value;
+  const out: Record<string, unknown> = {};
+  seen.set(value, out);
+  for (const [k, v] of Object.entries(value)) {
+    out[k] = sanitizeSecretValue(v, secret, seen);
+  }
+  return out as T;
 }
 
 function sanitizeError(error: unknown, secret: string): Error {
@@ -191,6 +268,35 @@ export async function withEphemeralMcpKey<T>(
   }
 }
 
+/**
+ * Authenticates a `heyditto tools` operation against `target`:
+ * - `personal` mode calls `/v1/mcp` directly with the signed-in user's Ditto
+ *   API key (never printed; scrubbed from errors and output).
+ * - `endpoint` mode mints a one-hour ephemeral key on the attached Router
+ *   endpoint and revokes it in `finally` / on signal.
+ */
+export async function withToolsAuth<T>(
+  target: ResolvedToolsTarget,
+  sessionId: string,
+  fn: (apiKey: string) => Promise<T>,
+): Promise<T> {
+  if (target.mode === "endpoint") {
+    return withEphemeralMcpKey(target.endpoint, sessionId, async (ephemeralKey) =>
+      sanitizeSecretValue(await fn(ephemeralKey), ephemeralKey),
+    );
+  }
+  const { key } = await resolveApiKey();
+  if (!key) throw new Error(NO_KEY_MESSAGE);
+  if (target.explicitPersonal && key.startsWith("ditto_inf_")) {
+    throw new Error("--personal requires a personal Ditto API key (ditto_mcp_...), not an endpoint key (ditto_inf_...)");
+  }
+  try {
+    return sanitizeSecretValue(await fn(key), key);
+  } catch (error) {
+    throw sanitizeError(error, key);
+  }
+}
+
 function normalizeServerToken(value: string): string {
   return value.trim().toLowerCase().replace(/^ditto[-_]/, "").replace(/[-_\s]+/g, "");
 }
@@ -260,8 +366,12 @@ export function resolveCatalogServer(catalog: McpCatalog, wanted: string): Resol
       return display === s.name ? display : `${display} (${s.name})`;
     })
     .join(", ");
+  const emptyScopeMsg =
+    catalog.scope === "personal" || (catalog.scope !== "endpoint" && !catalog.endpoint?.trim())
+      ? " Your personal account has no connected MCP servers."
+      : " This endpoint has no connected MCP servers.";
   throw new Error(
-    `no connected MCP server named "${raw}".${available ? ` Available: ${available}` : " This endpoint has no connected MCP servers."}`,
+    `no connected MCP server named "${raw}".${available ? ` Available: ${available}` : emptyScopeMsg}`,
   );
 }
 
@@ -345,6 +455,22 @@ export function resolveServerAndTool(
   );
 }
 
+const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
+
+/**
+ * Whether a catalog server URL may receive the caller's Ditto credential:
+ * the catalog's own origin, any https Ditto host (the backend serves MCP from
+ * its inference origin, e.g. router.heyditto.ai, which differs from the API
+ * origin), or — only when the catalog itself came from loopback — another
+ * loopback origin for local development.
+ */
+export function isTrustedCatalogOrigin(target: URL, base: URL): boolean {
+  if (target.origin === base.origin) return true;
+  const host = target.hostname.toLowerCase();
+  if (target.protocol === "https:" && (host === "heyditto.ai" || host.endsWith(".heyditto.ai"))) return true;
+  return LOOPBACK_HOSTS.has(base.hostname.toLowerCase()) && LOOPBACK_HOSTS.has(host);
+}
+
 /** Opens a Streamable HTTP MCP client session against one catalog server. */
 export async function connectCatalogServer(
   server: McpCatalogServer,
@@ -352,7 +478,16 @@ export async function connectCatalogServer(
   apiKey: string,
   sessionId: string,
 ): Promise<Client> {
-  const resolvedUrl = new URL(server.url, `${baseUrl.replace(/\/+$/, "")}/`);
+  const base = new URL(`${baseUrl.replace(/\/+$/, "")}/`);
+  const resolvedUrl = new URL(server.url, base);
+  // The bearer credential is only ever sent to a Ditto-operated origin; a
+  // catalog entry pointing elsewhere is refused before any request is made.
+  if (!isTrustedCatalogOrigin(resolvedUrl, base)) {
+    throw new Error(
+      `refusing to send Ditto credentials to MCP server "${server.name}" at ${redactUrl(resolvedUrl.href)}: ` +
+        `catalog URLs must be on ${base.origin} or an https://*.heyditto.ai host`,
+    );
+  }
   const client = new Client({ name: packageName, version: packageVersion });
   const transport = new StreamableHTTPClientTransport(resolvedUrl, {
     requestInit: {
@@ -1137,23 +1272,71 @@ function parseTimeoutSeconds(raw: string | undefined): number {
 
 interface ToolsBaseOptions {
   endpoint?: string;
+  personal?: boolean;
   session?: string;
   output?: string;
   json?: boolean;
 }
 
+interface ToolsScopeSummary {
+  scope: "personal" | "endpoint";
+  endpoint: { id?: string; slug: string; name?: string } | null;
+  label: string;
+  endpointFlagHint: string;
+}
+
+function describeToolsScope(
+  target: ResolvedToolsTarget,
+  catalog?: Pick<McpCatalog, "scope" | "endpoint">,
+  includeName = false,
+): ToolsScopeSummary {
+  if (target.mode === "endpoint") {
+    const slug = target.endpoint.slug;
+    return {
+      scope: "endpoint",
+      endpoint: includeName
+        ? { id: target.endpoint.id, slug, name: target.endpoint.name }
+        : { id: target.endpoint.id, slug },
+      label: `endpoint "${slug}"`,
+      endpointFlagHint: ` --endpoint ${slug}`,
+    };
+  }
+  // If the caller invoked `heyditto tools` without --personal while holding an
+  // endpoint-bound key (DITTO_API_KEY=ditto_inf_...), the backend serves that
+  // endpoint's catalog (`scope: "endpoint"`, `endpoint: "<slug>"`). Report that
+  // truthful server scope rather than falsely claiming personal scope; when
+  // `scope === "personal"`, always report personal even if `endpoint` is set.
+  const catalogSlug = catalog?.endpoint?.trim();
+  if (!target.explicitPersonal && (catalog?.scope === "endpoint" || (!catalog?.scope && Boolean(catalogSlug)))) {
+    return {
+      scope: "endpoint",
+      endpoint: catalogSlug ? { slug: catalogSlug } : null,
+      label: catalogSlug ? `endpoint "${catalogSlug}"` : "endpoint",
+      endpointFlagHint: catalogSlug ? ` --endpoint ${catalogSlug}` : "",
+    };
+  }
+  return {
+    scope: "personal",
+    endpoint: null,
+    label: "personal account",
+    endpointFlagHint: "",
+  };
+}
+
 export async function cmdToolsServers(options: ToolsBaseOptions): Promise<void> {
-  const { endpoint, baseUrl } = await resolveMcpEndpoint({ endpoint: options.endpoint });
+  const target = await resolveToolsTarget({ endpoint: options.endpoint, personal: options.personal });
   const sessionId = await resolveToolsSessionId(options.session);
-  const catalog = await withEphemeralMcpKey(endpoint, sessionId, (apiKey) =>
-    fetchMcpCatalog(baseUrl, apiKey, sessionId),
+  const catalog = await withToolsAuth(target, sessionId, (apiKey) =>
+    fetchMcpCatalog(target.baseUrl, apiKey, sessionId),
   );
+  const scopeInfo = describeToolsScope(target, catalog, true);
   const active = catalog.servers.filter((s) => s.tools.length > 0);
   const unavailable = Array.isArray(catalog.unavailable) ? catalog.unavailable : [];
 
   if (wantsJSON(options)) {
     writeJSON({
-      endpoint: { id: endpoint.id, slug: endpoint.slug, name: endpoint.name },
+      scope: scopeInfo.scope,
+      endpoint: scopeInfo.endpoint,
       sessionId,
       approvalMode: catalog.approvalMode,
       clientApprovals: catalog.clientApprovals,
@@ -1174,7 +1357,11 @@ export async function cmdToolsServers(options: ToolsBaseOptions): Promise<void> 
     process.stderr.write(`warning: ${line}\n`);
   }
   if (active.length === 0) {
-    process.stdout.write(`No connected MCP servers on endpoint "${endpoint.slug}".\n`);
+    process.stdout.write(
+      scopeInfo.scope === "personal"
+        ? "No connected MCP servers on your personal account.\n"
+        : `No connected MCP servers on ${scopeInfo.label}.\n`,
+    );
     return;
   }
   printTable(
@@ -1186,23 +1373,30 @@ export async function cmdToolsServers(options: ToolsBaseOptions): Promise<void> 
       String(s.tools.filter((t) => t.approval).length),
     ]),
   );
-  process.stderr.write(
-    `\nEndpoint: ${endpoint.slug}  (inspect tools with \`heyditto tools list <server>\`)\n`,
-  );
+  if (scopeInfo.scope === "personal") {
+    process.stderr.write(
+      "\nScope: personal account  (inspect tools with `heyditto tools list <server>`, or attach an endpoint with `--endpoint <slug>`)\n",
+    );
+  } else {
+    process.stderr.write(
+      `\nScope: ${scopeInfo.label}  (inspect tools with \`heyditto tools list <server>${scopeInfo.endpointFlagHint}\`)\n`,
+    );
+  }
 }
 
 export async function cmdToolsList(
   serverArg: string | undefined,
   options: ToolsBaseOptions & { search?: string },
 ): Promise<void> {
-  const { endpoint, baseUrl } = await resolveMcpEndpoint({ endpoint: options.endpoint });
+  const target = await resolveToolsTarget({ endpoint: options.endpoint, personal: options.personal });
   const sessionId = await resolveToolsSessionId(options.session);
   const search = options.search?.trim().toLowerCase() ?? "";
 
   if (!serverArg) {
-    const catalog = await withEphemeralMcpKey(endpoint, sessionId, (apiKey) =>
-      fetchMcpCatalog(baseUrl, apiKey, sessionId),
+    const catalog = await withToolsAuth(target, sessionId, (apiKey) =>
+      fetchMcpCatalog(target.baseUrl, apiKey, sessionId),
     );
+    const scopeInfo = describeToolsScope(target, catalog);
     const entries: Array<{
       server: string;
       alias: string;
@@ -1227,7 +1421,8 @@ export async function cmdToolsList(
     }
     if (wantsJSON(options)) {
       writeJSON({
-        endpoint: { id: endpoint.id, slug: endpoint.slug },
+        scope: scopeInfo.scope,
+        endpoint: scopeInfo.endpoint,
         sessionId,
         ...(search ? { search } : {}),
         tools: entries,
@@ -1238,8 +1433,9 @@ export async function cmdToolsList(
       process.stderr.write(`warning: ${line}\n`);
     }
     if (entries.length === 0) {
+      const targetPhrase = scopeInfo.scope === "personal" ? "your personal account" : scopeInfo.label;
       process.stdout.write(
-        search ? `No tools matching "${options.search}" on endpoint "${endpoint.slug}".\n` : `No tools available on endpoint "${endpoint.slug}".\n`,
+        search ? `No tools matching "${options.search}" on ${targetPhrase}.\n` : `No tools available on ${targetPhrase}.\n`,
       );
       return;
     }
@@ -1250,17 +1446,18 @@ export async function cmdToolsList(
     return;
   }
 
-  const { resolved, tools } = await withEphemeralMcpKey(endpoint, sessionId, async (apiKey) => {
-    const catalog = await fetchMcpCatalog(baseUrl, apiKey, sessionId);
-    const resolvedServer = resolveCatalogServer(catalog, serverArg);
-    const client = await connectCatalogServer(resolvedServer.server, baseUrl, apiKey, sessionId);
+  const { catalog, resolved, tools } = await withToolsAuth(target, sessionId, async (apiKey) => {
+    const fetched = await fetchMcpCatalog(target.baseUrl, apiKey, sessionId);
+    const resolvedServer = resolveCatalogServer(fetched, serverArg);
+    const client = await connectCatalogServer(resolvedServer.server, target.baseUrl, apiKey, sessionId);
     try {
       const listed = await listAllServerTools(client);
-      return { resolved: resolvedServer, tools: listed };
+      return { catalog: fetched, resolved: resolvedServer, tools: listed };
     } finally {
       await client.close().catch(() => undefined);
     }
   });
+  const scopeInfo = describeToolsScope(target, catalog);
 
   const catalogByName = new Map<string, McpCatalogTool>(
     resolved.server.tools.map((t) => [t.name, t]),
@@ -1289,7 +1486,8 @@ export async function cmdToolsList(
 
   if (wantsJSON(options)) {
     writeJSON({
-      endpoint: { id: endpoint.id, slug: endpoint.slug },
+      scope: scopeInfo.scope,
+      endpoint: scopeInfo.endpoint,
       sessionId,
       server: resolved.displayName,
       alias: resolved.alias,
@@ -1316,7 +1514,7 @@ export async function cmdToolsList(
     ]),
   );
   process.stderr.write(
-    `\nInspect one tool: \`heyditto tools describe ${resolved.alias} <tool>\`\n`,
+    `\nInspect one tool: \`heyditto tools describe ${resolved.alias} <tool>${scopeInfo.endpointFlagHint}\`\n`,
   );
 }
 
@@ -1325,20 +1523,21 @@ export async function cmdToolsDescribe(
   toolArg: string | undefined,
   options: ToolsBaseOptions,
 ): Promise<void> {
-  const { endpoint, baseUrl } = await resolveMcpEndpoint({ endpoint: options.endpoint });
+  const target = await resolveToolsTarget({ endpoint: options.endpoint, personal: options.personal });
   const sessionId = await resolveToolsSessionId(options.session);
 
-  const { resolved, wantedTool, listed } = await withEphemeralMcpKey(endpoint, sessionId, async (apiKey) => {
-    const catalog = await fetchMcpCatalog(baseUrl, apiKey, sessionId);
-    const { resolved: resolvedServer, toolName } = resolveServerAndTool(catalog, serverArg, toolArg);
-    const client = await connectCatalogServer(resolvedServer.server, baseUrl, apiKey, sessionId);
+  const { catalog, resolved, wantedTool, listed } = await withToolsAuth(target, sessionId, async (apiKey) => {
+    const fetched = await fetchMcpCatalog(target.baseUrl, apiKey, sessionId);
+    const { resolved: resolvedServer, toolName } = resolveServerAndTool(fetched, serverArg, toolArg);
+    const client = await connectCatalogServer(resolvedServer.server, target.baseUrl, apiKey, sessionId);
     try {
       const tools = await listAllServerTools(client);
-      return { resolved: resolvedServer, wantedTool: toolName, listed: tools };
+      return { catalog: fetched, resolved: resolvedServer, wantedTool: toolName, listed: tools };
     } finally {
       await client.close().catch(() => undefined);
     }
   });
+  const scopeInfo = describeToolsScope(target, catalog);
 
   const match =
     listed.find((t) => t.name === wantedTool) ??
@@ -1364,7 +1563,8 @@ export async function cmdToolsDescribe(
   }
   if (wantsJSON(options)) {
     writeJSON({
-      endpoint: { id: endpoint.id, slug: endpoint.slug },
+      scope: scopeInfo.scope,
+      endpoint: scopeInfo.endpoint,
       sessionId,
       server: resolved.displayName,
       alias: resolved.alias,
@@ -1413,6 +1613,7 @@ export async function cmdToolsDescribe(
 
 export interface ToolsCallOptions extends ToolCallInputOptions {
   endpoint?: string;
+  personal?: boolean;
   session?: string;
   output?: string;
   timeout?: string;
@@ -1469,19 +1670,19 @@ export async function cmdToolsCall(
     effectiveToolArg = undefined;
   }
 
-  // Parse and validate local arguments BEFORE minting an ephemeral key.
+  // Parse and validate local arguments BEFORE authenticating or minting an ephemeral key.
   const { args, argPairs } = await parseToolCallArgsDetailed(effectiveInput, options);
 
-  const { endpoint, baseUrl } = await resolveMcpEndpoint({ endpoint: options.endpoint });
+  const target = await resolveToolsTarget({ endpoint: options.endpoint, personal: options.personal });
   const sessionId = await resolveToolsSessionId(options.session);
 
   let resolvedToolName = effectiveToolArg?.trim() || serverArg.trim();
 
-  const { resolvedTarget, downloadRefusal, renderedOutput } = await withEphemeralMcpKey(endpoint, sessionId, async (apiKey) => {
-    const catalog = await fetchMcpCatalog(baseUrl, apiKey, sessionId);
+  const { resolvedTarget, downloadRefusal, renderedOutput } = await withToolsAuth(target, sessionId, async (apiKey) => {
+    const catalog = await fetchMcpCatalog(target.baseUrl, apiKey, sessionId);
     const { resolved, toolName } = resolveServerAndTool(catalog, serverArg, effectiveToolArg);
     resolvedToolName = toolName;
-    const client = await connectCatalogServer(resolved.server, baseUrl, apiKey, sessionId);
+    const client = await connectCatalogServer(resolved.server, target.baseUrl, apiKey, sessionId);
     let callResult: Awaited<ReturnType<Client["callTool"]>>;
     let downloadTarget: Exclude<DownloadTarget, { kind: "resource_link" }> | undefined;
     try {
@@ -1582,13 +1783,13 @@ export async function cmdToolsReadResource(
   const uri = uriArg.trim();
   if (!uri) throw new Error("provide a resource URI");
 
-  const { endpoint, baseUrl } = await resolveMcpEndpoint({ endpoint: options.endpoint });
+  const target = await resolveToolsTarget({ endpoint: options.endpoint, personal: options.personal });
   const sessionId = await resolveToolsSessionId(options.session);
 
-  const readRes = await withEphemeralMcpKey(endpoint, sessionId, async (apiKey) => {
-    const catalog = await fetchMcpCatalog(baseUrl, apiKey, sessionId);
+  const readRes = await withToolsAuth(target, sessionId, async (apiKey) => {
+    const catalog = await fetchMcpCatalog(target.baseUrl, apiKey, sessionId);
     const resolved = resolveCatalogServer(catalog, serverArg);
-    const client = await connectCatalogServer(resolved.server, baseUrl, apiKey, sessionId);
+    const client = await connectCatalogServer(resolved.server, target.baseUrl, apiKey, sessionId);
     try {
       const res = await client.readResource({ uri }, { timeout: timeoutMs });
       return options.download === undefined
@@ -1657,9 +1858,19 @@ export function registerToolsCommands(
     .addHelpText(
       "after",
       `
-Connected-app MCP servers (Google Drive, Gmail, Google Docs, Jira, Backroom,
-etc.) are resolved from your active endpoint's MCP catalog. Each invocation
-mints a short-lived ephemeral key, never prints it, and revokes it on exit.
+By default, \`heyditto tools\` resolves connected apps, personal custom MCP
+servers, and personal chat connectors directly from your signed-in personal
+Ditto account (not scoped to a default Router endpoint or repo \`.ditto\`
+profile). Gated tools still follow Ditto's approval policy.
+
+To attach to a specific Router endpoint's MCP catalog instead, pass
+\`--endpoint <slug>\` (or \`--profile <name>\` / \`DITTO_PROFILE=<name>\`).
+Endpoint mode mints a one-hour ephemeral key, never prints it, and revokes it
+on exit. Pass \`--personal\` to use your personal account even when
+\`DITTO_PROFILE\` is set.
+
+Precedence: \`--personal\` (errors with \`--endpoint\` or \`--profile\`) >
+\`--endpoint\` > \`--profile\` / \`DITTO_PROFILE\` > personal account (default).
 
 Server names accept both canonical names (\`ditto-googledrive\`) and short
 aliases (\`googledrive\`, \`google-drive\`, \`gmail\`, \`ditto\`).`,
@@ -1668,8 +1879,9 @@ aliases (\`googledrive\`, \`google-drive\`, \`gmail\`, \`ditto\`).`,
   const serversCmd = addProfileOption(
     tools
       .command("servers", { isDefault: true })
-      .description("list connected MCP servers on the active endpoint")
-      .option("-e, --endpoint <endpoint>", "endpoint slug, name, or id")
+      .description("list connected MCP servers (personal account by default, or on an attached endpoint)")
+      .option("-e, --endpoint <endpoint>", "attach to a specific Router endpoint (slug, name, or id) instead of personal account tools")
+      .option("--personal", "use personal account tools even if DITTO_PROFILE is set")
       .option("--session <id>", "MCP session id (default: T3CODE_THREAD_ID, active session, or auto-generated)")
       .option("--json", "print machine-readable JSON output")
       .addOption(outputOption())
@@ -1678,6 +1890,7 @@ aliases (\`googledrive\`, \`google-drive\`, \`gmail\`, \`ditto\`).`,
   addExamples(
     serversCmd,
     `  heyditto tools
+  heyditto tools --personal --json
   heyditto tools --endpoint my-endpoint --json`,
   );
 
@@ -1688,7 +1901,8 @@ aliases (\`googledrive\`, \`google-drive\`, \`gmail\`, \`ditto\`).`,
       .description("list tools on one connected MCP server (or across all servers when omitted)")
       .argument("[server]", "MCP server name or alias (e.g. googledrive, ditto-googledrive, ditto)")
       .option("-s, --search <query>", "filter tools by substring match on name or description")
-      .option("-e, --endpoint <endpoint>", "endpoint slug, name, or id")
+      .option("-e, --endpoint <endpoint>", "attach to a specific Router endpoint (slug, name, or id) instead of personal account tools")
+      .option("--personal", "use personal account tools even if DITTO_PROFILE is set")
       .option("--session <id>", "MCP session id (default: T3CODE_THREAD_ID, active session, or auto-generated)")
       .option("--json", "print machine-readable JSON output")
       .addOption(outputOption())
@@ -1698,7 +1912,8 @@ aliases (\`googledrive\`, \`google-drive\`, \`gmail\`, \`ditto\`).`,
     listCmd,
     `  heyditto tools list googledrive
   heyditto tools list googledrive --search download
-  heyditto tools list --search gmail --json`,
+  heyditto tools list --search gmail --json
+  heyditto tools list --endpoint my-endpoint`,
   );
 
   const describeCmd = addProfileOption(
@@ -1710,7 +1925,8 @@ aliases (\`googledrive\`, \`google-drive\`, \`gmail\`, \`ditto\`).`,
       .description("inspect one tool's description, required parameters, and JSON input schema")
       .argument("<server>", "MCP server name/alias (or a unique tool name across all servers)")
       .argument("[tool]", "tool name or unprefixed shorthand (e.g. send_message on discord)")
-      .option("-e, --endpoint <endpoint>", "endpoint slug, name, or id")
+      .option("-e, --endpoint <endpoint>", "attach to a specific Router endpoint (slug, name, or id) instead of personal account tools")
+      .option("--personal", "use personal account tools even if DITTO_PROFILE is set")
       .option("--session <id>", "MCP session id (default: T3CODE_THREAD_ID, active session, or auto-generated)")
       .option("--json", "print machine-readable JSON output")
       .addOption(outputOption())
@@ -1759,7 +1975,8 @@ aliases (\`googledrive\`, \`google-drive\`, \`gmail\`, \`ditto\`).`,
         "stream a returned presigned file (e.g. download_url, downloaded_file_content.s3url), MCP resource_link, or binary resource to disk without printing presigned URLs",
       )
       .option("--timeout <seconds>", `tool call timeout in seconds (default ${DEFAULT_CALL_TIMEOUT_SECONDS})`)
-      .option("-e, --endpoint <endpoint>", "endpoint slug, name, or id")
+      .option("-e, --endpoint <endpoint>", "attach to a specific Router endpoint (slug, name, or id) instead of personal account tools")
+      .option("--personal", "use personal account tools even if DITTO_PROFILE is set")
       .option("--session <id>", "MCP session id (default: T3CODE_THREAD_ID, active session, or auto-generated)")
       .addOption(outputOption())
       .action(cmdToolsCall),
@@ -1784,7 +2001,8 @@ aliases (\`googledrive\`, \`google-drive\`, \`gmail\`, \`ditto\`).`,
       .argument("<uri>", "MCP resource URI (e.g. ditto-slack://attachments/...)")
       .option("--download <path-or-dir>", "write the returned resource bytes to disk")
       .option("--timeout <seconds>", `resource read timeout in seconds (default ${DEFAULT_CALL_TIMEOUT_SECONDS})`)
-      .option("-e, --endpoint <endpoint>", "endpoint slug, name, or id")
+      .option("-e, --endpoint <endpoint>", "attach to a specific Router endpoint (slug, name, or id) instead of personal account tools")
+      .option("--personal", "use personal account tools even if DITTO_PROFILE is set")
       .option("--session <id>", "MCP session id (default: T3CODE_THREAD_ID, active session, or auto-generated)")
       .option("--json", "print machine-readable JSON output")
       .addOption(outputOption())

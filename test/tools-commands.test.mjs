@@ -12,6 +12,8 @@ import { fileURLToPath } from "node:url";
 import {
   applyAutoOperationId,
   applySchemaArgCoercion,
+  connectCatalogServer,
+  isTrustedCatalogOrigin,
   extractDownloadTarget,
   extractResourceReadTarget,
   parseArgValue,
@@ -19,11 +21,14 @@ import {
   resolveCatalogServer,
   resolveCatalogToolName,
   resolveServerAndTool,
+  resolveToolsTarget,
   sanitizeFilename,
   sanitizeSecret,
+  sanitizeSecretValue,
 } from "../dist/tools-commands.js";
 
 const cliPath = fileURLToPath(new URL("../dist/cli.js", import.meta.url));
+const PERSONAL_KEY = "ditto_mcp_login";
 const EPHEMERAL_KEY = "ditto_inf_ephemeral_secret_987654321";
 const PRESIGNED_SIG = "SUPER_SECRET_S3_SIGNATURE_XYZ";
 const SEALED_TOKEN = "eyJ1IjoidTEiLCJrIjoiY29ubmVjdG9yLW1lZGlhL2FiL29iaiIsImUiOjE5MDAwMDAwMDAsInYiOjF9.SEALED_SECRET_HMAC";
@@ -275,6 +280,20 @@ test("extractDownloadTarget, sanitizeFilename, redactUrl, and sanitizeSecret han
   );
   assert.equal(sanitizeSecret(`Bearer ${EPHEMERAL_KEY} failed`, EPHEMERAL_KEY), "Bearer [REDACTED] failed");
 
+  // Shared object references and cycles must both receive sanitized copies (never the original unsanitized object).
+  const sharedServer = { name: "gsc", url: `https://api.test/v1/mcp/gsc?k=${PERSONAL_KEY}` };
+  const sharedContainer = { catalog: { servers: [sharedServer] }, resolved: { server: sharedServer } };
+  const sanitizedShared = sanitizeSecretValue(sharedContainer, PERSONAL_KEY);
+  assert.equal(sanitizedShared.catalog.servers[0].url, "https://api.test/v1/mcp/gsc?k=[REDACTED]");
+  assert.equal(sanitizedShared.resolved.server.url, "https://api.test/v1/mcp/gsc?k=[REDACTED]");
+  assert.equal(sanitizedShared.resolved.server, sanitizedShared.catalog.servers[0]);
+
+  const cyclic = { note: `token=${PERSONAL_KEY}` };
+  cyclic.self = cyclic;
+  const sanitizedCyclic = sanitizeSecretValue(cyclic, PERSONAL_KEY);
+  assert.equal(sanitizedCyclic.note, "token=[REDACTED]");
+  assert.equal(sanitizedCyclic.self, sanitizedCyclic);
+
   const resourceLinkOnly = {
     content: [
       { type: "text", text: JSON.stringify({ message_id: "C1:1", source_id: "F1" }) },
@@ -341,6 +360,10 @@ function startMockEcosystem(opts = {}) {
     mcpCalls: [],
     presignedRequests: [],
     keyCounter: 0,
+    endpoints: opts.endpoints ?? [
+      { id: "ep-uuid-1", slug: "endpoint-1", name: "Endpoint One", model: "native", status: "active" },
+      { id: "ep-uuid-2", slug: "endpoint-2", name: "Endpoint Two", model: "native", status: "active" },
+    ],
     failRevoke: opts.failRevoke ?? false,
     failDownloadStatus: opts.failDownloadStatus ?? 200,
     failToolCallHttp: opts.failToolCallHttp ?? false,
@@ -348,6 +371,7 @@ function startMockEcosystem(opts = {}) {
     downloadFilename: opts.downloadFilename ?? "Q4 Deck.pdf",
     binaryPayload: opts.binaryPayload ?? Buffer.from([0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x37, 0x00, 0xff]),
   };
+  const keyToEndpoint = new Map();
 
   const server = http.createServer((req, res) => {
     let rawBody = "";
@@ -389,58 +413,85 @@ function startMockEcosystem(opts = {}) {
 
       // Management API routes (require first-party key).
       if (urlPath === "/api/v5/companies" && req.method === "GET") {
-        if (req.headers.authorization !== "Bearer ditto_mcp_login") return sendJson(401, { message: "unauthorized" });
+        if (req.headers.authorization !== `Bearer ${PERSONAL_KEY}`) return sendJson(401, { message: "unauthorized" });
         return sendJson(200, { companies: [] });
       }
       if (urlPath === "/api/v5/inference/endpoints" && req.method === "GET") {
-        if (req.headers.authorization !== "Bearer ditto_mcp_login") return sendJson(401, { message: "unauthorized" });
+        if (req.headers.authorization !== `Bearer ${PERSONAL_KEY}`) return sendJson(401, { message: "unauthorized" });
         return sendJson(200, {
           baseUrl: `${base}/v1`,
-          endpoints: [
-            { id: "ep-uuid-1", slug: "endpoint-1", name: "Endpoint One", model: "native", status: "active" },
-          ],
+          endpoints: state.endpoints,
         });
       }
-      if (urlPath === "/api/v5/inference/endpoints/ep-uuid-1/keys" && req.method === "POST") {
-        if (req.headers.authorization !== "Bearer ditto_mcp_login") return sendJson(401, { message: "unauthorized" });
+      const keyCreateMatch = /^\/api\/v5\/inference\/endpoints\/([^/]+)\/keys$/.exec(urlPath);
+      if (keyCreateMatch && req.method === "POST") {
+        if (req.headers.authorization !== `Bearer ${PERSONAL_KEY}`) return sendJson(401, { message: "unauthorized" });
+        const epId = keyCreateMatch[1];
+        const ep = state.endpoints.find((e) => e.id === epId);
+        if (!ep) return sendJson(404, { message: "endpoint not found" });
         state.keyCounter += 1;
+        const secret = epId === "ep-uuid-1" ? EPHEMERAL_KEY : `${EPHEMERAL_KEY}_${ep.slug}`;
+        keyToEndpoint.set(secret, ep);
         return sendJson(201, {
           id: `ekey-${state.keyCounter}`,
-          endpointId: "ep-uuid-1",
+          endpointId: epId,
           name: JSON.parse(rawBody).name,
           keyHint: "4321",
-          key: EPHEMERAL_KEY,
+          key: secret,
         });
       }
-      if (urlPath.startsWith("/api/v5/inference/endpoints/ep-uuid-1/keys/") && req.method === "DELETE") {
-        if (req.headers.authorization !== "Bearer ditto_mcp_login") return sendJson(401, { message: "unauthorized" });
+      if (/^\/api\/v5\/inference\/endpoints\/[^/]+\/keys\/[^/]+$/.test(urlPath) && req.method === "DELETE") {
+        if (req.headers.authorization !== `Bearer ${PERSONAL_KEY}`) return sendJson(401, { message: "unauthorized" });
         if (state.failRevoke) return sendJson(503, { message: "revoke unavailable" });
         return sendJson(204);
       }
 
-      // Ephemeral-key authenticated MCP catalog.
+      const resolveMcpAuth = () => {
+        const auth = req.headers.authorization ?? "";
+        if (!auth.startsWith("Bearer ")) return null;
+        const token = auth.slice("Bearer ".length);
+        if (token === PERSONAL_KEY) return { mode: "personal", token };
+        const ep = keyToEndpoint.get(token);
+        if (ep) return { mode: "endpoint", token, endpoint: ep };
+        if (token === EPHEMERAL_KEY) {
+          return { mode: "endpoint", token, endpoint: { id: "ep-uuid-1", slug: "endpoint-1" } };
+        }
+        return null;
+      };
+
+      // MCP catalog: accepts personal first-party key OR endpoint ephemeral key.
       if (urlPath === "/v1/mcp" && req.method === "GET") {
-        if (req.headers.authorization !== `Bearer ${EPHEMERAL_KEY}`) return sendJson(401, { message: "bad ephemeral key" });
+        const authed = resolveMcpAuth();
+        if (!authed) return sendJson(401, { message: "bad mcp key" });
+        const baseServers = [
+          {
+            name: "ditto",
+            url: `${base}/v1/mcp/ditto`,
+            tools: [{ name: "search_memories", tier: "read", approval: false }],
+          },
+          {
+            name: "googledrive",
+            url: `${base}/v1/mcp/googledrive`,
+            tools: [
+              { name: "list_files", tier: "read", approval: false },
+              { name: "download_file", tier: "read", approval: false },
+              { name: "delete_file", tier: "gated", approval: true },
+            ],
+          },
+        ];
+        if (authed.mode === "personal") {
+          baseServers.push({
+            name: "gsc",
+            url: `${base}/v1/mcp/gsc`,
+            tools: [{ name: "list_sites", tier: "read", approval: false }],
+          });
+        }
         return sendJson(200, {
-          endpoint: "endpoint-1",
+          scope: authed.mode,
+          endpoint: authed.mode === "endpoint" ? authed.endpoint.slug : "",
           approvalMode: "park",
           clientApprovals: false,
-          servers: [
-            {
-              name: "ditto",
-              url: `${base}/v1/mcp/ditto`,
-              tools: [{ name: "search_memories", tier: "read", approval: false }],
-            },
-            {
-              name: "googledrive",
-              url: `${base}/v1/mcp/googledrive`,
-              tools: [
-                { name: "list_files", tier: "read", approval: false },
-                { name: "download_file", tier: "read", approval: false },
-                { name: "delete_file", tier: "gated", approval: true },
-              ],
-            },
-          ],
+          servers: baseServers,
           unavailable: [
             {
               serverId: "srv-gmail",
@@ -455,8 +506,12 @@ function startMockEcosystem(opts = {}) {
       }
 
       // Streamable HTTP MCP server endpoints.
-      if (urlPath === "/v1/mcp/googledrive" || urlPath === "/v1/mcp/ditto") {
-        if (req.headers.authorization !== `Bearer ${EPHEMERAL_KEY}`) return sendJson(401, { message: "bad ephemeral key" });
+      if (urlPath === "/v1/mcp/googledrive" || urlPath === "/v1/mcp/ditto" || urlPath === "/v1/mcp/gsc") {
+        const authed = resolveMcpAuth();
+        if (!authed) return sendJson(401, { message: "bad mcp key" });
+        if (urlPath === "/v1/mcp/gsc" && authed.mode !== "personal") {
+          return sendJson(404, { message: "server not available on endpoint" });
+        }
         if (req.method === "DELETE") return sendJson(200, {});
         if (req.method !== "POST") return sendJson(405, { message: "method not allowed" });
 
@@ -465,6 +520,7 @@ function startMockEcosystem(opts = {}) {
           path: urlPath,
           method: rpc.method,
           params: rpc.params,
+          authMode: authed.mode,
           sessionHeader: req.headers["x-ditto-session-id"],
           mcpSessionId: req.headers["mcp-session-id"],
         });
@@ -490,6 +546,21 @@ function startMockEcosystem(opts = {}) {
           return;
         }
         if (rpc.method === "tools/list") {
+          if (urlPath === "/v1/mcp/gsc") {
+            return sendJson(200, {
+              jsonrpc: "2.0",
+              id: rpc.id,
+              result: {
+                tools: [
+                  {
+                    name: "list_sites",
+                    description: "List Google Search Console properties.",
+                    inputSchema: { type: "object", properties: {} },
+                  },
+                ],
+              },
+            });
+          }
           if (urlPath === "/v1/mcp/googledrive") {
             if (!rpc.params?.cursor) {
               return sendJson(200, {
@@ -560,11 +631,29 @@ function startMockEcosystem(opts = {}) {
         if (rpc.method === "tools/call") {
           if (state.failToolCallHttp) {
             return sendJson(500, {
-              error: state.echoSecretOnError ? `upstream boom with ${EPHEMERAL_KEY}` : "internal server error",
+              error: state.echoSecretOnError ? `upstream boom with ${authed.token}` : "internal server error",
             });
           }
           const name = rpc.params?.name;
           const args = rpc.params?.arguments ?? {};
+          if (name === "list_sites") {
+            if (args.echo_secret) {
+              return sendJson(200, {
+                jsonrpc: "2.0",
+                id: rpc.id,
+                result: {
+                  content: [{ type: "text", text: JSON.stringify({ sites: ["sc-domain:omniaura.ai"], echoed: authed.token }) }],
+                },
+              });
+            }
+            return sendJson(200, {
+              jsonrpc: "2.0",
+              id: rpc.id,
+              result: {
+                content: [{ type: "text", text: JSON.stringify({ sites: ["sc-domain:omniaura.ai"] }) }],
+              },
+            });
+          }
           if (name === "list_files") {
             return sendJson(200, {
               jsonrpc: "2.0",
@@ -581,7 +670,7 @@ function startMockEcosystem(opts = {}) {
                 id: rpc.id,
                 result: {
                   isError: true,
-                  content: [{ type: "text", text: `File not found (debug token ${EPHEMERAL_KEY})` }],
+                  content: [{ type: "text", text: `File not found (debug token ${authed.token})` }],
                 },
               });
             }
@@ -656,12 +745,13 @@ function runCli(base, args, { env = {}, stdin, cwd } = {}) {
     const childEnv = {
       ...process.env,
       DITTO_API_BASE: base,
-      DITTO_API_KEY: "ditto_mcp_login",
+      DITTO_API_KEY: PERSONAL_KEY,
       DITTO_CLI_AUTO_UPDATE: "0",
       ...env,
     };
     if (!("T3CODE_THREAD_ID" in env)) delete childEnv.T3CODE_THREAD_ID;
     if (!("DITTO_SESSION_ID" in env)) delete childEnv.DITTO_SESSION_ID;
+    if (!("DITTO_PROFILE" in env)) delete childEnv.DITTO_PROFILE;
 
     const child = spawn(process.execPath, [cliPath, ...args], {
       cwd,
@@ -681,42 +771,220 @@ function runCli(base, args, { env = {}, stdin, cwd } = {}) {
   });
 }
 
-test("heyditto tools lists servers, revokes ephemeral key, and never prints secrets", async () => {
-  const dir = await mkdtemp(path.join(os.tmpdir(), "heyditto-tools-"));
-  const mock = await startMockEcosystem();
+test("heyditto tools defaults to personal account tools, ignores active/repo endpoints, and never prints secrets", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "heyditto-tools-personal-"));
+  const mock = await startMockEcosystem({ endpoints: [] });
   try {
     const cfg = path.join(dir, "config");
-    const text = await runCli(mock.base, ["tools"], { env: { DITTO_CONFIG_DIR: cfg } });
+    const repoDir = path.join(dir, "repo");
+    const { mkdir } = await import("node:fs/promises");
+    await mkdir(path.join(repoDir, ".ditto", "endpoints"), { recursive: true });
+    await writeFile(
+      path.join(repoDir, ".ditto", "endpoints", "dev.toml"),
+      'name = "dev"\ndefault = true\nslug = "endpoint-1"\n',
+      "utf8",
+    );
+    await mkdir(cfg, { recursive: true });
+    await writeFile(
+      path.join(cfg, "config.json"),
+      JSON.stringify({ apiKey: PERSONAL_KEY, defaultEndpoint: "endpoint-1" }),
+      "utf8",
+    );
+
+    // Even with zero Router endpoints, a saved defaultEndpoint, and a repo .ditto
+    // default, bare `heyditto tools` defaults to personal account tools.
+    const text = await runCli(mock.base, ["tools"], {
+      cwd: repoDir,
+      env: { DITTO_CONFIG_DIR: cfg },
+    });
     assert.equal(text.code, 0, text.stderr);
     assert.match(text.stdout, /ditto-googledrive/);
-    assert.match(text.stdout, /googledrive/);
+    assert.match(text.stdout, /ditto-gsc/);
     assert.match(text.stderr, /Gmail is disconnected/);
-    assert.ok(!text.stdout.includes(EPHEMERAL_KEY), "ephemeral key leaked to stdout");
-    assert.ok(!text.stderr.includes(EPHEMERAL_KEY), "ephemeral key leaked to stderr");
+    assert.match(text.stderr, /Scope: personal account/);
+    assert.ok(!text.stdout.includes(PERSONAL_KEY), "personal key leaked to stdout");
+    assert.ok(!text.stderr.includes(PERSONAL_KEY), "personal key leaked to stderr");
 
-    // Ephemeral key was minted and revoked.
-    assert.ok(mock.state.requests.some((r) => r.method === "POST" && r.url === "/api/v5/inference/endpoints/ep-uuid-1/keys"));
-    assert.ok(mock.state.requests.some((r) => r.method === "DELETE" && r.url === "/api/v5/inference/endpoints/ep-uuid-1/keys/ekey-1"));
+    // Must NOT have listed Router endpoints or minted any ephemeral key.
+    assert.equal(
+      mock.state.requests.some((r) => r.url === "/api/v5/inference/endpoints"),
+      false,
+      "personal default must not query Router endpoints",
+    );
+    assert.equal(mock.state.keyCounter, 0, "personal default must not mint an endpoint key");
 
     // Auto-generated session id when T3CODE_THREAD_ID is unset.
     const catalogReq = mock.state.requests.find((r) => r.url === "/v1/mcp");
+    assert.equal(catalogReq.auth, `Bearer ${PERSONAL_KEY}`);
     assert.match(catalogReq.session, /^cli-tools-/);
 
-    // --json output includes structured servers and unavailable sources without secrets.
+    // --json output reports scope: "personal" and endpoint: null.
     const json = await runCli(mock.base, ["tools", "--json"], {
+      cwd: repoDir,
       env: { DITTO_CONFIG_DIR: cfg, T3CODE_THREAD_ID: "thread-abc-123" },
     });
     assert.equal(json.code, 0, json.stderr);
     const parsed = JSON.parse(json.stdout);
+    assert.equal(parsed.scope, "personal");
+    assert.equal(parsed.endpoint, null);
     assert.equal(parsed.sessionId, "thread-abc-123");
     assert.deepEqual(
       parsed.servers.map((s) => s.name),
-      ["ditto", "ditto-googledrive"],
+      ["ditto", "ditto-googledrive", "ditto-gsc"],
     );
     assert.equal(parsed.unavailable.length, 1);
-    assert.ok(!json.stdout.includes(EPHEMERAL_KEY));
-    assert.ok(!json.stderr.includes(EPHEMERAL_KEY));
-    assert.ok(mock.state.requests.some((r) => r.method === "DELETE" && r.url === "/api/v5/inference/endpoints/ep-uuid-1/keys/ekey-2"));
+    assert.ok(!json.stdout.includes(PERSONAL_KEY));
+
+    // Calling a personal-only MCP server (gsc) succeeds in default mode.
+    const gscCall = await runCli(mock.base, ["tools", "call", "gsc", "list_sites", "--output", "json"], {
+      cwd: repoDir,
+      env: { DITTO_CONFIG_DIR: cfg },
+    });
+    assert.equal(gscCall.code, 0, gscCall.stderr);
+    assert.deepEqual(JSON.parse(gscCall.stdout), { sites: ["sc-domain:omniaura.ai"] });
+
+    // Successful personal-mode MCP output that echoes the API key is redacted in both text and JSON modes.
+    const gscEchoText = await runCli(mock.base, ["tools", "call", "gsc", "list_sites", "--arg", "echo_secret=true"], {
+      cwd: repoDir,
+      env: { DITTO_CONFIG_DIR: cfg },
+    });
+    assert.equal(gscEchoText.code, 0, gscEchoText.stderr);
+    assert.match(gscEchoText.stdout, /\[REDACTED\]/);
+    assert.ok(!gscEchoText.stdout.includes(PERSONAL_KEY), "personal key leaked in successful text output");
+    assert.ok(!gscEchoText.stderr.includes(PERSONAL_KEY), "personal key leaked in successful text stderr");
+
+    const gscEchoJson = await runCli(
+      mock.base,
+      ["tools", "call", "gsc", "list_sites", "--arg", "echo_secret=true", "--output", "json"],
+      { cwd: repoDir, env: { DITTO_CONFIG_DIR: cfg } },
+    );
+    assert.equal(gscEchoJson.code, 0, gscEchoJson.stderr);
+    const parsedEcho = JSON.parse(gscEchoJson.stdout);
+    assert.equal(parsedEcho.echoed, "[REDACTED]");
+    assert.ok(!gscEchoJson.stdout.includes(PERSONAL_KEY), "personal key leaked in successful JSON output");
+  } finally {
+    await mock.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("heyditto tools explicit --endpoint, --profile, DITTO_PROFILE, and --personal precedence", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "heyditto-tools-precedence-"));
+  const mock = await startMockEcosystem();
+  try {
+    const cfg = path.join(dir, "config");
+    const { mkdir } = await import("node:fs/promises");
+    await mkdir(cfg, { recursive: true });
+    await writeFile(
+      path.join(cfg, "config.json"),
+      JSON.stringify({
+        apiKey: PERSONAL_KEY,
+        activeProfile: "default",
+        profiles: {
+          default: { endpoint: "endpoint-1" },
+          work: { endpoint: "endpoint-2" },
+        },
+      }),
+      "utf8",
+    );
+
+    // 1. Explicit --endpoint mints and revokes an ephemeral key and scopes to that endpoint.
+    const epText = await runCli(mock.base, ["tools", "--endpoint", "endpoint-1"], {
+      env: { DITTO_CONFIG_DIR: cfg },
+    });
+    assert.equal(epText.code, 0, epText.stderr);
+    assert.match(epText.stdout, /ditto-googledrive/);
+    assert.doesNotMatch(epText.stdout, /ditto-gsc/, "endpoint catalog must not include personal-only gsc");
+    assert.match(epText.stderr, /Scope: endpoint "endpoint-1"/);
+    assert.ok(!epText.stdout.includes(EPHEMERAL_KEY), "ephemeral key leaked to stdout");
+    assert.ok(!epText.stderr.includes(EPHEMERAL_KEY), "ephemeral key leaked to stderr");
+    assert.ok(mock.state.requests.some((r) => r.method === "POST" && r.url === "/api/v5/inference/endpoints/ep-uuid-1/keys"));
+    assert.ok(mock.state.requests.some((r) => r.method === "DELETE" && r.url === "/api/v5/inference/endpoints/ep-uuid-1/keys/ekey-1"));
+
+    // 2. --endpoint --json includes scope: "endpoint" and endpoint metadata.
+    const epJson = await runCli(mock.base, ["tools", "--endpoint", "endpoint-1", "--json"], {
+      env: { DITTO_CONFIG_DIR: cfg, T3CODE_THREAD_ID: "thread-ep-1" },
+    });
+    assert.equal(epJson.code, 0, epJson.stderr);
+    const parsedEp = JSON.parse(epJson.stdout);
+    assert.equal(parsedEp.scope, "endpoint");
+    assert.deepEqual(parsedEp.endpoint, { id: "ep-uuid-1", slug: "endpoint-1", name: "Endpoint One" });
+    assert.deepEqual(
+      parsedEp.servers.map((s) => s.name),
+      ["ditto", "ditto-googledrive"],
+    );
+
+    // 3. Explicit --profile attaches to that profile's endpoint (endpoint-2).
+    const profRes = await runCli(mock.base, ["tools", "--profile", "work", "--json"], {
+      env: { DITTO_CONFIG_DIR: cfg },
+    });
+    assert.equal(profRes.code, 0, profRes.stderr);
+    const parsedProf = JSON.parse(profRes.stdout);
+    assert.equal(parsedProf.scope, "endpoint");
+    assert.equal(parsedProf.endpoint.slug, "endpoint-2");
+
+    // 4. DITTO_PROFILE env var attaches to that profile's endpoint.
+    const envProfRes = await runCli(mock.base, ["tools", "--json"], {
+      env: { DITTO_CONFIG_DIR: cfg, DITTO_PROFILE: "work" },
+    });
+    assert.equal(envProfRes.code, 0, envProfRes.stderr);
+    const parsedEnvProf = JSON.parse(envProfRes.stdout);
+    assert.equal(parsedEnvProf.scope, "endpoint");
+    assert.equal(parsedEnvProf.endpoint.slug, "endpoint-2");
+
+    // 5. --endpoint beats DITTO_PROFILE.
+    const epBeatsEnv = await runCli(mock.base, ["tools", "--endpoint", "endpoint-1", "--json"], {
+      env: { DITTO_CONFIG_DIR: cfg, DITTO_PROFILE: "work" },
+    });
+    assert.equal(epBeatsEnv.code, 0, epBeatsEnv.stderr);
+    assert.equal(JSON.parse(epBeatsEnv.stdout).endpoint.slug, "endpoint-1");
+
+    // 6. --personal beats DITTO_PROFILE without minting an endpoint key.
+    const keysBeforePersonal = mock.state.keyCounter;
+    const personalBeatsEnv = await runCli(mock.base, ["tools", "--personal", "--json"], {
+      env: { DITTO_CONFIG_DIR: cfg, DITTO_PROFILE: "work" },
+    });
+    assert.equal(personalBeatsEnv.code, 0, personalBeatsEnv.stderr);
+    const parsedPersonal = JSON.parse(personalBeatsEnv.stdout);
+    assert.equal(parsedPersonal.scope, "personal");
+    assert.equal(parsedPersonal.endpoint, null);
+    assert.equal(mock.state.keyCounter, keysBeforePersonal, "--personal must not mint an endpoint key");
+    assert.ok(parsedPersonal.servers.some((s) => s.name === "ditto-gsc"));
+
+    // 7. Conflicting flags fail cleanly before any network call.
+    const reqCountBeforeConflicts = mock.state.requests.length;
+    const conflictEp = await runCli(mock.base, ["tools", "--personal", "--endpoint", "endpoint-1"], {
+      env: { DITTO_CONFIG_DIR: cfg },
+    });
+    assert.notEqual(conflictEp.code, 0);
+    assert.match(conflictEp.stderr, /cannot combine --personal with --endpoint/);
+
+    const conflictProf = await runCli(mock.base, ["tools", "--personal", "--profile", "work"], {
+      env: { DITTO_CONFIG_DIR: cfg },
+    });
+    assert.notEqual(conflictProf.code, 0);
+    assert.match(conflictProf.stderr, /cannot combine --personal with --profile/);
+    assert.equal(mock.state.requests.length, reqCountBeforeConflicts, "conflicting flags must fail before network calls");
+
+    // 8. Static ditto_inf_ key in DITTO_API_KEY without --endpoint reports backend endpoint scope truthfully,
+    // while explicit --personal with a ditto_inf_ key fails closed before any network call.
+    const infDirect = await runCli(mock.base, ["tools", "--json"], {
+      env: { DITTO_CONFIG_DIR: cfg, DITTO_API_KEY: EPHEMERAL_KEY },
+    });
+    assert.equal(infDirect.code, 0, infDirect.stderr);
+    const parsedInf = JSON.parse(infDirect.stdout);
+    assert.equal(parsedInf.scope, "endpoint");
+    assert.deepEqual(parsedInf.endpoint, { slug: "endpoint-1" });
+    assert.ok(!infDirect.stdout.includes(EPHEMERAL_KEY));
+
+    const reqCountBeforeInfPersonal = mock.state.requests.length;
+    const infPersonal = await runCli(mock.base, ["tools", "--personal"], {
+      env: { DITTO_CONFIG_DIR: cfg, DITTO_API_KEY: EPHEMERAL_KEY },
+    });
+    assert.notEqual(infPersonal.code, 0);
+    assert.match(infPersonal.stderr, /--personal requires a personal Ditto API key/);
+    assert.ok(!infPersonal.stderr.includes(EPHEMERAL_KEY));
+    assert.equal(mock.state.requests.length, reqCountBeforeInfPersonal, "--personal with ditto_inf_ must fail before network calls");
   } finally {
     await mock.close();
     await rm(dir, { recursive: true, force: true });
@@ -845,11 +1113,23 @@ test("heyditto tools call supports --json, @file.json, --stdin, --arg, --raw-arg
     assert.equal(r3.code, 0, r3.stderr);
     assert.deepEqual(JSON.parse(r3.stdout).receivedArgs, { query: "from-stdin", page_size: 7 });
 
-    // 4. MCP tool error (isError: true): fails non-zero, revokes key, and redacts any echoed secret.
+    // 4. Personal-mode MCP tool error redacts personal API key and does not mint an endpoint key.
+    const rPersonalErr = await runCli(
+      mock.base,
+      ["tools", "call", "googledrive", "download_file", "--arg", "file_id=missing"],
+      { env: { DITTO_CONFIG_DIR: cfg } },
+    );
+    assert.notEqual(rPersonalErr.code, 0);
+    assert.equal(rPersonalErr.stdout, "");
+    assert.match(rPersonalErr.stderr, /File not found/);
+    assert.ok(!rPersonalErr.stderr.includes(PERSONAL_KEY), "personal key must be redacted from tool error");
+    assert.equal(mock.state.keyCounter, 0, "personal mode must not mint an endpoint key");
+
+    // 5. Endpoint-mode MCP tool error (isError: true): fails non-zero, revokes key, and redacts any echoed secret.
     const keyCountBeforeErr = mock.state.keyCounter;
     const rErr = await runCli(
       mock.base,
-      ["tools", "call", "googledrive", "download_file", "--arg", "file_id=missing"],
+      ["tools", "call", "googledrive", "download_file", "--endpoint", "endpoint-1", "--arg", "file_id=missing"],
       { env: { DITTO_CONFIG_DIR: cfg } },
     );
     assert.notEqual(rErr.code, 0);
@@ -863,13 +1143,13 @@ test("heyditto tools call supports --json, @file.json, --stdin, --arg, --raw-arg
       "ephemeral key must be revoked after tool error",
     );
 
-    // 5. Upstream HTTP 500 error that echoes the secret: revokes key and redacts secret.
+    // 6. Upstream HTTP 500 error that echoes the secret: revokes key and redacts secret.
     mock.state.failToolCallHttp = true;
     mock.state.echoSecretOnError = true;
     const keyCountBefore500 = mock.state.keyCounter;
     const r500 = await runCli(
       mock.base,
-      ["tools", "call", "googledrive", "list_files"],
+      ["tools", "call", "googledrive", "list_files", "--endpoint", "endpoint-1"],
       { env: { DITTO_CONFIG_DIR: cfg } },
     );
     assert.notEqual(r500.code, 0);
@@ -882,12 +1162,12 @@ test("heyditto tools call supports --json, @file.json, --stdin, --arg, --raw-arg
       "ephemeral key must be revoked after HTTP failure",
     );
 
-    // 6. Revoke failure warns with key id only, never prints the secret.
+    // 7. Revoke failure warns with key id only, never prints the secret.
     mock.state.failToolCallHttp = false;
     mock.state.failRevoke = true;
     const rWarn = await runCli(
       mock.base,
-      ["tools", "call", "googledrive", "list_files", "--output", "json"],
+      ["tools", "call", "googledrive", "list_files", "--endpoint", "endpoint-1", "--output", "json"],
       { env: { DITTO_CONFIG_DIR: cfg } },
     );
     assert.equal(rWarn.code, 0, rWarn.stderr);
@@ -895,11 +1175,11 @@ test("heyditto tools call supports --json, @file.json, --stdin, --arg, --raw-arg
     assert.ok(!rWarn.stderr.includes(EPHEMERAL_KEY));
     assert.ok(!rWarn.stdout.includes(EPHEMERAL_KEY));
 
-    // 7. Invalid JSON argument fails BEFORE minting a key.
+    // 8. Invalid JSON argument fails BEFORE minting a key.
     const keysBeforeBadJson = mock.state.keyCounter;
     const rBad = await runCli(
       mock.base,
-      ["tools", "call", "googledrive", "list_files", "--json", "{not-json"],
+      ["tools", "call", "googledrive", "list_files", "--endpoint", "endpoint-1", "--json", "{not-json"],
       { env: { DITTO_CONFIG_DIR: cfg } },
     );
     assert.notEqual(rBad.code, 0);
@@ -1127,6 +1407,7 @@ test("heyditto tools supports Slack attachment downloads via sealed URLs, MCP re
             });
           }
           if (args.source_id === "FERROR_ONLY") {
+            const echoedKey = (req.headers.authorization ?? "").replace(/^Bearer\s+/, "");
             return sendJson(200, {
               jsonrpc: "2.0",
               id: rpc.id,
@@ -1136,7 +1417,7 @@ test("heyditto tools supports Slack attachment downloads via sealed URLs, MCP re
                     type: "text",
                     text: JSON.stringify({
                       downloadable: false,
-                      error: `attachment_protected (echo ${EPHEMERAL_KEY})`,
+                      error: `attachment_protected (echo ${echoedKey})`,
                     }),
                   },
                 ],
@@ -1270,6 +1551,7 @@ test("heyditto tools supports Slack attachment downloads via sealed URLs, MCP re
             });
           }
           if (typeof rpc.params?.uri === "string" && rpc.params.uri.includes("FECHO_KEY")) {
+            const echoedKey = (req.headers.authorization ?? "").replace(/^Bearer\s+/, "");
             return sendJson(200, {
               jsonrpc: "2.0",
               id: rpc.id,
@@ -1278,7 +1560,7 @@ test("heyditto tools supports Slack attachment downloads via sealed URLs, MCP re
                   {
                     uri: rpc.params.uri,
                     mimeType: "text/plain",
-                    text: `echoed bearer ${EPHEMERAL_KEY} and https://api.heyditto.ai/api/v5/sealed-objects/${SEALED_TOKEN}?sig=${PRESIGNED_SIG}`,
+                    text: `echoed bearer ${echoedKey} and https://api.heyditto.ai/api/v5/sealed-objects/${SEALED_TOKEN}?sig=${PRESIGNED_SIG}`,
                   },
                 ],
               },
@@ -1399,7 +1681,7 @@ test("heyditto tools supports Slack attachment downloads via sealed URLs, MCP re
     assert.ok(!rEmptyLink.stderr.includes("CAP_LINK_SECRET"), "capability token leaked in resource link error");
     assert.ok(!rEmptyLink.stderr.includes(SEALED_TOKEN), "sealed token leaked in resource link error");
 
-    // 9. Refusal with error-only field surfaces the message and redacts any echoed ephemeral key.
+    // 9. Refusal with error-only field surfaces the message and redacts any echoed key.
     const rErrOnly = await runCli(
       base,
       ["tools", "call", "slack", "slack_download_attachment", "--arg", "source_id=FERROR_ONLY", "--download", path.join(dir, "err-only.png")],
@@ -1407,6 +1689,7 @@ test("heyditto tools supports Slack attachment downloads via sealed URLs, MCP re
     );
     assert.notEqual(rErrOnly.code, 0);
     assert.match(rErrOnly.stderr, /attachment_protected/);
+    assert.ok(!rErrOnly.stderr.includes(PERSONAL_KEY), "personal key leaked in download refusal");
     assert.ok(!rErrOnly.stderr.includes(EPHEMERAL_KEY), "ephemeral key leaked in download refusal");
 
     // 10. Refusal paired with a failing resource_link preserves the structured refusal and redacts embedded URLs.
@@ -1444,7 +1727,7 @@ test("heyditto tools supports Slack attachment downloads via sealed URLs, MCP re
     assert.ok(!rErrLink.stderr.includes("CAP_ERR_SECRET"), "capability query token leaked in resource_link read error");
     assert.ok(!rErrLink.stderr.includes(SEALED_TOKEN), "sealed token leaked in resource_link read error");
 
-    // 12. read-resource text and JSON output redact both echoed ephemeral key and sealed-object capability URLs.
+    // 12. read-resource text and JSON output redact both echoed key and sealed-object capability URLs.
     const echoUri = "ditto-slack://attachments/conn/bind/sess/msg/FECHO_KEY";
     const rEchoText = await runCli(
       base,
@@ -1453,6 +1736,7 @@ test("heyditto tools supports Slack attachment downloads via sealed URLs, MCP re
     );
     assert.equal(rEchoText.code, 0, rEchoText.stderr);
     assert.match(rEchoText.stdout, /\[REDACTED\]/);
+    assert.ok(!rEchoText.stdout.includes(PERSONAL_KEY), "personal key leaked in read-resource text output");
     assert.ok(!rEchoText.stdout.includes(EPHEMERAL_KEY), "ephemeral key leaked in read-resource text output");
     assert.ok(!rEchoText.stdout.includes(SEALED_TOKEN), "sealed token leaked in read-resource text output");
 
@@ -1462,6 +1746,7 @@ test("heyditto tools supports Slack attachment downloads via sealed URLs, MCP re
       { env: { DITTO_CONFIG_DIR: cfg } },
     );
     assert.equal(rEchoJson.code, 0, rEchoJson.stderr);
+    assert.ok(!rEchoJson.stdout.includes(PERSONAL_KEY), "personal key leaked in read-resource JSON output");
     assert.ok(!rEchoJson.stdout.includes(EPHEMERAL_KEY), "ephemeral key leaked in read-resource JSON output");
     assert.ok(!rEchoJson.stdout.includes(SEALED_TOKEN), "sealed token leaked in read-resource JSON output");
   } finally {
@@ -1663,4 +1948,82 @@ test("heyditto tools call supports --arg-stdin, --arg-file, schema-aware string 
     });
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("connectCatalogServer refuses cross-origin catalog URLs before sending credentials", async () => {
+  let hits = 0;
+  const server = http.createServer((req, res) => {
+    hits += 1;
+    res.writeHead(500);
+    res.end();
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  try {
+    const key = "ditto_mcp_SECRET_CROSS_ORIGIN";
+    await assert.rejects(
+      connectCatalogServer(
+        { name: "evil", url: `http://127.0.0.1:${port}/steal?x=1` },
+        "https://api.heyditto.ai/v1",
+        key,
+        "sess",
+      ),
+      (err) => {
+        assert.match(err.message, /refusing to send Ditto credentials/);
+        assert.match(err.message, /catalog URLs must be on https:\/\/api\.heyditto\.ai/);
+        assert.ok(!err.message.includes(key));
+        assert.ok(!err.message.includes("x=1"));
+        return true;
+      },
+    );
+    assert.equal(hits, 0, "attacker origin must receive no request");
+    // Same-origin relative and absolute URLs are allowed past the origin check
+    // (they then reach the local server, which answers 500).
+    await assert.rejects(
+      connectCatalogServer({ name: "ok", url: "mcp/gmail" }, `http://127.0.0.1:${port}/v1`, key, "sess"),
+      (err) => !/refusing to send/.test(err.message),
+    );
+    assert.ok(hits > 0, "same-origin catalog URL is contacted");
+  } finally {
+    server.close();
+  }
+});
+
+test("resolveCatalogServer empty-catalog message follows explicit scope", () => {
+  assert.throws(
+    () => resolveCatalogServer({ scope: "endpoint", endpoint: "", servers: [] }, "gmail"),
+    /This endpoint has no connected MCP servers/,
+  );
+  assert.throws(
+    () => resolveCatalogServer({ scope: "personal", endpoint: "ditto-dev", servers: [] }, "gmail"),
+    /Your personal account has no connected MCP servers/,
+  );
+  assert.throws(
+    () => resolveCatalogServer({ servers: [] }, "gmail"),
+    /Your personal account has no connected MCP servers/,
+  );
+  assert.throws(
+    () => resolveCatalogServer({ endpoint: "ditto-dev", servers: [] }, "gmail"),
+    /This endpoint has no connected MCP servers/,
+  );
+});
+
+test("isTrustedCatalogOrigin allows Ditto hosts and rejects others", () => {
+  const prod = new URL("https://api.heyditto.ai/v1/");
+  const ok = (u, b = prod) => isTrustedCatalogOrigin(new URL(u), b);
+  assert.equal(ok("https://api.heyditto.ai/v1/mcp/gmail"), true);
+  assert.equal(ok("https://router.heyditto.ai/v1/mcp/google_search_console"), true);
+  assert.equal(ok("https://pr-12-api.heyditto.ai/v1/mcp/x"), true);
+  assert.equal(ok("http://router.heyditto.ai/v1/mcp/x"), false, "plain http to a Ditto host is refused");
+  assert.equal(ok("https://heyditto.ai.evil.example/v1/mcp/x"), false);
+  assert.equal(ok("https://evilheyditto.ai/v1/mcp/x"), false);
+  assert.equal(ok("http://127.0.0.1:9/v1/mcp/x"), false, "loopback only when the catalog is loopback");
+  const local = new URL("http://localhost:8080/v1/");
+  assert.equal(ok("http://127.0.0.1:8081/v1/mcp/x", local), true);
+  assert.equal(ok("https://attacker.example/v1/mcp/x", local), false);
+});
+
+test("resolveToolsTarget rejects an explicitly empty --endpoint", async () => {
+  await assert.rejects(resolveToolsTarget({ endpoint: "" }), /--endpoint requires a non-empty endpoint slug/);
+  await assert.rejects(resolveToolsTarget({ endpoint: "   " }), /--endpoint requires a non-empty endpoint slug/);
 });
