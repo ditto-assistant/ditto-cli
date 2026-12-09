@@ -90,8 +90,46 @@ export interface CloudSessionResponse {
   harness: string;
   harnessSessionId: string;
   generation: number;
+  workspaceId?: string;
   /** Absolute thread URL on the backend's linked app base (newer backends). */
   threadUrl?: string;
+}
+
+export type TeleportHandoffSourceKind = "host_session" | "cloud_job" | "capsule";
+export type TeleportHandoffTargetKind = "host" | "cloud" | "cloud_local";
+
+export interface TeleportHandoff {
+  id: string;
+  state: string;
+  sourceKind: string;
+  sourceId: string;
+  targetKind: string;
+  targetHostId?: string;
+  capsuleId?: string;
+  generation?: number;
+  workspaceId?: string;
+  projectFolder?: string;
+  harness?: string;
+  harnessSessionId?: string;
+  targetJobId?: string;
+  targetSessionId?: string;
+  threadId?: string;
+  threadUrl?: string;
+  errorMessage?: string;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface CreateTeleportHandoffInput {
+  sourceKind: TeleportHandoffSourceKind;
+  sourceId: string;
+  targetKind: TeleportHandoffTargetKind;
+  targetHostId?: string;
+  endpointId?: string;
+  harness?: string;
+  prompt?: string;
+  idempotencyKey?: string;
+  reason?: string;
 }
 
 export type CommittedBy = "cli" | "runner";
@@ -180,6 +218,43 @@ export async function listTargets(): Promise<TargetsResponse> {
 
 export async function setMirrorPolicy(ref: string, policy: { mode: "all" | "some"; targets?: string[] }): Promise<Capsule> {
   return updateCapsule(ref, { mirrorPolicy: policy });
+}
+
+export async function createTeleportHandoff(input: CreateTeleportHandoffInput): Promise<TeleportHandoff> {
+  const res = await apiFetch<TeleportHandoff | { handoff: TeleportHandoff }>(tp("/handoffs"), {
+    method: "POST",
+    body: input,
+  });
+  return "handoff" in res && res.handoff ? res.handoff : (res as TeleportHandoff);
+}
+
+export async function listTeleportHandoffs(limit = 20): Promise<TeleportHandoff[]> {
+  const res = await apiFetch<{ handoffs?: TeleportHandoff[] }>(`${tp("/handoffs")}?limit=${encodeURIComponent(String(limit))}`);
+  return res.handoffs ?? [];
+}
+
+export async function getTeleportHandoff(id: string): Promise<TeleportHandoff> {
+  const res = await apiFetch<TeleportHandoff | { handoff: TeleportHandoff }>(tp(`/handoffs/${encodeURIComponent(id)}`));
+  return "handoff" in res && res.handoff ? res.handoff : (res as TeleportHandoff);
+}
+
+export async function reconcileTeleportHandoff(id: string): Promise<TeleportHandoff> {
+  const res = await apiFetch<TeleportHandoff | { handoff: TeleportHandoff }>(tp(`/handoffs/${encodeURIComponent(id)}/reconcile`), {
+    method: "POST",
+    body: {},
+  });
+  return "handoff" in res && res.handoff ? res.handoff : (res as TeleportHandoff);
+}
+
+export async function teleportRemoteSession(
+  threadId: string,
+  input: Omit<CreateTeleportHandoffInput, "sourceKind" | "sourceId">,
+): Promise<TeleportHandoff> {
+  const res = await apiFetch<TeleportHandoff | { handoff: TeleportHandoff }>(
+    `/api/v5/sessions/${encodeURIComponent(threadId)}/teleport`,
+    { method: "POST", body: input },
+  );
+  return "handoff" in res && res.handoff ? res.handoff : (res as TeleportHandoff);
 }
 
 export function appThreadUrl(threadId: string): string {

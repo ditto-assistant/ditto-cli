@@ -37,6 +37,7 @@ import { openInBrowser } from "./browser.js";
 import { runConsent } from "./consent.js";
 import { registerOrgCommands } from "./org-commands.js";
 import { registerReviewCommands } from "./review-commands.js";
+import { registerCodeCommands } from "./code-commands.js";
 import { registerComputerCommands } from "./computer-commands.js";
 import { registerTeleportCommands } from "./teleport/commands.js";
 import { registerForkCommand } from "./remote/fork-command.js";
@@ -1531,6 +1532,8 @@ your own workspace or an app workspace.`,
   registerForkCommand(program, addExamples);
   registerConfigCommands(program, addExamples, withMcp);
   registerWorkflowCommands(program, addExamples, outputOption,
+    (name, args, output, render) => callToolRendered(name, args, parseOutputFormat(output), render));
+  registerCodeCommands(program, addExamples, outputOption,
     (name, args, output, render) => callToolRendered(name, args, parseOutputFormat(output), render));
   registerGammaCommands(program, addExamples);
   registerAccountCommands(program, addExamples);

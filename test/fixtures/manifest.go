@@ -206,7 +206,7 @@ func (m *Manifest) Validate() error {
 		}
 	}
 	switch m.Harness.Kind {
-	case "", "none", "claude-code", "codex":
+	case "", "none", "claude-code", "codex", "pi":
 	default:
 		return fmt.Errorf("%w: unknown harness kind %q", ErrInvalidManifest, m.Harness.Kind)
 	}
