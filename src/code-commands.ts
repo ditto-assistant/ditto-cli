@@ -69,6 +69,8 @@ export function printJobProposal(res: JobProposalOutput): void {
   }
   if (res.requiresPublishApproval) {
     out("  Approval:     publish/deploy requires explicit approval");
+  } else if (res.requiresApproval) {
+    out(`  Approval:     required${res.approvalReason ? ` (${res.approvalReason})` : ""}`);
   }
   if (res.approvalUrl) out(`  Approve at:   ${res.approvalUrl}`);
   if (res.next) out(`\n${res.next}`);
@@ -267,9 +269,10 @@ export function buildRunArgs(
 ): Record<string, unknown> {
   const args: Record<string, unknown> = { prompt: prompt.trim() };
   if (options.repo && options.repo.length > 0) {
-    args.repoUrl = options.repo[0];
-    if (options.repo.length > 1) {
-      args.prompt = `${args.prompt}\n\nRepositories: ${options.repo.join(", ")}`;
+    if (options.repo.length === 1) {
+      args.repoUrl = options.repo[0];
+    } else {
+      args.repoUrls = options.repo;
     }
   }
   if (options.model) args.model = options.model;
@@ -361,7 +364,7 @@ export function registerCodeCommands(
       .command("status <jobId>")
       .description("show status, workspace, and output for a Ditto Code job"),
   ).action(async (jobId: string, options: CodeOutputOptions) => {
-    const args: Record<string, unknown> = { jobId: jobId.trim() };
+    const args: Record<string, unknown> = { job_id: jobId.trim() };
     if (options.space) args.space = options.space;
     await callRendered<AgentJobSummary>("get_agent_job_status", args, resolveOutput(options), printJobStatus);
   });

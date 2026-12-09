@@ -91,12 +91,20 @@ export async function locatePi(sessionId: string, cwd: string): Promise<HarnessL
   for (const dir of candidates) {
     if (!(await exists(dir))) continue;
     for (const f of await walkFiles(dir)) {
-      if (path.basename(f).includes(sessionId) || f.includes(`/${sessionId}/`)) {
+      if (path.basename(f).includes(sessionId) || f.split(path.sep).includes(sessionId) || f.split(/[\\/]/).includes(sessionId)) {
         matches.push(f);
       }
     }
   }
   if (matches.length === 0) return null;
+  const home = os.homedir();
+  const outsideHome = matches.some((f) => {
+    const relative = path.relative(home, f);
+    return relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative);
+  });
+  if (outsideHome) {
+    throw new Error(`Pi session ${sessionId} has transcript files outside $HOME and cannot be captured`);
+  }
   return { kind: "pi", sessionId, files: matches };
 }
 

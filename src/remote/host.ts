@@ -260,9 +260,15 @@ export class HostClient {
       case "prompt.answer":
         this.options.handlers.onPromptAnswer?.(frame);
         return;
-      case "session.restore":
-        this.options.handlers.onRestore?.(frame);
+      case "session.restore": {
+        const handler = this.options.handlers.onRestore;
+        if (!handler) {
+          this.send({ type: "session.restore.failed", handoffId: frame.handoffId, sessionId: frame.sessionId, error: "host cannot restore sessions" });
+          return;
+        }
+        handler(frame);
         return;
+      }
       case "session.handed_off":
         this.options.handlers.onHandedOff?.(frame);
         return;

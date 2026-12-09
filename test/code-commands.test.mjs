@@ -1,13 +1,19 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { Command, Option } from "commander";
 import {
   buildFollowUpArgs,
   buildRunArgs,
+  printJobProposal,
   registerCodeCommands,
 } from "../dist/code-commands.js";
-import { registerTeleportCommands } from "../dist/teleport/commands.js";
+import { cmdTeleport, cmdTeleportHandoff, cmdTeleportHandoffs, registerTeleportCommands } from "../dist/teleport/commands.js";
+import { locatePi } from "../dist/teleport/harness.js";
+import { HostClient } from "../dist/remote/host.js";
 import { isServerFrame } from "../dist/remote/protocol.js";
 
 function makeProgram(calls) {
@@ -74,6 +80,20 @@ test("code run and followup build expected MCP tool arguments", () => {
     space: "acme/eng",
   });
 
+  const multiRepoRunArgs = buildRunArgs("Build across two repos", {
+    repo: [
+      "https://github.com/ditto-assistant/backend",
+      "https://github.com/ditto-assistant/ditto-app",
+    ],
+  });
+  assert.deepEqual(multiRepoRunArgs, {
+    prompt: "Build across two repos",
+    repoUrls: [
+      "https://github.com/ditto-assistant/backend",
+      "https://github.com/ditto-assistant/ditto-app",
+    ],
+  });
+
   const followArgs = buildFollowUpArgs("job-1", "Publish the guide", {
     repo: ["https://github.com/ditto-assistant/ditto-app"],
     publish: true,
@@ -125,7 +145,109 @@ test("heyditto code subcommands invoke the matching Ditto Code MCP tools", async
   assert.equal(calls[0].output, "json");
   assert.equal(calls[1].args.publish, true);
   assert.equal(calls[1].args.deploy, true);
+  assert.deepEqual(calls[2].args, { job_id: "job-1" });
   assert.equal(calls[10].args.refresh, true);
+});
+
+test("printJobProposal renders generic approval requirement and reason without approvalUrl", () => {
+  const chunks = [];
+  const origWrite = process.stdout.write.bind(process.stdout);
+  process.stdout.write = (chunk) => {
+    chunks.push(String(chunk));
+    return true;
+  };
+  try {
+    printJobProposal({
+      jobId: "job-77",
+      status: "awaiting_approval",
+      requiresApproval: true,
+      approvalReason: "agent_followup",
+    });
+  } finally {
+    process.stdout.write = origWrite;
+  }
+  const output = chunks.join("");
+  assert.ok(output.includes("Approval:") && output.includes("required (agent_followup)"), output);
+});
+
+test("locatePi finds nested session directory inside $HOME and rejects transcripts outside $HOME", async () => {
+  const inside = mkdtempSync(path.join(os.homedir(), ".ditto-pi-test-"));
+  const outside = mkdtempSync(path.join(os.tmpdir(), "ditto-pi-outside-"));
+  try {
+    const insideDir = path.join(inside, ".ditto-task", "pi-sessions", "pi-sess-99");
+    mkdirSync(insideDir, { recursive: true });
+    writeFileSync(path.join(insideDir, "transcript.jsonl"), "{\"role\":\"user\"}\n");
+    const found = await locatePi("pi-sess-99", inside);
+    assert.ok(found);
+    assert.equal(found.kind, "pi");
+    assert.equal(found.files.length, 1);
+
+    const outsideDir = path.join(outside, ".ditto-task", "pi-sessions", "pi-outside-1");
+    mkdirSync(outsideDir, { recursive: true });
+    writeFileSync(path.join(outsideDir, "transcript.jsonl"), "{\"role\":\"user\"}\n");
+    // Only test outside-$HOME error when os.tmpdir() is actually outside $HOME.
+    const rel = path.relative(os.homedir(), outsideDir);
+    if (rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+      await assert.rejects(() => locatePi("pi-outside-1", outside), /outside \$HOME/);
+    }
+  } finally {
+    rmSync(inside, { recursive: true, force: true });
+    rmSync(outside, { recursive: true, force: true });
+  }
+});
+
+test("teleport handoff rejects conflicting sources, missing --host, and invalid --limit", async () => {
+  await assert.rejects(
+    () => cmdTeleportHandoff({ job: "j1", thread: "t1", target: "cloud" }),
+    /pass only one source/,
+  );
+  await assert.rejects(
+    () => cmdTeleportHandoff({ job: "j1", target: "host" }),
+    /--host <hostId> is required for --target host/,
+  );
+  await assert.rejects(
+    () => cmdTeleportHandoff({ thread: "t1", target: "cloud_local", host: "   " }),
+    /--host <hostId> is required for --target cloud_local/,
+  );
+  await assert.rejects(
+    () => cmdTeleport(undefined, { cloudLocal: true }),
+    /--host <hostId> is required with --cloud-local/,
+  );
+  for (const bad of ["abc", "0", "-5", "1.5"]) {
+    await assert.rejects(
+      () => cmdTeleportHandoffs({ limit: bad }),
+      /--limit must be a positive integer/,
+    );
+  }
+});
+
+test("HostClient sends session.restore.failed when no onRestore handler is registered", () => {
+  const sent = [];
+  const client = new HostClient({
+    apiBase: "http://127.0.0.1:1",
+    token: "tok",
+    host: { id: "h1", name: "mac", platform: "darwin", version: "1.0.0" },
+    handlers: {
+      onTurn() {},
+      onInterrupt() {},
+      onCheckpoint() {},
+    },
+  });
+  client.send = (frame) => sent.push(frame);
+  client.dispatch({
+    type: "session.restore",
+    handoffId: "ho-9",
+    capsuleId: "cap-9",
+    sessionId: "sess-9",
+    generation: 2,
+  });
+  assert.equal(sent.length, 1);
+  assert.deepEqual(sent[0], {
+    type: "session.restore.failed",
+    handoffId: "ho-9",
+    sessionId: "sess-9",
+    error: "host cannot restore sessions",
+  });
 });
 
 test("heyditto teleport handoff, handoffs, handoff-status, and reconcile hit /api/v5/teleport/handoffs", async () => {

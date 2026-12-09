@@ -199,6 +199,9 @@ export async function cmdTeleportPull(nameArg: string | undefined, pathArg: stri
     if (result.harnessSessionId) out(`Harness session ${result.harnessSessionId} restored under ${result.harnessCwd}.`);
   }
   if (options.resume && result.harnessSessionId && harnessKind !== "none") {
+    if (harnessKind === "pi") {
+      throw new Error("resuming a Pi capsule locally via --resume is not supported yet; run without --resume or hand off with `heyditto teleport handoff`");
+    }
     const harness = harnessKind === "claude-code" ? "claude" : harnessKind === "grok" ? "grok" : "codex";
     // Resume inside the restored tree, never the source cwd (which may still
     // exist on this machine): the transcript was placed under this slug.
@@ -278,6 +281,9 @@ interface TeleportOptions extends PushOptions {
 
 /** The bare `heyditto teleport` command: push the current dir, optionally launch a cloud or Cloud Local session. */
 export async function cmdTeleport(pathArg: string | undefined, options: TeleportOptions): Promise<void> {
+  if (options.cloudLocal && !options.host?.trim()) {
+    throw new Error("--host <hostId> is required with --cloud-local");
+  }
   const root = path.resolve(pathArg ?? process.cwd());
   // Prefer a coding session whose worktree/cwd matches this root, so the harness travels too.
   const sessions = await listSessions();
@@ -370,6 +376,21 @@ export async function cmdTeleportHandoff(options: HandoffOptions): Promise<void>
   if (target !== "host" && target !== "cloud" && target !== "cloud_local") {
     throw new Error(`--target must be host, cloud, or cloud_local (got "${options.target}")`);
   }
+  if ((target === "host" || target === "cloud_local") && !options.host?.trim()) {
+    throw new Error(`--host <hostId> is required for --target ${target}`);
+  }
+  const sources = [
+    options.job && "--job",
+    options.thread && "--thread",
+    options.capsule && "--capsule",
+    options.session && "--session",
+  ].filter((source): source is string => Boolean(source));
+  if (sources.length > 1) {
+    throw new Error(`pass only one source (got ${sources.join(" and ")})`);
+  }
+  if (sources.length === 0) {
+    throw new Error("pass one source: --job <id>, --thread <id>, --capsule <ref>, or --session <id>");
+  }
   const endpoint = options.endpoint ? await resolveEndpoint(options.endpoint) : undefined;
   const harness = options.harness ? harnessKindOf(options.harness) : undefined;
   const harnessArg = harness && harness !== "none" ? harness : undefined;
@@ -394,11 +415,9 @@ export async function cmdTeleportHandoff(options: HandoffOptions): Promise<void>
     } else if (options.capsule) {
       sourceKind = "capsule";
       sourceId = options.capsule.trim();
-    } else if (options.session) {
-      sourceKind = "host_session";
-      sourceId = options.session.trim();
     } else {
-      throw new Error("pass one source: --job <id>, --thread <id>, --capsule <ref>, or --session <id>");
+      sourceKind = "host_session";
+      sourceId = options.session!.trim();
     }
     handoff = await tapi.createTeleportHandoff({
       sourceKind,
@@ -417,8 +436,11 @@ export async function cmdTeleportHandoff(options: HandoffOptions): Promise<void>
 }
 
 export async function cmdTeleportHandoffs(options: OutputOptions & { limit?: string }): Promise<void> {
-  const limit = Number(options.limit ?? 20);
-  const handoffs = await tapi.listTeleportHandoffs(Number.isFinite(limit) && limit > 0 ? limit : 20);
+  const limit = options.limit === undefined ? 20 : Number(options.limit);
+  if (!Number.isInteger(limit) || limit < 1) {
+    throw new Error(`--limit must be a positive integer (got "${options.limit}")`);
+  }
+  const handoffs = await tapi.listTeleportHandoffs(limit);
   if (json(options)) return out(JSON.stringify({ handoffs }, null, 2));
   if (handoffs.length === 0) return out("No teleport handoffs yet.");
   const header = ["ID", "STATE", "ROUTE", "HARNESS", "WORKSPACE"];
