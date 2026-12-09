@@ -54,6 +54,9 @@ export async function resolveToolsTarget(
   options: { endpoint?: string; personal?: boolean } = {},
 ): Promise<ResolvedToolsTarget> {
   const explicitEndpoint = options.endpoint?.trim();
+  if (options.endpoint !== undefined && !explicitEndpoint) {
+    throw new Error("--endpoint requires a non-empty endpoint slug (omit it to use your personal account)");
+  }
   const profileReq = requestedProfile();
   if (options.personal) {
     if (explicitEndpoint) {
@@ -452,6 +455,22 @@ export function resolveServerAndTool(
   );
 }
 
+const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
+
+/**
+ * Whether a catalog server URL may receive the caller's Ditto credential:
+ * the catalog's own origin, any https Ditto host (the backend serves MCP from
+ * its inference origin, e.g. router.heyditto.ai, which differs from the API
+ * origin), or — only when the catalog itself came from loopback — another
+ * loopback origin for local development.
+ */
+export function isTrustedCatalogOrigin(target: URL, base: URL): boolean {
+  if (target.origin === base.origin) return true;
+  const host = target.hostname.toLowerCase();
+  if (target.protocol === "https:" && (host === "heyditto.ai" || host.endsWith(".heyditto.ai"))) return true;
+  return LOOPBACK_HOSTS.has(base.hostname.toLowerCase()) && LOOPBACK_HOSTS.has(host);
+}
+
 /** Opens a Streamable HTTP MCP client session against one catalog server. */
 export async function connectCatalogServer(
   server: McpCatalogServer,
@@ -461,13 +480,12 @@ export async function connectCatalogServer(
 ): Promise<Client> {
   const base = new URL(`${baseUrl.replace(/\/+$/, "")}/`);
   const resolvedUrl = new URL(server.url, base);
-  // The bearer credential is only ever sent to the Ditto API origin that
-  // served the catalog; a catalog entry pointing elsewhere is refused before
-  // any request is made.
-  if (resolvedUrl.origin !== base.origin) {
+  // The bearer credential is only ever sent to a Ditto-operated origin; a
+  // catalog entry pointing elsewhere is refused before any request is made.
+  if (!isTrustedCatalogOrigin(resolvedUrl, base)) {
     throw new Error(
       `refusing to send Ditto credentials to MCP server "${server.name}" at ${redactUrl(resolvedUrl.href)}: ` +
-        `catalog URLs must be on ${base.origin}`,
+        `catalog URLs must be on ${base.origin} or an https://*.heyditto.ai host`,
     );
   }
   const client = new Client({ name: packageName, version: packageVersion });

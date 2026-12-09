@@ -13,6 +13,7 @@ import {
   applyAutoOperationId,
   applySchemaArgCoercion,
   connectCatalogServer,
+  isTrustedCatalogOrigin,
   extractDownloadTarget,
   extractResourceReadTarget,
   parseArgValue,
@@ -20,6 +21,7 @@ import {
   resolveCatalogServer,
   resolveCatalogToolName,
   resolveServerAndTool,
+  resolveToolsTarget,
   sanitizeFilename,
   sanitizeSecret,
   sanitizeSecretValue,
@@ -2004,4 +2006,24 @@ test("resolveCatalogServer empty-catalog message follows explicit scope", () => 
     () => resolveCatalogServer({ endpoint: "ditto-dev", servers: [] }, "gmail"),
     /This endpoint has no connected MCP servers/,
   );
+});
+
+test("isTrustedCatalogOrigin allows Ditto hosts and rejects others", () => {
+  const prod = new URL("https://api.heyditto.ai/v1/");
+  const ok = (u, b = prod) => isTrustedCatalogOrigin(new URL(u), b);
+  assert.equal(ok("https://api.heyditto.ai/v1/mcp/gmail"), true);
+  assert.equal(ok("https://router.heyditto.ai/v1/mcp/google_search_console"), true);
+  assert.equal(ok("https://pr-12-api.heyditto.ai/v1/mcp/x"), true);
+  assert.equal(ok("http://router.heyditto.ai/v1/mcp/x"), false, "plain http to a Ditto host is refused");
+  assert.equal(ok("https://heyditto.ai.evil.example/v1/mcp/x"), false);
+  assert.equal(ok("https://evilheyditto.ai/v1/mcp/x"), false);
+  assert.equal(ok("http://127.0.0.1:9/v1/mcp/x"), false, "loopback only when the catalog is loopback");
+  const local = new URL("http://localhost:8080/v1/");
+  assert.equal(ok("http://127.0.0.1:8081/v1/mcp/x", local), true);
+  assert.equal(ok("https://attacker.example/v1/mcp/x", local), false);
+});
+
+test("resolveToolsTarget rejects an explicitly empty --endpoint", async () => {
+  await assert.rejects(resolveToolsTarget({ endpoint: "" }), /--endpoint requires a non-empty endpoint slug/);
+  await assert.rejects(resolveToolsTarget({ endpoint: "   " }), /--endpoint requires a non-empty endpoint slug/);
 });
