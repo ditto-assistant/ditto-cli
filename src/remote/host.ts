@@ -10,6 +10,8 @@ import {
   type ServerFrame,
   type SessionAnnounceFrame,
   type SessionCommandsFrame,
+  type SessionHandedOffFrame,
+  type SessionRestoreFrame,
   type SessionStatus,
   type TurnFinishedFrame,
   type TurnDeliverFrame,
@@ -32,6 +34,8 @@ export interface HostHandlers {
   onInterrupt: (turnId: string) => void;
   onCheckpoint: (request: CheckpointRequestFrame) => void;
   onPromptAnswer?: (answer: PromptAnswerFrame) => void;
+  onRestore?: (request: SessionRestoreFrame) => void;
+  onHandedOff?: (notice: SessionHandedOffFrame) => void;
 }
 
 export interface HostClientOptions {
@@ -255,6 +259,18 @@ export class HostClient {
         return;
       case "prompt.answer":
         this.options.handlers.onPromptAnswer?.(frame);
+        return;
+      case "session.restore": {
+        const handler = this.options.handlers.onRestore;
+        if (!handler) {
+          this.send({ type: "session.restore.failed", handoffId: frame.handoffId, sessionId: frame.sessionId, error: "host cannot restore sessions" });
+          return;
+        }
+        handler(frame);
+        return;
+      }
+      case "session.handed_off":
+        this.options.handlers.onHandedOff?.(frame);
         return;
       default:
         return;

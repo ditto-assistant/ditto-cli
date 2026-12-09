@@ -10,7 +10,7 @@ export const PROTOCOL_VERSION = "1.1";
 export type HostKind = "cli" | "desktop";
 export type SessionMode = "tui" | "headless";
 export type SessionStatus = "idle" | "running";
-export type HarnessName = "claude-code" | "codex" | "grok";
+export type HarnessName = "claude-code" | "codex" | "grok" | "pi";
 export type PromptDeliveryMode = "queue" | "steer";
 
 export interface PromptDeliveryCapabilities {
@@ -178,6 +178,47 @@ export interface CheckpointFailedFrame {
   sessionId: string;
   error: string;
 }
+export interface SessionRestoreFrame {
+  type: "session.restore";
+  handoffId: string;
+  capsuleId: string;
+  sessionId: string;
+  threadId?: string;
+  harness?: string;
+  harnessSessionId?: string;
+  branch?: string;
+  headSha?: string;
+  workspaceId?: string;
+  projectFolder?: string;
+  resumePrompt?: string;
+  generation: number;
+  cloudLocal?: boolean;
+}
+export interface SessionRestoreDoneFrame {
+  type: "session.restore.done";
+  handoffId: string;
+  sessionId: string;
+  branch?: string;
+  headSha?: string;
+  cwd?: string;
+  uncommittedFiles?: number;
+}
+export interface SessionRestoreFailedFrame {
+  type: "session.restore.failed";
+  handoffId: string;
+  sessionId: string;
+  error: string;
+}
+export interface SessionHandedOffFrame {
+  type: "session.handed_off";
+  handoffId: string;
+  sessionId: string;
+  targetKind: string;
+  targetHostId?: string;
+  targetSessionId?: string;
+  capsuleId?: string;
+  generation?: number;
+}
 export interface PingFrame {
   type: "ping";
   t?: number;
@@ -200,6 +241,8 @@ export type HostFrame =
   | TurnFinishedFrame
   | CheckpointDoneFrame
   | CheckpointFailedFrame
+  | SessionRestoreDoneFrame
+  | SessionRestoreFailedFrame
   | PingFrame
   | PongFrame;
 
@@ -210,6 +253,8 @@ export type ServerFrame =
   | TurnInterruptFrame
   | CheckpointRequestFrame
   | PromptAnswerFrame
+  | SessionRestoreFrame
+  | SessionHandedOffFrame
   | PingFrame
   | PongFrame;
 

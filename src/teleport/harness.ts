@@ -29,6 +29,10 @@ function grokHome(): string {
   return process.env.GROK_HOME?.trim() || path.join(os.homedir(), ".grok");
 }
 
+function piHome(): string {
+  return process.env.PI_CODING_AGENT_DIR?.trim() || path.join(os.homedir(), ".pi", "agent");
+}
+
 /**
  * The directory as Claude Code sees it: canonical (symlinks resolved, e.g.
  * macOS /tmp → /private/tmp) when it exists, else just absolute.
@@ -77,6 +81,37 @@ export async function locateCodex(threadId: string): Promise<HarnessLocation | n
   return { kind: "codex", sessionId: threadId, files: matches };
 }
 
+function canonicalHome(): string {
+  return canonicalCwd(os.homedir());
+}
+
+/** Locates a Pi (Ditto Code) session transcript under the workspace or $PI_CODING_AGENT_DIR. */
+export async function locatePi(sessionId: string, cwd: string): Promise<HarnessLocation | null> {
+  const candidates = [
+    path.join(canonicalCwd(cwd), ".ditto-task", "pi-sessions"),
+    path.join(canonicalCwd(piHome()), "sessions"),
+  ];
+  const matches: string[] = [];
+  for (const dir of candidates) {
+    if (!(await exists(dir))) continue;
+    for (const f of await walkFiles(dir)) {
+      if (path.basename(f).includes(sessionId) || f.split(path.sep).includes(sessionId) || f.split(/[\\/]/).includes(sessionId)) {
+        matches.push(canonicalCwd(f));
+      }
+    }
+  }
+  if (matches.length === 0) return null;
+  const home = canonicalHome();
+  const outsideHome = matches.some((f) => {
+    const relative = path.relative(home, f);
+    return relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative);
+  });
+  if (outsideHome) {
+    throw new Error(`Pi session ${sessionId} has transcript files outside $HOME and cannot be captured`);
+  }
+  return { kind: "pi", sessionId, files: matches };
+}
+
 export async function locateHarness(
   kind: HarnessKind,
   sessionId: string | undefined,
@@ -86,6 +121,7 @@ export async function locateHarness(
   if (kind === "claude-code") return locateClaude(sessionId, cwd);
   if (kind === "codex") return locateCodex(sessionId);
   if (kind === "grok") return locateGrok(sessionId);
+  if (kind === "pi") return locatePi(sessionId, cwd);
   return null;
 }
 
@@ -99,8 +135,10 @@ export async function captureHarness(
   outFile: string,
   compression: Compression = pickCompression(),
 ): Promise<{ file: string; compression: Compression } | null> {
-  const home = os.homedir();
-  const rel = loc.files.map((f) => path.relative(home, f)).filter((r) => !r.startsWith(".."));
+  const home = canonicalHome();
+  const rel = loc.files
+    .map((f) => path.relative(home, canonicalCwd(f)))
+    .filter((r) => r !== "" && r !== ".." && !r.startsWith(`..${path.sep}`) && !path.isAbsolute(r));
   if (rel.length === 0) return null;
   await mkdir(path.dirname(outFile), { recursive: true });
   const flag = compression === "zstd" ? "--zstd" : "--gzip";

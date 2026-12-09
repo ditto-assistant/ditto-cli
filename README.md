@@ -252,12 +252,20 @@ heyditto review set owner/repo --mode autofix --org acme   # Ditto may push fix 
 `review set` changes only the flags you pass; every other setting is kept as saved. Only
 organization owners and admins can change settings.
 
-### Tools, Apps, Teleport, Storage & Feedback
+### Ditto Code, Tools, Apps, Teleport, Storage & Feedback
 
 ```bash
+heyditto code run "<prompt>" [--repo <url> --harness pi|claude-code|codex --model <id> --space <alias>]
+heyditto code followup <job-id> "<prompt>" [--repo <url> --publish --deploy --space <alias>]
+heyditto code list | status <job-id> | events <job-id> | artifacts <job-id> | files <job-id> | read-file <job-id> <path> | cancel <job-id>
+heyditto code settle <thread-id> | unsettle <thread-id> | prs <thread-id> [--refresh]
 heyditto tools list [server] [--search <q>] | describe <server> <tool> | call <server> <tool> [--arg k=v] [--download <path>] | read-resource <server> <uri> [--download <path>]
 heyditto apps list|create|show|update|oidc|icon|origins|secret|consent|endpoints ...
-heyditto teleport push|list|... | offload ... | archive ... | storage list
+heyditto teleport [path] [--cloud | --cloud-local --host <id> --harness pi|claude-code|codex]
+heyditto teleport push|pull|list|status|verify|generations|targets|plan|archive|rm ...
+heyditto teleport handoff [--job <id>|--thread <id>|--capsule <ref>|--session <id>] --target host|cloud|cloud_local [--host <id> --harness pi|claude-code|codex]
+heyditto teleport handoffs | handoff-status <id> | reconcile <id>
+heyditto offload ... | storage list
 heyditto feedback "<concise report>" --title "<title>" [--tool <name> --include-recent-traces]
 heyditto status | config | logout
 ```
