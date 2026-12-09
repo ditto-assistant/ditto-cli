@@ -168,6 +168,27 @@ test("printJobProposal renders generic approval requirement and reason without a
   }
   const output = chunks.join("");
   assert.ok(output.includes("Approval:") && output.includes("required (agent_followup)"), output);
+
+  // When both requiresPublishApproval and requiresApproval are set, both lines print.
+  const bothChunks = [];
+  process.stdout.write = (chunk) => {
+    bothChunks.push(String(chunk));
+    return true;
+  };
+  try {
+    printJobProposal({
+      jobId: "job-78",
+      status: "awaiting_approval",
+      requiresPublishApproval: true,
+      requiresApproval: true,
+      approvalReason: "publish_or_deploy",
+    });
+  } finally {
+    process.stdout.write = origWrite;
+  }
+  const bothOut = bothChunks.join("");
+  assert.ok(bothOut.includes("publish/deploy requires explicit approval"), bothOut);
+  assert.ok(bothOut.includes("required (publish_or_deploy)"), bothOut);
 });
 
 test("locatePi finds nested session directory inside $HOME and rejects transcripts outside $HOME", async () => {
@@ -212,6 +233,10 @@ test("teleport handoff rejects conflicting sources, missing --host, and invalid 
   await assert.rejects(
     () => cmdTeleport(undefined, { cloudLocal: true }),
     /--host <hostId> is required with --cloud-local/,
+  );
+  await assert.rejects(
+    () => cmdTeleport(undefined, { cloud: true, cloudLocal: true, host: "host-1" }),
+    /--cloud and --cloud-local are mutually exclusive/,
   );
   for (const bad of ["abc", "0", "-5", "1.5"]) {
     await assert.rejects(

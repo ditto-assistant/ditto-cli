@@ -191,6 +191,9 @@ export async function cmdTeleportPull(nameArg: string | undefined, pathArg: stri
   await writeCachedManifest(configDir(), capsule.id, result.manifest);
   const harnessKind = result.manifest.harness.kind;
 
+  if (options.resume && result.harnessSessionId && harnessKind === "pi") {
+    throw new Error("resuming a Pi capsule locally via --resume is not supported yet; run without --resume or hand off with `heyditto teleport handoff`");
+  }
   if (json(options)) {
     // Runner contract: the entrypoint reads cwd + harness ids from this line.
     out(JSON.stringify({ cwd: result.harnessCwd ?? result.root, harnessSessionId: result.harnessSessionId, harnessKind, root: result.root, repos: result.repos, generation: result.generation }));
@@ -199,9 +202,6 @@ export async function cmdTeleportPull(nameArg: string | undefined, pathArg: stri
     if (result.harnessSessionId) out(`Harness session ${result.harnessSessionId} restored under ${result.harnessCwd}.`);
   }
   if (options.resume && result.harnessSessionId && harnessKind !== "none") {
-    if (harnessKind === "pi") {
-      throw new Error("resuming a Pi capsule locally via --resume is not supported yet; run without --resume or hand off with `heyditto teleport handoff`");
-    }
     const harness = harnessKind === "claude-code" ? "claude" : harnessKind === "grok" ? "grok" : "codex";
     // Resume inside the restored tree, never the source cwd (which may still
     // exist on this machine): the transcript was placed under this slug.
@@ -281,6 +281,9 @@ interface TeleportOptions extends PushOptions {
 
 /** The bare `heyditto teleport` command: push the current dir, optionally launch a cloud or Cloud Local session. */
 export async function cmdTeleport(pathArg: string | undefined, options: TeleportOptions): Promise<void> {
+  if (options.cloud && options.cloudLocal) {
+    throw new Error("--cloud and --cloud-local are mutually exclusive");
+  }
   if (options.cloudLocal && !options.host?.trim()) {
     throw new Error("--host <hostId> is required with --cloud-local");
   }

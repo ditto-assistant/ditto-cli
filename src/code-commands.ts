@@ -69,7 +69,8 @@ export function printJobProposal(res: JobProposalOutput): void {
   }
   if (res.requiresPublishApproval) {
     out("  Approval:     publish/deploy requires explicit approval");
-  } else if (res.requiresApproval) {
+  }
+  if (res.requiresApproval) {
     out(`  Approval:     required${res.approvalReason ? ` (${res.approvalReason})` : ""}`);
   }
   if (res.approvalUrl) out(`  Approve at:   ${res.approvalUrl}`);
