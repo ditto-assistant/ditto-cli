@@ -1075,7 +1075,13 @@ export async function startMCPOAuth(
       body: options.loopbackPort ? { loopback_port: options.loopbackPort } : undefined,
     },
   );
-  const mode = out.redirect_mode === "loopback" || out.redirect_mode === "paste" ? out.redirect_mode : "web";
+  // Only an absent field means the legacy web callback: a mode this CLI does
+  // not know needs handling it cannot give, so refuse rather than guess.
+  const raw = out.redirect_mode;
+  if (raw !== undefined && raw !== "" && raw !== "web" && raw !== "loopback" && raw !== "paste") {
+    throw new Error(`the server asked for an OAuth redirect mode this CLI does not support (${raw}); update heyditto and try again`);
+  }
+  const mode: MCPOAuthRedirectMode = raw === "loopback" || raw === "paste" ? raw : "web";
   return { authorizationUrl: out.authorization_url ?? "", redirectMode: mode, redirectUri: out.redirect_uri };
 }
 

@@ -141,7 +141,7 @@ const ENDPOINTS = [
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-function startStub({ companies = [OMNI, KLYRO], endpoints = ENDPOINTS, canManage = true, canDecide = true, directorySize = 1, allowanceError = false, personalConnections = undefined, refreshStatusById = {} } = {}) {
+function startStub({ companies = [OMNI, KLYRO], endpoints = ENDPOINTS, canManage = true, canDecide = true, directorySize = 1, allowanceError = false, personalConnections = undefined, refreshStatusById = {}, oauthRedirectMode = undefined } = {}) {
   const calls = [];
   const connections = [structuredClone(LINEAR), structuredClone(INTERNAL)];
   const personalServers = structuredClone(
@@ -304,9 +304,12 @@ function startStub({ companies = [OMNI, KLYRO], endpoints = ENDPOINTS, canManage
         const port = parsed?.loopback_port;
         return json(200, {
           authorization_url: "https://auth.example.test/authorize?state=s",
-          redirect_mode: port ? "loopback" : "paste",
+          redirect_mode: oauthRedirectMode ?? (port ? "loopback" : "paste"),
           redirect_uri: `http://127.0.0.1:${port ?? 53682}/callback`,
         });
+      }
+      if (req.url.startsWith("/api/v2/mcp/oauth/complete") && req.method === "POST") {
+        return json(200, { success: true });
       }
       if (req.url.startsWith("/api/v5/tool-approvals") && req.method === "GET") {
         return json(200, {
@@ -451,6 +454,47 @@ test("mcp connect scopes the OAuth start to the organization and reports the red
     const start = stub.calls.find((c) => c.url.includes("/oauth/start"));
     assert.equal(start.url, `/api/v2/mcp/servers/conn-linear/oauth/start?company_id=${OMNI.id}`);
     assert.equal(start.body, undefined);
+    // JSON callers get the non-interactive way to finish a paste flow.
+    assert.match(out.next, /heyditto mcp complete '.*' --org omni-aura/);
+  } finally {
+    stub.close();
+  }
+});
+
+test("mcp complete finishes a paste sign-in non-interactively", async () => {
+  const stub = await startStub();
+  try {
+    const address = "http://127.0.0.1:53682/callback?code=c&state=s";
+    const result = await run(stub.base, ["mcp", "complete", address, "--org", "omni-aura", "--output", "json"]);
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(JSON.parse(result.stdout), { success: true });
+    const call = stub.calls.find((c) => c.url.startsWith("/api/v2/mcp/oauth/complete"));
+    assert.equal(call.url, `/api/v2/mcp/oauth/complete?company_id=${OMNI.id}`);
+    assert.deepEqual(call.body, { url: address });
+  } finally {
+    stub.close();
+  }
+});
+
+test("mcp connect in paste mode gives rerun guidance when input ends", async () => {
+  const stub = await startStub();
+  try {
+    // --no-browser never listens, and stdin is closed: readline aborts.
+    const result = await run(stub.base, ["mcp", "connect", "Linear", "--org", "omni-aura", "--no-browser"]);
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /no address pasted; run the connect command again/);
+    assert.doesNotMatch(result.stderr, /AbortError/);
+  } finally {
+    stub.close();
+  }
+});
+
+test("mcp connect refuses an OAuth redirect mode it does not know", async () => {
+  const stub = await startStub({ oauthRedirectMode: "teleport" });
+  try {
+    const result = await run(stub.base, ["mcp", "connect", "Linear", "--org", "omni-aura", "--output", "json"]);
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /redirect mode this CLI does not support \(teleport\)/);
   } finally {
     stub.close();
   }

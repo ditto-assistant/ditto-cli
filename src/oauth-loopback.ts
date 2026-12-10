@@ -25,6 +25,12 @@ export type LoopbackOutcome = "relayed" | "timeout" | "closed";
 
 export interface LoopbackRelay {
   port: number;
+  /**
+   * Binds the relay to one flow: only a /callback carrying this `state` is
+   * relayed. Until it is set, and for any other request, the relay answers 404
+   * and keeps listening, so a stray local request cannot use up the one shot.
+   */
+  expectState(state: string): void;
   /** Resolves once the relay has stopped, saying why. */
   done: Promise<LoopbackOutcome>;
   close(): void;
@@ -44,6 +50,9 @@ function listen(server: http.Server, port: number): Promise<number> {
     };
     const onListening = () => {
       server.off("error", onError);
+      // Keep a later error on the listening handle (an accept failure, say)
+      // from becoming an uncaught exception that ends the CLI.
+      server.on("error", () => {});
       resolve((server.address() as AddressInfo).port);
     };
     server.once("error", onError);
@@ -66,11 +75,26 @@ export async function startLoopbackRelay(
   });
   let timer: NodeJS.Timeout | undefined;
   let stopped = false;
+  let expectedState = "";
+  const notFound = (res: http.ServerResponse, status = 404) => {
+    res.writeHead(status, { "Content-Type": "text/plain; charset=utf-8" });
+    res.end(status === 400 ? "Bad request" : "Not found");
+  };
   const server = http.createServer((req, res) => {
-    const url = new URL(req.url ?? "/", "http://127.0.0.1");
+    let url: URL;
+    try {
+      url = new URL(req.url ?? "/", "http://127.0.0.1");
+    } catch {
+      notFound(res, 400);
+      return;
+    }
     if (req.method !== "GET" || url.pathname !== "/callback") {
-      res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
-      res.end("Not found");
+      notFound(res);
+      return;
+    }
+    // Only the callback for this flow uses up the relay.
+    if (!expectedState || url.searchParams.get("state") !== expectedState) {
+      notFound(res);
       return;
     }
     const rawQuery = (req.url ?? "").split("?").slice(1).join("?");
@@ -98,5 +122,12 @@ export async function startLoopbackRelay(
   }
   timer = setTimeout(() => stop("timeout"), options.timeoutMs ?? LOOPBACK_TIMEOUT_MS);
   timer.unref?.();
-  return { port, done, close: () => stop("closed") };
+  return {
+    port,
+    done,
+    expectState: (state: string) => {
+      expectedState = state;
+    },
+    close: () => stop("closed"),
+  };
 }
