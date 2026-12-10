@@ -26,6 +26,7 @@ import { hexToU8a, isHex, u8aToHex } from "@polkadot/util";
 import { cryptoWaitReady, naclDecrypt, signatureVerify } from "@polkadot/util-crypto";
 import type { BtauthScheme } from "./btauth.js";
 import { isAddress, isSafeKeyName, normalizeAddress, signerFromKeyfile } from "./hotkey.js";
+import { shellQuote } from "../terminal-text.js";
 
 /** What `POST /v1/gamma/account/bind-challenges` answers. */
 export interface BindChallenge { challengeId: string; message: string; expiresAt?: string }
@@ -55,10 +56,7 @@ export function checkChallenge(c: BindChallenge | undefined, hotkey: string, col
   return c;
 }
 
-/** POSIX single-quoting for a command the user copies; the challenge is printable ASCII already. */
-export function shellQuote(value: string): string {
-  return `'${value.replace(/'/g, `'\\''`)}'`;
-}
+export { shellQuote };
 
 /** The btcli command that signs `message` with a wallet's coldkey (raw bytes, as the server expects). */
 export function btcliSignCommand(message: string, wallet?: string): string {

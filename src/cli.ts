@@ -47,6 +47,7 @@ import { type WithMcp, registerConfigCommands } from "./dittoconfig/commands.js"
 import { registerWorkflowCommands } from "./workflow-commands.js";
 import { deviceLogin } from "./device-login.js";
 import { registerKeyCommands } from "./provider-keys.js";
+import { registerConversationCommands } from "./conversation-commands.js";
 import { registerSelfUpdateCommands } from "./self-update.js";
 import { registerRelayCommands } from "./relay/commands.js";
 import { registerMcpConfigCommand } from "./agents/mcp-config.js";
@@ -1520,6 +1521,7 @@ your own workspace or an app workspace.`,
   registerReviewCommands(program, addExamples, outputOption, orgOption);
   registerComputerCommands(program, addExamples, outputOption);
   registerSelfUpdateCommands(program, outputOption);
+  registerConversationCommands(program, addExamples);
   registerHarnessCommands(program, addExamples);
   registerRelayCommands(program);
   registerT3Commands(program);

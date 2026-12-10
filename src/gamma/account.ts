@@ -12,6 +12,7 @@
 import { ApiError, apiBase, apiFetch } from "../api.js";
 import { type SignedClient, GammaHTTPError, accountErrorHint, apiURL, signedFetch } from "./client.js";
 import type { BindChallenge } from "./coldkey.js";
+import { terminalSafe } from "../terminal-text.js";
 
 /** The public terms document is fetched without a credential; never buffer more than this. */
 export const TERMS_MAX_BYTES = 1 << 20;
@@ -220,14 +221,4 @@ export function normalizeLoginCode(raw: string): string {
   return `${compact.slice(0, 4)}-${compact.slice(4)}`;
 }
 
-/**
- * Server-supplied text made safe for a terminal: control characters (escape
- * sequences, carriage returns, bidi overrides) are dropped, newlines and
- * tabs kept. A login code's user agent is chosen by whoever started it.
- */
-export function terminalSafe(value: unknown, max = 4000): string {
-  if (value === undefined || value === null) return "";
-  return String(value)
-    .replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, "")
-    .slice(0, max);
-}
+export { terminalSafe };
