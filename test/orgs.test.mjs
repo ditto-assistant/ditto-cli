@@ -101,6 +101,8 @@ const BEARER_KEY_RULES = [
   // are reachable for writes without opening its siblings.
   { prefix: "/api/v5/companies/*/mcp-servers", methods: null },
   { prefix: "/api/v2/mcp/servers/", methods: ["GET", "POST"] },
+  // The paste step of the MCP OAuth loopback relay.
+  { prefix: "/api/v2/mcp/oauth/complete", methods: ["POST"], exact: true },
   // Personal custom MCP summary + on-demand refresh (secret-safe v5 routes).
   { prefix: "/api/v5/mcp-servers", methods: ["GET"], exact: true },
   { prefix: "/api/v5/mcp-servers/*/refresh", methods: ["POST"], exact: true },
@@ -297,6 +299,15 @@ function startStub({ companies = [OMNI, KLYRO], endpoints = ENDPOINTS, canManage
           refreshedAt: "2026-11-29T19:00:00Z",
         });
       }
+      const oauthStart = req.url.match(/^\/api\/v2\/mcp\/servers\/([^/?]+)\/oauth\/start(\?.*)?$/);
+      if (oauthStart && req.method === "POST") {
+        const port = parsed?.loopback_port;
+        return json(200, {
+          authorization_url: "https://auth.example.test/authorize?state=s",
+          redirect_mode: port ? "loopback" : "paste",
+          redirect_uri: `http://127.0.0.1:${port ?? 53682}/callback`,
+        });
+      }
       if (req.url.startsWith("/api/v5/tool-approvals") && req.method === "GET") {
         return json(200, {
           approvals: approvals.filter((a) => a.status === "pending"),
@@ -422,6 +433,24 @@ test("mcp list shows each connection's tool prefix and live state", async () => 
     assert.match(result.stdout, /connected/);
     // A paused connection is not "ready" — its endpoints cannot use it.
     assert.match(result.stdout, /paused/);
+  } finally {
+    stub.close();
+  }
+});
+
+test("mcp connect scopes the OAuth start to the organization and reports the redirect mode", async () => {
+  const stub = await startStub();
+  try {
+    const result = await run(stub.base, ["mcp", "connect", "Linear", "--org", "omni-aura", "--output", "json"]);
+    assert.equal(result.status, 0, result.stderr);
+    const out = JSON.parse(result.stdout);
+    assert.equal(out.authorizationUrl, "https://auth.example.test/authorize?state=s");
+    // --json never listens, so a loopback-only connector comes back as paste.
+    assert.equal(out.redirectMode, "paste");
+    assert.equal(out.redirectUri, "http://127.0.0.1:53682/callback");
+    const start = stub.calls.find((c) => c.url.includes("/oauth/start"));
+    assert.equal(start.url, `/api/v2/mcp/servers/conn-linear/oauth/start?company_id=${OMNI.id}`);
+    assert.equal(start.body, undefined);
   } finally {
     stub.close();
   }
