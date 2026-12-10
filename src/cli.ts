@@ -1116,24 +1116,24 @@ async function cmdGraphsList(options: CommonOptions): Promise<void> {
 
 async function cmdGraphsSubscribers(options: CommonOptions): Promise<void> {
   await callAndPrint(
-    "list_space_subscribers",
-    {},
+    "list_space_subscriptions",
+    { include: "subscribers" },
     parseOutputFormat(options.output),
   );
 }
 
 async function cmdGraphsAdd(username: string, options: CommonOptions): Promise<void> {
   await callAndPrint(
-    "subscribe_to_space",
-    { username },
+    "set_space_subscription",
+    { username, subscribed: true },
     parseOutputFormat(options.output),
   );
 }
 
 async function cmdGraphsRemove(username: string, options: CommonOptions): Promise<void> {
   await callAndPrint(
-    "unsubscribe_from_space",
-    { username },
+    "set_space_subscription",
+    { username, subscribed: false },
     parseOutputFormat(options.output),
   );
 }
