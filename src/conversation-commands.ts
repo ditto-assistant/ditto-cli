@@ -6,8 +6,7 @@
  */
 import { type Command, Option } from "commander";
 import { apiFetch } from "./api.js";
-import { terminalSafe } from "./gamma/account.js";
-import { shellQuote } from "./gamma/coldkey.js";
+import { shellQuote, terminalSafe } from "./terminal-text.js";
 
 export interface ConversationContent {
   type?: string;
