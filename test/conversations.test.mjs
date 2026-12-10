@@ -7,6 +7,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
+import { terminalSafeJSON } from "../dist/terminal-text.js";
 import {
   contentText,
   conversationPath,
@@ -185,4 +186,12 @@ test("heyditto conversations show prints one pair", async () => {
   } finally {
     stub.close();
   }
+});
+
+test("JSON output escapes C1 and bidi characters but stays the same JSON value", () => {
+  const value = { id: "x\u009b2J\u202ey", ok: "plain" };
+  const out = terminalSafeJSON(value);
+  assert.doesNotMatch(out, /[\u0080-\u009f\u202e]/);
+  assert.match(out, /\\u009b/);
+  assert.deepEqual(JSON.parse(out), value);
 });

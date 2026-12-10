@@ -6,7 +6,7 @@
  */
 import { type Command, Option } from "commander";
 import { apiFetch } from "./api.js";
-import { shellQuote, terminalSafe } from "./terminal-text.js";
+import { shellQuote, terminalSafe, terminalSafeJSON } from "./terminal-text.js";
 
 export interface ConversationContent {
   type?: string;
@@ -170,7 +170,7 @@ export function registerConversationCommands(
           all: options.all,
           max: parsePositive(options.max, "--max"),
         });
-        process.stdout.write(options.output === "json" ? `${JSON.stringify(page, null, 2)}\n` : formatConversationList(page));
+        process.stdout.write(options.output === "json" ? `${terminalSafeJSON(page)}\n` : formatConversationList(page));
       }),
     `  heyditto conversations list
   heyditto conversations list --all --output json > history.json
@@ -184,7 +184,7 @@ export function registerConversationCommands(
       .addOption(formatOption())
       .action(async (pairId: string, options: ShowOptions) => {
         const pair = await apiFetch<ConversationPair>(conversationPath(pairId, options.thread));
-        process.stdout.write(options.output === "json" ? `${JSON.stringify(pair, null, 2)}\n` : formatConversation(pair));
+        process.stdout.write(options.output === "json" ? `${terminalSafeJSON(pair)}\n` : formatConversation(pair));
       }),
     `  heyditto conversations show 0b7c1f2e-6f1a-4c3d-9a7e-2d5b8c4e1f00`,
   );
