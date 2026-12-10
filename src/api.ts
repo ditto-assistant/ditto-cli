@@ -1078,7 +1078,7 @@ export async function startMCPOAuth(
   // Only an absent field means the legacy web callback: a mode this CLI does
   // not know needs handling it cannot give, so refuse rather than guess.
   const raw = out.redirect_mode;
-  if (raw !== undefined && raw !== "" && raw !== "web" && raw !== "loopback" && raw !== "paste") {
+  if (raw !== undefined && raw !== "web" && raw !== "loopback" && raw !== "paste") {
     throw new Error(`the server asked for an OAuth redirect mode this CLI does not support (${raw}); update heyditto and try again`);
   }
   const mode: MCPOAuthRedirectMode = raw === "loopback" || raw === "paste" ? raw : "web";

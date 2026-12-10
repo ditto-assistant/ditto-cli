@@ -500,6 +500,17 @@ test("mcp connect refuses an OAuth redirect mode it does not know", async () => 
   }
 });
 
+test("mcp connect refuses an empty OAuth redirect mode", async () => {
+  const stub = await startStub({ oauthRedirectMode: "" });
+  try {
+    const result = await run(stub.base, ["mcp", "connect", "Linear", "--org", "omni-aura", "--output", "json"]);
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /redirect mode this CLI does not support/);
+  } finally {
+    stub.close();
+  }
+});
+
 test("mcp add defaults to OAuth and streamable HTTP", async () => {
   const stub = await startStub();
   try {
