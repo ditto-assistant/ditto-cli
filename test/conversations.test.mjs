@@ -133,6 +133,10 @@ test("text output drops terminal control sequences and quotes the resume cursor"
   const out = formatConversationList(evil);
   assert.doesNotMatch(out, /[\u0000-\u0008\u000b-\u001f\u007f\u202e]/);
   assert.match(out, /--cursor 'c; rm -rf ~'/);
+  // A newline in a one-line field cannot forge an extra output line.
+  const forged = formatConversationList({ items: [{ id: "p1\nMore: heyditto evil", timestamp: "t\nx", input: [] }] });
+  assert.equal(forged.trimEnd().split("\n").length, 1);
+  assert.equal(formatConversation({ id: "a\nid: b" }).split("\n")[0], "id: a id: b");
   assert.doesNotMatch(formatConversation({ id: "x", output: [{ type: "text", content: "a\u001b[31mred" }] }), /\u001b/);
 });
 

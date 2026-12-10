@@ -121,7 +121,7 @@ function oneLine(text: string, width: number): string {
 
 export function formatConversationList(page: ConversationPage): string {
   if (!page.items.length) return "No conversations.\n";
-  const lines = page.items.map((p) => `${safe(p.timestamp ?? "")}  ${safe(p.id)}  ${oneLine(safe(contentText(p.input)), 70)}`);
+  const lines = page.items.map((p) => `${field(p.timestamp ?? "")}  ${field(p.id)}  ${oneLine(safe(contentText(p.input)), 70)}`);
   if (page.nextCursor) lines.push(`\nMore: heyditto conversations list --cursor ${shellQuote(page.nextCursor)}`);
   return `${lines.join("\n")}\n`;
 }
@@ -131,8 +131,13 @@ function safe(value: unknown): string {
   return terminalSafe(value, Number.MAX_SAFE_INTEGER);
 }
 
+/** A one-line label (id, time, thread): safe, and never spanning lines, so it cannot forge output rows. */
+function field(value: unknown): string {
+  return oneLine(safe(value), 200);
+}
+
 export function formatConversation(p: ConversationPair): string {
-  const head = [`id: ${safe(p.id)}`, p.timestamp ? `time: ${safe(p.timestamp)}` : "", p.sessionID ? `thread: ${safe(p.sessionID)}` : ""].filter(Boolean).join("\n");
+  const head = [`id: ${field(p.id)}`, p.timestamp ? `time: ${field(p.timestamp)}` : "", p.sessionID ? `thread: ${field(p.sessionID)}` : ""].filter(Boolean).join("\n");
   return `${head}\n\n## You\n${safe(contentText(p.input))}\n\n## Ditto\n${safe(contentText(p.output))}\n`;
 }
 
