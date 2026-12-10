@@ -52,6 +52,22 @@ export function requestTarget(url: URL | string): string {
   return `${u.pathname}${u.search}`;
 }
 
+/**
+ * The path and query of an absolute-form request target
+ * (`http://host/a%20b?q`, RFC 9112 section 3.2.2, as a client sends to a
+ * forward proxy), unchanged otherwise. The client signed the path plus query,
+ * not the scheme and authority. Same rule as gamma-go's btauth.RequestTarget.
+ */
+export function originForm(target: string): string {
+  if (target.startsWith("/")) return target;
+  const i = target.indexOf("://");
+  if (i <= 0 || /[/?]/.test(target.slice(0, i))) return target;
+  const rest = target.slice(i + 3);
+  const j = rest.search(/[/?]/);
+  if (j < 0) return "/";
+  return rest[j] === "?" ? `/${rest.slice(j)}` : rest.slice(j);
+}
+
 export interface PayloadFields {
   scheme: BtauthScheme;
   method: string;
@@ -140,7 +156,7 @@ export class BtauthRefusal extends Error {
 export interface VerifyOptions {
   headers: Record<string, string | string[] | undefined>;
   method: string;
-  /** The request target as received (raw, percent-encoded). */
+  /** The request target as received (raw, percent-encoded). An absolute-form target is reduced to path plus query. */
   target: string;
   body: Uint8Array | string;
   receivers: string[];
@@ -155,13 +171,20 @@ export interface VerifyOptions {
 
 /**
  * The receiving side's checks, in the normative order (shape, receiver,
- * freshness, signature, replay), matching Ditto's gateway. Returns the
+ * freshness, signature, replay), matching Ditto's gateway (gamma-go's
+ * verifier; test/btauth-vectors.test.mjs holds both to its shared vectors).
+ * A btauth header sent more than once is malformed. Returns the
  * authenticated sender SS58 or throws BtauthRefusal.
  */
 export function verifyRequest(o: VerifyOptions): { hotkey: string; scheme: BtauthScheme } {
+  // Every btauth header must appear exactly once, under any spelling of its name.
   const get = (name: string): string => {
-    const v = o.headers[name.toLowerCase()] ?? o.headers[name];
-    return Array.isArray(v) ? (v[0] ?? "") : (v ?? "");
+    const values: string[] = [];
+    for (const [k, v] of Object.entries(o.headers)) {
+      if (v !== undefined && k.toLowerCase() === name.toLowerCase()) values.push(...(Array.isArray(v) ? v : [v]));
+    }
+    if (values.length > 1) throw new BtauthRefusal("malformed_auth", `${name} must appear once`);
+    return values[0] ?? "";
   };
   if (get(HEADER_VERSION).trim() !== BTAUTH_VERSION) throw new BtauthRefusal("malformed_auth", "X-Bittensor-Version must be 1");
   const crypto = get(HEADER_CRYPTO);
@@ -192,7 +215,7 @@ export function verifyRequest(o: VerifyOptions): { hotkey: string; scheme: Btaut
   const signedAt = BigInt(nonceRaw);
   if (nowNs - signedAt > BigInt(o.maxAgeMs ?? 10_000) * 1_000_000n) throw new BtauthRefusal("stale_request", "the request is too old; sign a fresh nonce for every attempt");
   if (signedAt - nowNs > BigInt(o.skewMs ?? 2_000) * 1_000_000n) throw new BtauthRefusal("stale_request", "the request nonce is in the future; check the client clock");
-  const payload = buildPayload({ scheme, method: o.method, target: o.target, bodySha256: bodyHash(o.body), nonce: nonceRaw, sender: hotkey, receiver });
+  const payload = buildPayload({ scheme, method: o.method, target: originForm(o.target), bodySha256: bodyHash(o.body), nonce: nonceRaw, sender: hotkey, receiver });
   if (!verifySignature(scheme, payload, hexToU8a(sigRaw), hotkey)) throw new BtauthRefusal("bad_signature", "the signature does not match this request");
   const key = `${u8aToHex(decodeAddress(hotkey))}:${nonceRaw}`;
   if (o.seen.has(key)) throw new BtauthRefusal("replayed_request", "this request was already accepted; sign a fresh nonce for every attempt");
