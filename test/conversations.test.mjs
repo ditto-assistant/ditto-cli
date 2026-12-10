@@ -13,6 +13,7 @@ import {
   conversationsPath,
   fetchConversations,
   formatConversation,
+  formatConversationList,
 } from "../dist/conversation-commands.js";
 
 const cliPath = fileURLToPath(new URL("../dist/cli.js", import.meta.url));
@@ -102,6 +103,37 @@ test("fetchConversations follows the cursor with --all and honours --max", async
 
   const capped = await fetchConversations({ all: true, max: 1 }, fetchPage);
   assert.deepEqual(capped.items.map((i) => i.id), ["a"]);
+  // A server that ignores the limit: the page is cut, so its cursor (which
+  // would skip "b") is not offered.
+  assert.equal(capped.nextCursor, undefined);
+  assert.match(seen.at(-1), /limit=1(&|$)/);
+});
+
+test("--max asks only for the pairs still wanted, so the cursor resumes exactly", async () => {
+  const all = Array.from({ length: 5 }, (_, i) => ({ id: `p${i}` }));
+  const fetchPage = async (p) => {
+    const q = new URL(p, "http://x").searchParams;
+    const start = Number(q.get("cursor") || 0);
+    const end = start + Number(q.get("limit"));
+    return { items: all.slice(start, end), ...(end < all.length ? { nextCursor: String(end) } : {}) };
+  };
+  const first = await fetchConversations({ all: true, limit: 2, max: 3 }, fetchPage);
+  assert.deepEqual(first.items.map((i) => i.id), ["p0", "p1", "p2"]);
+  const rest = await fetchConversations({ all: true, limit: 2, cursor: first.nextCursor }, fetchPage);
+  assert.deepEqual(rest.items.map((i) => i.id), ["p3", "p4"]);
+});
+
+test("--all stops on a repeated cursor instead of looping", async () => {
+  const fetchPage = async () => ({ items: [{ id: "x" }], nextCursor: "same" });
+  await assert.rejects(fetchConversations({ all: true }, fetchPage), /repeated a pagination cursor/);
+});
+
+test("text output drops terminal control sequences and quotes the resume cursor", () => {
+  const evil = { items: [{ id: "p\u001b[2J", input: [{ type: "text", content: "hi\u001b]52;c;Zm9v\u0007 there\u202e" }] }], nextCursor: "c; rm -rf ~" };
+  const out = formatConversationList(evil);
+  assert.doesNotMatch(out, /[\u0000-\u0008\u000b-\u001f\u007f\u202e]/);
+  assert.match(out, /--cursor 'c; rm -rf ~'/);
+  assert.doesNotMatch(formatConversation({ id: "x", output: [{ type: "text", content: "a\u001b[31mred" }] }), /\u001b/);
 });
 
 test("contentText renders text and names tool calls and files", () => {
@@ -130,7 +162,7 @@ test("heyditto conversations list prints a page and how to continue", async () =
     const result = await run(stub.base, ["conversations"]);
     assert.equal(result.status, 0, result.stderr);
     assert.match(result.stdout, /p3 {2}third question/);
-    assert.match(result.stdout, /--cursor 2/);
+    assert.match(result.stdout, /--cursor '2'/);
   } finally {
     stub.close();
   }

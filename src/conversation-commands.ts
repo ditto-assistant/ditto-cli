@@ -6,6 +6,8 @@
  */
 import { type Command, Option } from "commander";
 import { apiFetch } from "./api.js";
+import { terminalSafe } from "./gamma/account.js";
+import { shellQuote } from "./gamma/coldkey.js";
 
 export interface ConversationContent {
   type?: string;
@@ -69,7 +71,9 @@ function parsePositive(value: string | undefined, flag: string): number | undefi
 
 /**
  * Fetch pages newest-first. With `all`, follow the cursor until the history
- * ends or `max` pairs have been read.
+ * ends or `max` pairs have been read. Each request asks for at most the pairs
+ * still wanted, so a returned cursor always resumes right after the last pair
+ * returned. A cursor the server already gave is an error, not a loop.
  */
 export async function fetchConversations(
   opts: { thread?: string; limit?: number; cursor?: string; all?: boolean; max?: number },
@@ -78,18 +82,26 @@ export async function fetchConversations(
   const items: ConversationPair[] = [];
   let cursor = opts.cursor;
   const pageLimit = Math.min(opts.limit ?? (opts.all ? MAX_PAGE_LIMIT : 20), MAX_PAGE_LIMIT);
+  const seen = new Set<string>(cursor ? [cursor] : []);
   for (;;) {
-    const page = await fetchPage(conversationsPath({ thread: opts.thread, limit: pageLimit, cursor }));
+    const limit = opts.max === undefined ? pageLimit : Math.min(pageLimit, opts.max - items.length);
+    const page = await fetchPage(conversationsPath({ thread: opts.thread, limit, cursor }));
     items.push(...(page.items ?? []));
     cursor = page.nextCursor || undefined;
     if (opts.max !== undefined && items.length >= opts.max) {
-      return { items: items.slice(0, opts.max), nextCursor: cursor };
+      // A server that ignored the limit sent more than was asked for: its
+      // cursor would skip the dropped pairs, so do not offer it.
+      const over = items.length > opts.max;
+      return { items: items.slice(0, opts.max), nextCursor: over ? undefined : cursor };
     }
     if (!opts.all || !cursor) return { items, nextCursor: cursor };
+    if (seen.has(cursor)) throw new Error("the server repeated a pagination cursor; stopping instead of looping");
+    seen.add(cursor);
   }
 }
 
 /** The readable text of one side of a pair: text parts verbatim, others named. */
+/** Raw text (JSON output keeps it as sent); text output passes it through terminalSafe. */
 export function contentText(parts: ConversationContent[] | undefined): string {
   return (parts ?? [])
     .map((p) => {
@@ -109,14 +121,19 @@ function oneLine(text: string, width: number): string {
 
 export function formatConversationList(page: ConversationPage): string {
   if (!page.items.length) return "No conversations.\n";
-  const lines = page.items.map((p) => `${p.timestamp ?? ""}  ${p.id}  ${oneLine(contentText(p.input), 70)}`);
-  if (page.nextCursor) lines.push(`\nMore: heyditto conversations list --cursor ${page.nextCursor}`);
+  const lines = page.items.map((p) => `${safe(p.timestamp ?? "")}  ${safe(p.id)}  ${oneLine(safe(contentText(p.input)), 70)}`);
+  if (page.nextCursor) lines.push(`\nMore: heyditto conversations list --cursor ${shellQuote(page.nextCursor)}`);
   return `${lines.join("\n")}\n`;
 }
 
+/** Server text for the terminal: control and bidi characters dropped, no length cap. */
+function safe(value: unknown): string {
+  return terminalSafe(value, Number.MAX_SAFE_INTEGER);
+}
+
 export function formatConversation(p: ConversationPair): string {
-  const head = [`id: ${p.id}`, p.timestamp ? `time: ${p.timestamp}` : "", p.sessionID ? `thread: ${p.sessionID}` : ""].filter(Boolean).join("\n");
-  return `${head}\n\n## You\n${contentText(p.input)}\n\n## Ditto\n${contentText(p.output)}\n`;
+  const head = [`id: ${safe(p.id)}`, p.timestamp ? `time: ${safe(p.timestamp)}` : "", p.sessionID ? `thread: ${safe(p.sessionID)}` : ""].filter(Boolean).join("\n");
+  return `${head}\n\n## You\n${safe(contentText(p.input))}\n\n## Ditto\n${safe(contentText(p.output))}\n`;
 }
 
 function formatOption(): Option {
