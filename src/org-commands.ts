@@ -18,10 +18,15 @@ import {
   rejectToolApproval,
   resolveCompany,
   startMCPOAuth,
+  completeMCPOAuthPaste,
+  apiBase,
+  type MCPOAuthStart,
   type ToolApproval,
   updateMCPConnection,
 } from "./api.js";
+import { createInterface } from "node:readline/promises";
 import { openInBrowser } from "./browser.js";
+import { startLoopbackRelay } from "./oauth-loopback.js";
 import { cmdMCPRefresh } from "./mcp-refresh-command.js";
 import { addProfileOption } from "./profiles.js";
 import { readStoredAuth, updateStoredAuth } from "./store.js";
@@ -357,25 +362,136 @@ export async function cmdMCPAdd(
 
 export async function cmdMCPConnect(
   server: string,
-  options: ScopeOptions & { noBrowser?: boolean },
+  options: ScopeOptions & { noBrowser?: boolean; browser?: boolean },
 ): Promise<void> {
+  // Commander maps --no-browser to `browser: false`.
+  const noBrowser = options.noBrowser === true || options.browser === false;
   const company = await requireOrg(options);
   const { servers } = await listMCPConnections(company.id);
   const connection = findConnection(servers, server);
-  const url = await startMCPOAuth(connection.id);
-  if (!url) throw new Error("the server did not return an authorization URL");
+  // Offer a loopback port only when the browser opens on this machine: some
+  // authorization servers accept only loopback redirects, and Ditto's backend
+  // decides (per connector, in Backroom) whether this flow uses one.
+  const interactive = !isJSON(options) && !noBrowser;
+  const relay = interactive ? await startLoopbackRelay(apiBase()).catch(() => undefined) : undefined;
+  let start: MCPOAuthStart;
+  try {
+    start = await startMCPOAuth(connection.id, { loopbackPort: relay?.port, companyId: company.id });
+  } catch (err) {
+    relay?.close();
+    throw err;
+  }
+  if (start.redirectMode !== "loopback") relay?.close();
+  const url = start.authorizationUrl;
+  if (!url) {
+    relay?.close();
+    throw new Error("the server did not return an authorization URL");
+  }
+  if (start.redirectMode === "loopback" && relay) {
+    const state = authorizationState(url);
+    if (!state) {
+      relay.close();
+      throw new Error("the server's authorization URL has no state; run the connect command again");
+    }
+    relay.expectState(state);
+  }
   if (isJSON(options)) {
-    writeJSON({ authorizationUrl: url });
+    writeJSON({
+      authorizationUrl: url,
+      redirectMode: start.redirectMode,
+      redirectUri: start.redirectUri,
+      // A paste flow finishes with the address the browser lands on.
+      ...(start.redirectMode === "paste"
+        ? { next: `heyditto mcp complete '<address the browser landed on>' --org ${company.slug}` }
+        : {}),
+    });
     return;
   }
   process.stderr.write(`Open this to sign in to ${connection.name}:\n\n  ${url}\n\n`);
-  if (!options.noBrowser) openInBrowser(url);
+  if (!noBrowser) openInBrowser(url);
+  if (start.redirectMode === "loopback" && relay) {
+    process.stderr.write("Waiting for you to approve in the browser (up to 10 minutes)...\n");
+    const outcome = await relay.done;
+    if (outcome === "relayed") {
+      process.stderr.write(`Finished in the browser. Check it with: heyditto mcp list --org ${company.slug}\n`);
+    } else {
+      process.stderr.write(`Stopped waiting. Run: heyditto mcp connect ${connection.name} --org ${company.slug}\n`);
+    }
+    return;
+  }
+  if (start.redirectMode === "paste") {
+    await finishPastedMCPOAuth(company.id);
+    process.stderr.write(`Check it with: heyditto mcp list --org ${company.slug}\n`);
+    return;
+  }
   // Deliberately not polling. The authorization completes in a browser that may
   // not be on this machine, and a CLI that sits there spinning is worse than
   // one that tells you how to check.
   process.stderr.write(
     `When you have finished, check it with: heyditto mcp list --org ${company.slug}\n`,
   );
+}
+
+/** The `state` an authorization URL carries, or "" when it has none. */
+function authorizationState(authorizationUrl: string): string {
+  try {
+    return new URL(authorizationUrl).searchParams.get("state") ?? "";
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * Finishes a paste-mode sign-in non-interactively (for scripts and --json):
+ * `heyditto mcp complete '<address>' --org <slug>`.
+ */
+export async function cmdMCPComplete(address: string, options: ScopeOptions): Promise<void> {
+  const company = await requireOrg(options);
+  const pasted = address.trim();
+  if (!pasted) throw new Error("give the address your browser landed on after approving");
+  const result = await completeMCPOAuthPaste(pasted, { companyId: company.id });
+  if (isJSON(options)) {
+    writeJSON(result);
+    if (!result.success) process.exitCode = 1;
+    return;
+  }
+  if (!result.success) throw new Error(result.message || "the sign-in could not be finished");
+  process.stderr.write(`Connected. Check it with: heyditto mcp list --org ${company.slug}\n`);
+}
+
+/**
+ * The browser lands on http://127.0.0.1:<port>/callback, which cannot load on
+ * that machine. The person pastes that address here and Ditto finishes.
+ */
+async function finishPastedMCPOAuth(companyId: string): Promise<void> {
+  process.stderr.write(
+    "After you approve, your browser will show a page that can't load. Copy that page's address and paste it here.\n",
+  );
+  const rl = createInterface({ input: process.stdin, output: process.stderr });
+  let pasted: string;
+  // Input that ends before an address arrives (EOF) closes the interface;
+  // depending on the Node version the question then rejects with an
+  // AbortError or never settles. Either way it is an empty answer.
+  const inputEnded = new Promise<string>((resolve) => rl.once("close", () => resolve("")));
+  try {
+    pasted = (await Promise.race([rl.question("Address: "), inputEnded])).trim();
+  } catch (err) {
+    if (err instanceof Error && err.name === "AbortError") {
+      pasted = "";
+    } else {
+      throw err;
+    }
+  } finally {
+    rl.close();
+  }
+  if (!pasted) {
+    throw new Error(
+      "no address pasted; run the connect command again, or finish with: heyditto mcp complete '<address>'",
+    );
+  }
+  const result = await completeMCPOAuthPaste(pasted, { companyId });
+  if (!result.success) throw new Error(result.message || "the sign-in could not be finished");
+  process.stderr.write("Connected.\n");
 }
 
 export async function cmdMCPRemove(server: string, options: ScopeOptions): Promise<void> {
@@ -765,6 +881,16 @@ running. See \`heyditto approvals\`.`,
       .action(cmdMCPConnect),
     `  heyditto mcp connect Linear --org acme
   heyditto mcp connect Linear --no-browser`,
+  );
+  addExamples(
+    mcp
+      .command("complete")
+      .description("finish a sign-in that asked you to paste the address your browser landed on")
+      .argument("<address>", "the http://127.0.0.1:.../callback?... address from the browser")
+      .addOption(orgOption())
+      .addOption(outputOption())
+      .action(cmdMCPComplete),
+    `  heyditto mcp complete 'http://127.0.0.1:53682/callback?code=...&state=...' --org acme`,
   );
   mcp
     .command("remove")

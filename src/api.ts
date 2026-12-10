@@ -1046,12 +1046,54 @@ export async function refreshPersonalMCPConnection(serverId: string): Promise<MC
   );
 }
 
-export async function startMCPOAuth(serverId: string): Promise<string> {
-  const out = await apiFetch<{ authorization_url?: string }>(
-    `/api/v2/mcp/servers/${encodeURIComponent(serverId)}/oauth/start`,
-    { method: "POST" },
+/**
+ * How a started MCP OAuth flow returns: "web" (Ditto's own callback),
+ * "loopback" (the authorization server redirects to the 127.0.0.1 port this
+ * client offered, which relays it) or "paste" (loopback is required and no
+ * port was offered: the person pastes the address the browser lands on).
+ */
+export type MCPOAuthRedirectMode = "web" | "loopback" | "paste";
+
+export interface MCPOAuthStart {
+  authorizationUrl: string;
+  redirectMode: MCPOAuthRedirectMode;
+  redirectUri?: string;
+}
+
+function companyQuery(companyId?: string): string {
+  return companyId ? `?company_id=${encodeURIComponent(companyId)}` : "";
+}
+
+export async function startMCPOAuth(
+  serverId: string,
+  options: { loopbackPort?: number; companyId?: string } = {},
+): Promise<MCPOAuthStart> {
+  const out = await apiFetch<{ authorization_url?: string; redirect_mode?: string; redirect_uri?: string }>(
+    `/api/v2/mcp/servers/${encodeURIComponent(serverId)}/oauth/start${companyQuery(options.companyId)}`,
+    {
+      method: "POST",
+      body: options.loopbackPort ? { loopback_port: options.loopbackPort } : undefined,
+    },
   );
-  return out.authorization_url ?? "";
+  // Only an absent field means the legacy web callback: a mode this CLI does
+  // not know needs handling it cannot give, so refuse rather than guess.
+  const raw = out.redirect_mode;
+  if (raw !== undefined && raw !== "web" && raw !== "loopback" && raw !== "paste") {
+    throw new Error(`the server asked for an OAuth redirect mode this CLI does not support (${raw}); update heyditto and try again`);
+  }
+  const mode: MCPOAuthRedirectMode = raw === "loopback" || raw === "paste" ? raw : "web";
+  return { authorizationUrl: out.authorization_url ?? "", redirectMode: mode, redirectUri: out.redirect_uri };
+}
+
+/** Finishes a "paste" flow with the address the browser landed on. */
+export async function completeMCPOAuthPaste(
+  pastedUrl: string,
+  options: { companyId?: string } = {},
+): Promise<{ success: boolean; message?: string }> {
+  return apiFetch<{ success: boolean; message?: string }>(
+    `/api/v2/mcp/oauth/complete${companyQuery(options.companyId)}`,
+    { method: "POST", body: { url: pastedUrl } },
+  );
 }
 
 export interface EndpointTool {
