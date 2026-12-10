@@ -154,6 +154,13 @@ export class BtauthRefusal extends Error {
 }
 
 export interface VerifyOptions {
+  /**
+   * The received headers, one entry per header line: pass Node's
+   * `req.headersDistinct`, not `req.headers`. `req.headers` comma-joins a
+   * repeated custom header into one string, which hides the repeat that
+   * gamma-go refuses as `malformed_auth`. A value is never split on commas,
+   * as gamma-go never splits one.
+   */
   headers: Record<string, string | string[] | undefined>;
   method: string;
   /** The request target as received (raw, percent-encoded). An absolute-form target is reduced to path plus query. */
