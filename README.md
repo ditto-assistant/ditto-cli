@@ -121,10 +121,13 @@ heyditto workflows get|runs|pause|resume <id|name> [--space <alias>]
 heyditto workflows run <id|name> [--input k=v ...] [--inputs-json '{"k":"v"}']
 heyditto workflows apply .ditto/workflows/<slug>.toml [--dry-run]
 heyditto workflows types [--space <alias>] [--names a,b] [--out <file>]   # .d.ts for script steps
+heyditto workflows event-triggers <workflow> [--limit 0-50]
+heyditto workflows test-event-trigger <workflow> <trigger-id> [--payload-json <json>]
+heyditto workflows delete-event-trigger <workflow> <trigger-id>
 heyditto repo apply [--dry-run] [--json]                 # endpoints, then every workflow
 ```
 
-Each command is a thin front end over a Ditto MCP tool (`list_workflows`, `get_workflow`, `list_workflow_runs`, `run_workflow`, `set_workflow_paused`, `apply_workflow`); `--output json` prints the tool's result. A repository can declare workflows in `.ditto/workflows/<slug>.toml`. `heyditto repo apply` plans every workflow with `apply_workflow` (`dry_run = true`) before it writes anything, endpoints included, then upserts each one by slug; re-applying an unchanged file writes nothing. `managed = false` files are skipped. `repo validate` checks these files and `repo show` lists them. Workflows are not part of the `.ditto` config digest.
+Each command is a thin front end over a Ditto MCP tool (`list_workflows`, `get_workflow`, `list_workflow_runs`, `run_workflow`, `set_workflow_paused`, `apply_workflow`, `list_workflow_event_triggers`, `test_workflow_event_trigger`, `delete_workflow_event_trigger`); `--output json` prints the tool's result. A repository can declare workflows in `.ditto/workflows/<slug>.toml`. `heyditto repo apply` plans every workflow with `apply_workflow` (`dry_run = true`) before it writes anything, endpoints included, then upserts each one by slug; re-applying an unchanged file writes nothing. `managed = false` files are skipped. `repo validate` checks these files and `repo show` lists them. Workflows are not part of the `.ditto` config digest.
 
 ```toml
 managed = true                      # default true; false = skipped by repo apply
@@ -135,8 +138,9 @@ description = "Monday-morning digest of last week"
 enabled = true                      # false = saved but paused
 
 [schedule]                          # omit the table for a manual-only workflow
-cron = "0 9 * * 1"                  # required when [schedule] is present
+cron = "0 9 * * 1"                  # cron + optional timezone, OR event = true
 timezone = "UTC"
+# event = true                      # signed webhook/GitHub event delivery
 
 [[steps]]                           # 1-20 steps, run in order
 key = "digest"                      # ^[a-z0-9_-]{1,40}$, unique
@@ -152,7 +156,7 @@ max_turns = 30
 # budget_millicents = 50000
 ```
 
-Unknown keys fail. `goal_file` is relative to `.ditto/` and must resolve (symlinks included) inside it; its contents are sent as the step's `goal`. `auto_approve_tools` in the reviewed file is the consent for unattended runs. Credential-named keys and token-shaped text in goals and scripts are refused.
+Unknown keys fail. A schedule is either cron (with optional timezone) or `event = true` for signed webhook/GitHub event delivery. `heyditto workflows event-triggers` lists configured triggers; testing sends an owner-authenticated sample or custom payload without exposing the signing secret, and deleting permanently revokes the trigger. `goal_file` is relative to `.ditto/` and must resolve (symlinks included) inside it; its contents are sent as the step's `goal`. `auto_approve_tools` in the reviewed file is the consent for unattended runs. Credential-named keys and token-shaped text in goals and scripts are refused.
 
 #### TypeScript script steps (`script_file`)
 

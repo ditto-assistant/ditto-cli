@@ -185,6 +185,22 @@ export function printPaused(out: { workflow?: string; state?: string; schedule?:
   if (out.note) process.stdout.write(`${out.note}\n`);
 }
 
+function printWorkflowEventTriggerResult(out: Record<string, unknown>): void {
+  process.stdout.write(`${JSON.stringify(out, null, 2)}\n`);
+}
+
+function parseWorkflowTriggerPayload(value: string | undefined): Record<string, unknown> | undefined {
+  if (value === undefined) return undefined;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(value);
+  } catch (e) {
+    throw new Error(`--payload-json must be valid JSON: ${(e as Error).message}`);
+  }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("--payload-json must be a JSON object");
+  return parsed as Record<string, unknown>;
+}
+
 export const WORKFLOW_TOML_HELP = `
 Workflow file (.ditto/workflows/<slug>.toml; snake_case, unknown keys fail):
   managed = true                  # default true; false = skipped by repo apply
@@ -195,8 +211,9 @@ Workflow file (.ditto/workflows/<slug>.toml; snake_case, unknown keys fail):
   enabled = true                  # false = saved but paused
 
   [schedule]                      # omit the table for manual-only
-  cron = "0 9 * * 1"              # required in [schedule]
+  cron = "0 9 * * 1"              # use cron + optional timezone, OR event = true
   timezone = "UTC"
+  # event = true                  # runs on signed webhook/GitHub event delivery
 
   [[steps]]                       # 1-20 steps, run in order
   key = "digest"                  # ^[a-z0-9_-]{1,40}$, unique
@@ -300,6 +317,53 @@ export function registerWorkflowCommands(
       }),
     `  heyditto workflows run "Weekly digest"
   heyditto workflows run digest --input topic=billing --input days=7`,
+  );
+
+  addExamples(
+    workflows
+      .command("event-triggers <workflow>")
+      .description("list event triggers and recent delivery receipts for a workflow")
+      .option("--limit <n>", "delivery receipts per trigger (0-50, default 10)")
+      .addOption(spaceOption())
+      .addOption(outputOption())
+      .action(async (ref: string, options: WorkflowOptions & { limit?: string }) => {
+        const args = workflowRef(ref, options.space);
+        if (options.limit !== undefined) {
+          const n = /^\d+$/.test(options.limit) ? Number(options.limit) : Number.NaN;
+          if (!Number.isInteger(n) || n < 0 || n > 50) throw new Error("--limit must be a whole number from 0 to 50");
+          args.delivery_limit = n;
+        }
+        await callRendered<Record<string, unknown>>("list_workflow_event_triggers", args, options.output, printWorkflowEventTriggerResult);
+      }),
+    `  heyditto workflows event-triggers "Weekly digest" --limit 10`,
+  );
+
+  addExamples(
+    workflows
+      .command("test-event-trigger <workflow> <trigger-id>")
+      .description("send a safe test event through one of a workflow's event triggers")
+      .option("--payload-json <json>", "optional JSON object payload")
+      .addOption(spaceOption())
+      .addOption(outputOption())
+      .action(async (ref: string, triggerID: string, options: WorkflowOptions & { payloadJson?: string }) => {
+        const args: Record<string, unknown> = { ...workflowRef(ref, options.space), trigger_id: triggerID };
+        const payload = parseWorkflowTriggerPayload(options.payloadJson);
+        if (payload !== undefined) args.payload = payload;
+        await callRendered<Record<string, unknown>>("test_workflow_event_trigger", args, options.output, printWorkflowEventTriggerResult);
+      }),
+    `  heyditto workflows test-event-trigger "Weekly digest" trigger-id --payload-json '{"event":"test"}'`,
+  );
+
+  addExamples(
+    workflows
+      .command("delete-event-trigger <workflow> <trigger-id>")
+      .description("revoke and permanently delete one of a workflow's event triggers")
+      .addOption(spaceOption())
+      .addOption(outputOption())
+      .action(async (ref: string, triggerID: string, options: WorkflowOptions) => {
+        await callRendered<Record<string, unknown>>("delete_workflow_event_trigger", { ...workflowRef(ref, options.space), trigger_id: triggerID }, options.output, printWorkflowEventTriggerResult);
+      }),
+    `  heyditto workflows delete-event-trigger "Weekly digest" trigger-id`,
   );
 
   for (const [verb, paused] of [["pause", true], ["resume", false]] as const) {

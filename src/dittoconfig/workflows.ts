@@ -24,7 +24,7 @@ const MAX_STEPS = 20;
 const MAX_GOAL_BYTES = 32 * 1024;
 
 const WORKFLOW_KEYS = new Set(["managed", "name", "slug", "description", "space", "enabled", "schedule", "steps"]);
-const SCHEDULE_KEYS = new Set(["cron", "timezone", "manual"]);
+const SCHEDULE_KEYS = new Set(["cron", "timezone", "manual", "event"]);
 const STEP_KEYS = new Set([
   "key", "name", "kind", "goal", "goal_file", "script", "script_file", "model", "allowed_tools", "auto_approve_tools",
   "timeout_seconds", "max_tool_calls", "max_turns", "budget_millicents",
@@ -105,8 +105,12 @@ export async function parseWorkflowFile(file: string, dittoDir: string | undefin
       if (!SCHEDULE_KEYS.has(k)) fail(`schedule.${k}`, `unknown key (known: ${[...SCHEDULE_KEYS].join(", ")})`);
     }
     if (sched.manual !== undefined && sched.manual !== true) fail("schedule.manual", "may only be true; omit [schedule] for a manual workflow");
-    if (sched.manual === true) {
-      if (sched.cron !== undefined || sched.timezone !== undefined) fail("schedule", "manual = true takes no cron or timezone");
+    if (sched.event !== undefined && sched.event !== true) fail("schedule.event", "may only be true for an event-triggered workflow");
+    const hasManual = sched.manual === true;
+    const hasEvent = sched.event === true;
+    if (Number(hasManual) + Number(hasEvent) > 1) fail("schedule", "choose only one of manual = true, event = true, or a cron schedule");
+    if (hasManual || hasEvent) {
+      if (sched.cron !== undefined || sched.timezone !== undefined) fail("schedule", `${hasManual ? "manual" : "event"} = true takes no cron or timezone`);
     } else {
       if (typeof sched.cron !== "string" || !sched.cron.trim()) fail("schedule.cron", "required: a cron expression such as \"0 * * * *\" (omit [schedule] for a manual-only workflow)");
       if ((sched.cron as string).trim().split(/\s+/).length < 5) fail("schedule.cron", `must have at least 5 fields: ${JSON.stringify(sched.cron)}`);
@@ -263,9 +267,9 @@ export async function workflowApplyArgs(decl: WorkflowDecl, file: string, dittoD
   if (decl.space !== undefined) args.space = decl.space;
   args.steps = steps;
   if (decl.schedule) {
-    args.schedule = decl.schedule.manual
-      ? { manual: true }
-      : { cron: decl.schedule.cron, ...(decl.schedule.timezone !== undefined ? { timezone: decl.schedule.timezone } : {}) };
+    if (decl.schedule.manual) args.schedule = { manual: true };
+    else if (decl.schedule.event) args.schedule = { event: true };
+    else args.schedule = { cron: decl.schedule.cron, ...(decl.schedule.timezone !== undefined ? { timezone: decl.schedule.timezone } : {}) };
   }
   // Only an explicit `enabled` is sent: a file that does not manage it must not
   // resume a workflow someone paused (the server keeps the current state).

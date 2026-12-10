@@ -1632,7 +1632,7 @@ your own workspace or an app workspace.`,
   addExamples(
     agents
       .command("threads [agent]")
-      .description("list one agent's threads (default: Main Agent)")
+      .description("list one agent's threads by id, peer handle, or exact/unique partial name (default: Main Agent)")
       .addOption(spaceOption())
       .addOption(outputOption())
       .action(async (agent: string | undefined, options: AgentChatOptions) => {
@@ -1644,8 +1644,8 @@ your own workspace or an app workspace.`,
     agents
       .command("send <message...>")
       .description("ask a Ditto agent (default: Main Agent) and print its answer; it runs with the agent's instructions, memory and apps, and bills as a normal message")
-      .option("--agent <id>", "agent id from heyditto agents (default: main)")
-      .option("--thread <id>", "continue a specific thread of the agent")
+      .option("--agent <agent>", "agent id, peer handle, or exact/unique partial agent name (default: main)")
+      .option("--thread <thread>", "continue a thread by id or exact/unique partial title")
       .addOption(spaceOption())
       .option("--wait <seconds>", "how long to wait for the answer (default 45, max 300; 0 returns at once)")
       .option("--client-message-id <id>", "idempotency key: re-sending the same id does not queue a second message")
