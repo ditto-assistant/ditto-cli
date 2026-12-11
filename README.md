@@ -154,6 +154,64 @@ max_turns = 30
 
 Unknown keys fail. `goal_file` is relative to `.ditto/` and must resolve (symlinks included) inside it; its contents are sent as the step's `goal`. `auto_approve_tools` in the reviewed file is the consent for unattended runs. Credential-named keys and token-shaped text in goals and scripts are refused.
 
+`[schedule]` takes `cron` (with an optional `timezone`), `event = true` (the workflow runs when a signed webhook or GitHub event arrives), or `manual = true`. Any step can carry `condition = { key = "...", op = "...", value = "..." }` to run only when it holds; `otherwise = "stop"` ends the run instead of skipping the step.
+
+#### Decision steps (`kind = "decision"`)
+
+A decision step asks a model one question with no tools and answers in a fixed shape; the workflow branches on the answer. Fetch what it decides from in an earlier step.
+
+```toml
+[[steps]]
+key = "fetch"
+name = "Fetch the newest report"
+kind = "script"
+script_file = "workflows/fetch-report.ts"
+
+[[steps]]
+key = "triage"                       # its answer is read as triage.<field>
+name = "Worth acting on?"
+kind = "decision"
+goal = "Is this report worth acting on, and what kind of report is it?"
+[steps.output_schema]                # required: a JSON Schema object
+type = "object"
+required = ["worth_acting", "category", "reason"]
+properties.worth_acting = { type = "boolean" }
+properties.category = { type = "string", enum = ["spam", "abuse", "actionable", "other"] }
+properties.reason = { type = "string" }
+
+[[steps]]
+key = "close"
+name = "Close it as spam"
+goal = "Close the report as spam."
+allowed_tools = ["close_report"]
+
+[[steps]]
+key = "file"
+name = "File an issue"
+goal = "File an issue for the report, using triage.reason."
+allowed_tools = ["create_issue"]
+
+[[edges]]
+from = "fetch"
+to = "triage"
+
+[[edges]]
+from = "triage"
+to = "close"
+kind = "branch"
+guard = { key = "triage.category", op = "equals", value = "spam" }
+
+[[edges]]
+from = "triage"
+to = "file"
+kind = "branch"
+guard = { key = "triage.worth_acting", op = "truthy" }
+```
+
+With `[[edges]]` the workflow is a graph with exactly those edges (kinds `seq`, the default, `branch`, `parallel` and `loop_back` with `max_iterations`); without it the steps run in order. A decision's guarded out-edges are tried in order and the first that holds wins; at most one out-edge without a guard is its default, and leaving it out means "none of these" does nothing. A guard must read the decision's own declared fields, an `equals`/`not_equals` value must be one of the field's `enum` values, and a true/false field compares with `true` or `false`; `repo validate` checks this offline. When the model's answer does not fit `output_schema`, no branch runs. A decision has no `allowed_tools` or `auto_approve_tools`.
+
+When an event starts the workflow, the decision reads that event, and whoever sends it writes what it judges. If a step on one of its branches can send, change or delete something without asking (`auto_approve_tools`), `repo apply` prints a `warning:` line under that workflow; the apply still goes through.
+
 #### TypeScript script steps (`script_file`)
 
 A `kind = "script"` step runs synchronous JavaScript in Ditto's sandbox: tools are methods on the global `tools` (alias `mcp`), the step's input is the global `context`, and a top-level `return` sets the step's output. Instead of an inline `script = "..."`, a step can name a file with `script_file` (exactly one of the two). It resolves like `goal_file`: relative to `.ditto/`, and it must stay inside it.

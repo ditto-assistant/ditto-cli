@@ -195,13 +195,13 @@ Workflow file (.ditto/workflows/<slug>.toml; snake_case, unknown keys fail):
   enabled = true                  # false = saved but paused
 
   [schedule]                      # omit the table for manual-only
-  cron = "0 9 * * 1"              # required in [schedule]
-  timezone = "UTC"
+  cron = "0 9 * * 1"              # required in [schedule]; OR event = true (runs on a
+  timezone = "UTC"                # signed webhook / GitHub event); OR manual = true
 
-  [[steps]]                       # 1-20 steps, run in order
-  key = "digest"                  # ^[a-z0-9_-]{1,40}$, unique
+  [[steps]]                       # 1-20 steps, run in order (unless [[edges]] is set)
+  key = "digest"                  # ^[a-z0-9_-]{1,40}$, unique; also the step's output key
   name = "Write the digest"
-  kind = "agentic"                # agentic (default) | script
+  kind = "agentic"                # agentic (default) | script | decision
   goal_file = "prompts/weekly-digest.md"     # OR goal = "..." (exactly one; <= 32 KiB)
                                   # goal_file is relative to .ditto/ and must stay inside it
   # script = "..."                # kind = "script" only; OR script_file = "workflows/notify.ts"
@@ -215,6 +215,31 @@ Workflow file (.ditto/workflows/<slug>.toml; snake_case, unknown keys fail):
   max_tool_calls = 150
   max_turns = 30
   # budget_millicents = 50000
+  # condition = { key = "triage.worth_acting", op = "truthy" }   # run only if
+
+Decision step: one model call with no tools that answers a question in a
+fixed shape; the steps after it are its branches.
+  [[steps]]
+  key = "triage"
+  name = "Worth acting on?"
+  kind = "decision"
+  goal = "Is this report worth acting on, and what kind is it?"
+  [steps.output_schema]           # required: the answer (a JSON Schema object)
+  type = "object"
+  required = ["worth_acting", "category"]
+  properties.worth_acting = { type = "boolean" }
+  properties.category = { type = "string", enum = ["spam", "actionable", "other"] }
+
+  [[edges]]                       # optional; when present, exactly these edges
+  from = "triage"
+  to = "close"
+  kind = "branch"                 # seq (default) | branch | parallel | loop_back
+  guard = { key = "triage.category", op = "equals", value = "spam" }
+
+A decision's guarded out-edges are tried in order and the first that holds
+wins; one unguarded out-edge is its default. A guard reads the decision as
+<step key>.<field>, and an equals value must be one of the field's enum
+values. An answer that does not fit output_schema takes no branch.
 
 auto_approve_tools in a reviewed definition is the consent for unattended
 runs. Credentials never belong in a workflow file: validation refuses
