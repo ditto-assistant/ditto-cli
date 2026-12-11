@@ -1044,6 +1044,8 @@ const decisionInvalid = [
   ["condition with an unknown op", (w) => w.replace('op = "equals", value = true }', 'op = "is", value = true }'), /steps\[file\]\.condition\.op: must be one of/],
   ["condition without a value", (w) => w.replace('op = "equals", value = true }', 'op = "equals" }'), /steps\[file\]\.condition\.value: required for op = "equals"/],
   ["event and cron", (w) => w.replace("event = true", 'event = true\ncron = "0 * * * *"'), /schedule: event = true takes no cron or timezone/],
+  ["token in a guard value", (w) => w.replace('value = "spam" }', 'value = "ghp_abcdefghijklmnopqrstuvwxyz0123456789" }'), /edges\[1\]\.guard\.value: contains what looks like a credential/],
+  ["token in a condition value", (w) => w.replace('op = "equals", value = true }', 'op = "contains", value = "sk-ant-abcdefghijklmnopqrstuvwxyz" }'), /steps\[file\]\.condition\.value: contains what looks like a credential/],
 ];
 
 for (const [label, edit, want] of decisionInvalid) {

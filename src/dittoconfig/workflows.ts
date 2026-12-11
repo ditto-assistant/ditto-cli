@@ -233,6 +233,10 @@ function checkCondition(raw: unknown, at: string, fail: Fail): void {
   if (typeof c.key !== "string" || !c.key.trim()) fail(`${at}.key`, "required: a context path such as \"triage.category\"");
   if (typeof c.op !== "string" || !(CONDITION_OPS as readonly string[]).includes(c.op)) fail(`${at}.op`, `must be one of ${CONDITION_OPS.join(", ")}`);
   if (c.value !== undefined && !["string", "number", "boolean"].includes(typeof c.value)) fail(`${at}.value`, "must be text, a number or true/false");
+  // The value is sent to the server as written, so it is scanned like a goal.
+  if (typeof c.value === "string" && SECRET_VALUE_RE.test(c.value)) {
+    fail(`${at}.value`, "contains what looks like a credential; keep secrets in Ditto Secrets or a connected app, never in a checked-in workflow");
+  }
   if (!OPS_WITHOUT_VALUE.has(c.op as string) && (c.value === undefined || String(c.value).trim() === "")) fail(`${at}.value`, `required for op = "${String(c.op)}"`);
   if (c.otherwise !== undefined && c.otherwise !== "skip" && c.otherwise !== "stop") fail(`${at}.otherwise`, "must be \"skip\" or \"stop\"");
 }
