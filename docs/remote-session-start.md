@@ -160,7 +160,13 @@ the normal `turn.deliver` path. From then on it is an ordinary remote session.
 - `GET /api/v5/hosts/{host_id}` and `get_remote_host`: the full inventory.
 - `POST /api/v5/hosts/{host_id}/sessions` and `start_remote_session(host_id,
   harness, project, prompt, model?, inference?, endpoint?, worktree?,
-  permission_mode?)`: returns `{thread_id, session_id}` once the session
-  announced and received its first turn (or a typed error above).
+  permission_mode?, title?)`: returns `{threadId, sessionId, hostId, turnId,
+  requestId}` once the session announced and received its first turn (the
+  prompt is never in `session.start`; it is delivered as that first turn).
+  Besides the host's codes above, the backend can answer `host_not_found`,
+  `host_offline`, `inventory_unavailable`, `request_conflict`,
+  `start_timeout` (30 s for the host's result), `announce_timeout` (60 s for
+  the session), `delivery_failed` or `unavailable`. A caller-supplied
+  `requestId` makes the start idempotent.
 - Workflow steps get `start_remote_session` with `wait: true` to block until the
   first turn finishes and return its output, like `execute_agent_job`.

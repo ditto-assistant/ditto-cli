@@ -290,7 +290,6 @@ export interface SessionStartFrame {
   harness: HarnessName;
   /** A project name (or path) from the inventory. */
   project: string;
-  prompt?: string;
   model?: string;
   /** Omitted: the machine's profile default (inventory.defaultInference). */
   inference?: InferenceRoute;
