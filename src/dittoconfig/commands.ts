@@ -86,7 +86,11 @@ apply_workflow tool; see \`heyditto workflows apply --help\` for the schema.`,
         }
         out(`  mise: ${eff.misePath || "none"}`);
         for (const [slug, w] of Object.entries(eff.workflows)) {
-          const sched = w.schedule ? (w.schedule.manual ? "manual" : `${w.schedule.cron}${w.schedule.timezone ? ` (${w.schedule.timezone})` : ""}`) : "manual";
+          const sched = !w.schedule || w.schedule.manual
+            ? "manual"
+            : w.schedule.event
+              ? "on event"
+              : `${w.schedule.cron}${w.schedule.timezone ? ` (${w.schedule.timezone})` : ""}`;
           out(`  workflow ${slug}: ${w.name} -> ${w.space ?? "personal"}, ${w.steps.length} step(s), schedule ${sched}${w.enabled === false ? ", paused" : ""}${w.managed === false ? ", managed = false" : ""}`);
           for (const st of w.steps) {
             if (st.goal_file) out(`    step ${st.key}: goal_file ${st.goal_file}`);

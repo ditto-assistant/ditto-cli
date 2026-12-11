@@ -1015,6 +1015,21 @@ test("a decision workflow is sent with its answer schema, conditions, edges and 
   assert.deepEqual(a.allow_unattended_tools, ["create_issue"]);
 });
 
+test("a decision's allowed_tools = [\"none\"] is accepted and sends no tools; repo show names an event schedule", async () => {
+  const body = DECISION_WORKFLOW.replace('goal = "Is this report worth acting on, and what kind is it?"', 'goal = "Is this report worth acting on, and what kind is it?"\nallowed_tools = ["none"]');
+  const { r, calls, dir } = await planArgs({ ".ditto/workflows/report-triage.toml": body });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal("allowed_tools" in calls[0].arguments.steps[1], false);
+  const stub = await startStub();
+  try {
+    const show = await run(["repo", "show"], stub.base, dir);
+    assert.equal(show.status, 0, show.stderr);
+    assert.match(show.stdout, /workflow report-triage: Report triage -> personal, 4 step\(s\), schedule on event/);
+  } finally {
+    stub.close();
+  }
+});
+
 test("repo apply prints the server's warnings under the workflow", async () => {
   const warning = '"Worth acting on?" decides from the event that starts this workflow, and a path it can choose makes changes in GitHub without asking.';
   const stub = await startStub({ apply_workflow: (args) => ({ ...applyTool()(args), warnings: [warning] }) });
@@ -1044,6 +1059,7 @@ const decisionInvalid = [
   ["condition with an unknown op", (w) => w.replace('op = "equals", value = true }', 'op = "is", value = true }'), /steps\[file\]\.condition\.op: must be one of/],
   ["condition without a value", (w) => w.replace('op = "equals", value = true }', 'op = "equals" }'), /steps\[file\]\.condition\.value: required for op = "equals"/],
   ["event and cron", (w) => w.replace("event = true", 'event = true\ncron = "0 * * * *"'), /schedule: event = true takes no cron or timezone/],
+  ["value compared with the whole decision", (w) => w.replace('{ key = "triage.category", op = "equals", value = "spam" }', '{ key = "triage", op = "equals", value = "spam" }'), /edges\[1\]\.guard\.key: a guard that compares a value must read a field: triage\.<field>/],
   ["token in a guard value", (w) => w.replace('value = "spam" }', 'value = "ghp_abcdefghijklmnopqrstuvwxyz0123456789" }'), /edges\[1\]\.guard\.value: contains what looks like a credential/],
   ["token in a condition value", (w) => w.replace('op = "equals", value = true }', 'op = "contains", value = "sk-ant-abcdefghijklmnopqrstuvwxyz" }'), /steps\[file\]\.condition\.value: contains what looks like a credential/],
 ];
