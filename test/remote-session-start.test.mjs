@@ -323,3 +323,31 @@ test("a start is answered only once the spawn outcome is known", async () => {
   const silent = new EventEmitter();
   assert.equal(await awaitSpawn(silent, 10), undefined, "no news within the timeout counts as started");
 });
+
+import { permissionAllowed } from "../dist/remote/start.js";
+
+test("a machine's local permission cap is never raised by the cloud", async (t) => {
+  const inv = await inventory(t);
+  const code = (f, cap) => {
+    try {
+      planSessionStart(f, inv, SESSION, cap);
+      return "ok";
+    } catch (err) {
+      return err.code;
+    }
+  };
+  // heyditto host's default cap: ask first.
+  assert.equal(code(frame(), "default"), "ok");
+  assert.equal(code(frame({ permissionMode: "default" }), "default"), "ok");
+  assert.equal(code(frame({ permissionMode: "acceptEdits" }), "default"), "disabled");
+  assert.equal(code(frame({ permissionMode: "bypass" }), "default"), "disabled");
+  assert.equal(code(frame({ permissionMode: "acceptEdits" }), "acceptEdits"), "ok");
+  assert.equal(code(frame({ permissionMode: "bypass" }), "acceptEdits"), "disabled");
+  assert.equal(code(frame({ permissionMode: "bypass" }), "bypass"), "ok");
+  assert.equal(code(frame({ permissionMode: "yolo" }), "bypass"), "invalid_request");
+  assert.equal(permissionAllowed(undefined, "default"), true);
+  assert.equal(permissionAllowed("nope", "bypass"), false);
+  // startSession carries the cap through.
+  const refused = startSession(frame({ permissionMode: "bypass" }), inv, { maxPermission: "default", spawnImpl: () => assert.fail("must not spawn") });
+  assert.equal(refused.result.error.code, "disabled");
+});

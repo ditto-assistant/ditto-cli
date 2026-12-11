@@ -30,6 +30,8 @@ import { STARTABLE_HARNESSES, SessionStartRefusal, planSessionStart } from "./st
 export const REQUEST_RETENTION_MS = 24 * 60 * 60_000;
 
 export interface StartDeps {
+  /** The highest permission mode this machine allows a cloud start (default: no cap). */
+  maxPermission?: import("./start.js").PermissionMode;
   /** The heyditto entry script (default: this process's). */
   entry?: string;
   spawnImpl?: typeof spawn;
@@ -46,7 +48,7 @@ export function startSession(frame: SessionStartFrame, inventory: HostInventory,
   const requestId = typeof frame?.requestId === "string" ? frame.requestId : "";
   let planned;
   try {
-    planned = planSessionStart(frame, inventory, (deps.newSessionId ?? randomUUID)());
+    planned = planSessionStart(frame, inventory, (deps.newSessionId ?? randomUUID)(), deps.maxPermission);
   } catch (err) {
     const code = err instanceof SessionStartRefusal ? err.code : "launch_failed";
     return { result: { requestId, ok: false, error: { code, message: err instanceof Error ? err.message : String(err) } } };
@@ -107,6 +109,8 @@ export function sameInventory(a: HostInventory | undefined, b: HostInventory): b
 
 export interface HostDaemonOptions {
   projects: string[];
+  /** The highest permission mode Ditto may start sessions in (default: ask first). */
+  maxPermission?: import("./start.js").PermissionMode;
   log: (line: string) => void;
   /** Sessions this daemon may have running at once. */
   maxSessions?: number;
@@ -162,6 +166,7 @@ export async function runHostDaemon(options: HostDaemonOptions): Promise<void> {
         const attempt = (async () => {
           const { result: planned, child } = startSession(frame, inventory, {
             ...options.deps,
+            maxPermission: options.maxPermission ?? "default",
             env: { ...process.env, ...(host.hostId ? { DITTO_HOST_ID: host.hostId } : {}), ...options.deps?.env },
           });
           let result = planned;

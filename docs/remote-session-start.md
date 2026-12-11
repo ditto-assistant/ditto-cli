@@ -30,6 +30,11 @@ long-lived and the person opted in:
 - **`heyditto host`**, a foreground daemon for machines without Desktop
   (`heyditto host --project ~/code/app --project ~/code/api`).
 
+Each host also caps the permission mode the cloud may ask for. `heyditto host`
+allows only `default` (the harness asks before acting) unless started with
+`--max-permission acceptEdits` or `bypass`; Ditto Desktop has the same cap as a
+per-account setting. A start above the cap is refused with `disabled`.
+
 Ordinary `heyditto claude` session processes never advertise it. Several
 connections can share one `hostId` (a machine's sessions plus its daemon); the
 backend sends `session.start` only to a connection of that host that advertised

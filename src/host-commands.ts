@@ -9,6 +9,12 @@ import { collectInventory, formatInventory } from "./agents/inventory.js";
 import { REQUEST_RETENTION_MS, awaitSpawn, runHostDaemon, startSession } from "./remote/daemon.js";
 import type { SessionStartFrame } from "./remote/protocol.js";
 import { type StoredStart, startOnce } from "./remote/start-store.js";
+import { PERMISSION_MODES, type PermissionMode } from "./remote/start.js";
+
+function parsePermission(raw: string): PermissionMode {
+  if (!(PERMISSION_MODES as readonly string[]).includes(raw)) throw new Error(`--max-permission must be one of ${PERMISSION_MODES.join(", ")}`);
+  return raw as PermissionMode;
+}
 
 function printResult(result: StoredStart): void {
   process.stdout.write(`${JSON.stringify({ type: "session.start.result", ...result })}\n`);
@@ -65,15 +71,19 @@ export function registerHostCommands(
     .description("let Ditto start coding sessions on this machine, in the projects you name (until Ctrl+C)")
     .option("--project <dir>", "a project folder Ditto may start sessions in (repeatable)", collect, [])
     .option("--max-sessions <n>", "sessions this host may have running at once", "4")
-    .action(async (options: { project: string[]; maxSessions: string }) => {
+    .option("--max-permission <mode>", "most permissive mode Ditto may start sessions in: default (harness asks first), acceptEdits or bypass", "default")
+    .action(async (options: { project: string[]; maxSessions: string; maxPermission: string }) => {
       const maxSessions = parseMaxSessions(options.maxSessions);
-      await runHostDaemon({ projects: options.project, maxSessions, log: (line) => process.stderr.write(`heyditto host: ${line}\n`) });
+      await runHostDaemon({ projects: options.project, maxSessions, maxPermission: parsePermission(options.maxPermission), log: (line) => process.stderr.write(`heyditto host: ${line}\n`) });
     });
   host
     .command("start")
     .description("start one session from a session.start frame on stdin and print the result (used by Ditto Desktop)")
     .option("--project <dir>", "a project folder the session may use (repeatable)", collect, [])
-    .action(async (options: { project: string[] }) => {
+    // Ditto Desktop enforces its own per-account cap before calling this.
+    .option("--max-permission <mode>", "most permissive mode to allow: default, acceptEdits or bypass (default: no cap; the caller decides)", "bypass")
+    .action(async (options: { project: string[]; maxPermission: string }) => {
+      const maxPermission = parsePermission(options.maxPermission);
       let text = "";
       try {
         text = await readStdin();
@@ -95,7 +105,7 @@ export function registerHostCommands(
       let started: StoredStart | undefined;
       try {
         printResult(await startOnce(requestId, path.join(configDir(), "host-sessions", "requests"), REQUEST_RETENTION_MS, async (markLaunched) => {
-          const { result, child, pid } = startSession(frame, inventory);
+          const { result, child, pid } = startSession(frame, inventory, { maxPermission });
           if (!child) return result;
           // Recorded before the outcome is known, so a crash here can never
           // lead a retry to launch a second session.
