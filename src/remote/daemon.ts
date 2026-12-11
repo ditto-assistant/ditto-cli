@@ -77,6 +77,28 @@ export function startSession(frame: SessionStartFrame, inventory: HostInventory,
   }
 }
 
+/**
+ * Resolves with the spawn error, or undefined once the process is running.
+ * The listener stays attached, so a later error can never go unhandled.
+ */
+export function awaitSpawn(child: ChildProcess, timeoutMs = 5000): Promise<Error | undefined> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const settle = (err?: Error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(err);
+    };
+    child.on("error", (err) => settle(err));
+    child.once("spawn", () => settle());
+    // A spawn that reports neither is treated as started: the session
+    // announces itself, and a launch that never does is visible in the cloud.
+    const timer = setTimeout(() => settle(), timeoutMs);
+    timer.unref?.();
+  });
+}
+
 /** Inventory equality ignoring when it was collected. */
 export function sameInventory(a: HostInventory | undefined, b: HostInventory): boolean {
   if (!a) return false;
@@ -104,6 +126,7 @@ export async function runHostDaemon(options: HostDaemonOptions): Promise<void> {
   // Results are kept for the protocol's retry window, not by count, so a
   // retried request never starts a second session.
   const results = new Map<string, { result: Omit<SessionStartResultFrame, "type">; at: number }>();
+  const starting = new Map<string, Promise<Omit<SessionStartResultFrame, "type">>>();
   const forgetOld = () => {
     const cutoff = Date.now() - REQUEST_RETENTION_MS;
     for (const [id, entry] of results) if (entry.at < cutoff) results.delete(id);
@@ -131,28 +154,39 @@ export async function runHostDaemon(options: HostDaemonOptions): Promise<void> {
         forgetOld();
         const previous = results.get(frame.requestId);
         if (previous) return host.sessionStartResult(previous.result);
-        if (running.size >= maxSessions) {
+        const inFlight = starting.get(frame.requestId);
+        if (inFlight) return void inFlight.then((result) => host.sessionStartResult(result));
+        if (running.size + starting.size >= maxSessions) {
           return host.sessionStartResult({ requestId: frame.requestId, ok: false, error: { code: "busy", message: `${maxSessions} sessions are already running here` } });
         }
-        const { result, child } = startSession(frame, inventory, {
-          ...options.deps,
-          env: { ...process.env, ...(host.hostId ? { DITTO_HOST_ID: host.hostId } : {}), ...options.deps?.env },
-        });
-        if (child) {
-          running.add(child);
-          const release = () => running.delete(child);
-          child.once("exit", release);
-          // An asynchronous spawn failure must not take the daemon down.
-          child.once("error", (err) => {
-            release();
-            options.log(`session ${result.sessionId} failed to start: ${err.message}`);
+        const attempt = (async () => {
+          const { result: planned, child } = startSession(frame, inventory, {
+            ...options.deps,
+            env: { ...process.env, ...(host.hostId ? { DITTO_HOST_ID: host.hostId } : {}), ...options.deps?.env },
           });
-        }
-        results.set(frame.requestId, { result, at: Date.now() });
-        options.log(result.ok
-          ? `started ${frame.harness} session ${result.sessionId} in ${frame.project}`
-          : `refused ${frame.harness} session in ${frame.project}: ${result.error?.message}`);
-        host.sessionStartResult(result);
+          let result = planned;
+          if (child) {
+            // Answer only once the spawn's outcome is known, so a late spawn
+            // error is reported (and cached) as a failure, never as a start.
+            const failure = await awaitSpawn(child);
+            if (failure) {
+              result = { requestId: frame.requestId, ok: false, error: { code: "launch_failed", message: failure.message } };
+            } else {
+              running.add(child);
+              child.once("exit", () => running.delete(child));
+            }
+          }
+          results.set(frame.requestId, { result, at: Date.now() });
+          options.log(result.ok
+            ? `started ${frame.harness} session ${result.sessionId} in ${frame.project}`
+            : `refused ${frame.harness} session in ${frame.project}: ${result.error?.message}`);
+          return result;
+        })();
+        starting.set(frame.requestId, attempt);
+        void attempt.then((result) => {
+          starting.delete(frame.requestId);
+          host.sessionStartResult(result);
+        });
       },
     },
   });

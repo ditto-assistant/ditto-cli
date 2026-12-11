@@ -1023,7 +1023,7 @@ export async function launchHarness(harness: Harness, rawArgs: string[], options
     } else if (remote === "tui") {
       exitCode = await runInTerminalWithRemote(harness, plan, { cwd, sessionId, harnessSessionId, record: nextRecord, announce });
     } else {
-      exitCode = await runInTerminal(plan, cwd);
+      exitCode = await terminalFallback(plan, { cwd, sessionId, harnessSessionId, record: nextRecord, announce });
     }
   } finally {
     titleWatcher?.stop();
@@ -1135,21 +1135,33 @@ interface RemoteRunContext {
  * its input box. Anything that stops that (no PTY module, not a terminal) falls
  * back to the plain launch with a note, never a failure.
  */
+/**
+ * The plain terminal launch, used when remote control cannot start. A session
+ * that answers a cloud start request must not take it: it would never
+ * announce itself, so the request could never be linked or reached.
+ */
+function terminalFallback(plan: HarnessPlan, ctx: RemoteRunContext): Promise<number | null> {
+  if (ctx.announce?.startRequestId) {
+    throw new Error("remote control could not start, so this session could not answer its cloud start request; start it with --headless");
+  }
+  return runInTerminal(plan, ctx.cwd);
+}
+
 async function runInTerminalWithRemote(harness: Harness, plan: HarnessPlan, ctx: RemoteRunContext): Promise<number | null> {
   if (!process.stdin.isTTY || !process.stdout.isTTY) {
     log(`remote control off: not running in a terminal (use --headless to control a session without one)`);
-    return runInTerminal(plan, ctx.cwd);
+    return terminalFallback(plan, ctx);
   }
   const loaded = loadPty();
   if (!loaded.pty) {
     log(`${c("yellow", "remote control off:")} ${loaded.reason}`);
-    return runInTerminal(plan, ctx.cwd);
+    return terminalFallback(plan, ctx);
   }
   const { key: apiKey } = await resolveApiKey();
   const baseUrl = apiBaseURL();
   if (!apiKey) {
     log("remote control off: no Ditto login");
-    return runInTerminal(plan, ctx.cwd);
+    return terminalFallback(plan, ctx);
   }
 
   const hooks = await startHookServer();
@@ -1179,7 +1191,7 @@ async function runInTerminalWithRemote(harness: Harness, plan: HarnessPlan, ctx:
   } catch (err) {
     await hooks.close();
     log(`${c("yellow", "remote control off:")} ${err instanceof Error ? err.message : String(err)}`);
-    return runInTerminal(plan, ctx.cwd);
+    return terminalFallback(plan, ctx);
   }
   session.attachTui(pty);
   const onTerm = () => pty.kill();
