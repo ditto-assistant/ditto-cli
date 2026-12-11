@@ -118,13 +118,13 @@ test("requests that do not fit this machine are refused with the contract's code
   assert.equal(code(frame({ project: "elsewhere" })), "unknown_project");
   assert.equal(code(frame({ project: "/etc" })), "unknown_project");
   assert.equal(code(frame({ harness: "pi" })), "not_installed");
-  assert.equal(code(frame({ harness: "cursor" })), "unknown_harness");
+  assert.equal(code(frame({ harness: "cursor" })), "not_startable");
   assert.equal(code(frame({ harness: "nope" })), "unknown_harness");
   assert.equal(code(frame({ harness: "grok", inference: "cliproxy" })), "unsupported_inference");
-  assert.equal(code(frame({ worktree: "x", project: "notes" })), "launch_failed");
-  assert.equal(code(frame({ model: "a b; rm -rf" })), "launch_failed");
-  assert.equal(code(frame({ worktree: "../escape" })), "launch_failed");
-  assert.equal(code(frame({ requestId: "1" })), "launch_failed");
+  assert.equal(code(frame({ worktree: "x", project: "notes" })), "invalid_request");
+  assert.equal(code(frame({ model: "a b; rm -rf" })), "invalid_request");
+  assert.equal(code(frame({ worktree: "../escape" })), "invalid_request");
+  assert.equal(code(frame({ requestId: "1" })), "invalid_request");
   const noProxy = await inventory(t, { cliproxy: async () => { throw new Error("down"); } });
   assert.equal(code(frame({ inference: "cliproxy" }), noProxy), "cliproxy_unavailable");
   const signedOut = await inventory(t, { dittoSignedIn: false });
@@ -140,6 +140,7 @@ test("startSession spawns a detached heyditto and never throws", async (t) => {
   const spawnImpl = (command, args, options) => {
     calls.push({ command, args, options });
     const child = new EventEmitter();
+    child.pid = 4242;
     child.unref = () => {};
     return child;
   };
@@ -147,6 +148,7 @@ test("startSession spawns a detached heyditto and never throws", async (t) => {
   t.after(() => rmSync(logDir, { recursive: true, force: true }));
   const ok = startSession(frame(), inv, { spawnImpl, entry: "/opt/heyditto/dist/entry.js", logDir, env: { PATH: "/bin", DITTO_HOST_ID: "x" }, newSessionId: () => SESSION });
   assert.deepEqual(ok.result, { requestId: REQUEST, ok: true, sessionId: SESSION });
+  assert.equal(ok.pid, 4242, "the local caller gets the pid to stop it; the frame does not");
   assert.equal(calls[0].command, process.execPath);
   assert.equal(calls[0].args[0], "/opt/heyditto/dist/entry.js");
   assert.equal(calls[0].options.detached, true);

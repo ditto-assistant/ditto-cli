@@ -57,8 +57,10 @@ export function registerHostCommands(
         return;
       }
       const inventory = await collectInventory({ projects: options.project });
-      const { result } = startSession(frame, inventory);
-      process.stdout.write(`${JSON.stringify({ type: "session.start.result", ...result })}\n`);
+      const { result, pid } = startSession(frame, inventory);
+      // pid is for the local caller (Ditto Desktop's Stop); it is not part of
+      // the frame a host forwards to the backend.
+      process.stdout.write(`${JSON.stringify({ type: "session.start.result", ...result, ...(pid ? { pid } : {}) })}\n`);
       if (!result.ok) process.exitCode = 1;
     });
   addExamples(host, `  heyditto host --project ~/code/app --project ~/code/api

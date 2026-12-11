@@ -39,7 +39,7 @@ export interface StartDeps {
  * Starts the session a frame asks for, detached so it outlives the caller.
  * Never throws: refusals and launch errors come back as a failed result.
  */
-export function startSession(frame: SessionStartFrame, inventory: HostInventory, deps: StartDeps = {}): { result: Omit<SessionStartResultFrame, "type">; child?: ChildProcess } {
+export function startSession(frame: SessionStartFrame, inventory: HostInventory, deps: StartDeps = {}): { result: Omit<SessionStartResultFrame, "type">; child?: ChildProcess; pid?: number } {
   const requestId = typeof frame?.requestId === "string" ? frame.requestId : "";
   let planned;
   try {
@@ -66,7 +66,7 @@ export function startSession(frame: SessionStartFrame, inventory: HostInventory,
       windowsHide: true,
     });
     child.unref();
-    return { result: { requestId, ok: true, sessionId: planned.sessionId }, child };
+    return { result: { requestId, ok: true, sessionId: planned.sessionId }, child, pid: child.pid };
   } catch (err) {
     return { result: { requestId, ok: false, error: { code: "launch_failed", message: err instanceof Error ? err.message : String(err) } } };
   } finally {

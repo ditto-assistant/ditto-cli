@@ -299,11 +299,14 @@ export interface SessionStartFrame {
   /** Run in <repo>/.worktrees/<name> on its own branch; true: a generated name. */
   worktree?: string | boolean;
   permissionMode?: "default" | "acceptEdits" | "bypass";
+  /** Display title for the session's thread; the backend applies it, heyditto ignores it. */
   title?: string;
 }
 
 export type SessionStartError =
   | "disabled"
+  | "invalid_request"
+  | "not_startable"
   | "unknown_project"
   | "unknown_harness"
   | "not_installed"

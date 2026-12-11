@@ -105,12 +105,12 @@ export function resolveProject(project: string, inventory: Pick<HostInventory, "
  * Throws SessionStartRefusal with the contract's error code.
  */
 export function planSessionStart(frame: SessionStartFrame, inventory: HostInventory, sessionId: string): PlannedStart {
-  if (!UUID.test(frame.requestId ?? "")) throw new SessionStartRefusal("launch_failed", "requestId must be a UUID");
+  if (!UUID.test(frame.requestId ?? "")) throw new SessionStartRefusal("invalid_request", "requestId must be a UUID");
   const entry = inventory.harnesses.find((h) => h.id === frame.harness);
   const launcher = launcherHarness(frame.harness);
   if (!entry) throw new SessionStartRefusal("unknown_harness", `unknown harness ${String(frame.harness)}`);
   if (!entry.installed) throw new SessionStartRefusal("not_installed", `${entry.name} is not installed on this machine`);
-  if (!launcher || !entry.startable) throw new SessionStartRefusal("unknown_harness", `${entry.name} cannot be started remotely yet`);
+  if (!launcher || !entry.startable) throw new SessionStartRefusal("not_startable", `${entry.name} cannot be started remotely yet`);
   const project = resolveProject(String(frame.project ?? ""), inventory);
   if (!project) throw new SessionStartRefusal("unknown_project", `no project ${JSON.stringify(frame.project)} on this machine`);
 
@@ -130,7 +130,7 @@ export function planSessionStart(frame: SessionStartFrame, inventory: HostInvent
 
   const args: string[] = [launcher, "--headless", "--remote-start-id", frame.requestId.toLowerCase(), "--session", sessionId];
   if (frame.model !== undefined) {
-    if (!SAFE_MODEL.test(frame.model)) throw new SessionStartRefusal("launch_failed", "model must be a plain model id");
+    if (!SAFE_MODEL.test(frame.model)) throw new SessionStartRefusal("invalid_request", "model must be a plain model id");
     args.push("-m", frame.model);
   }
   // State the route even when it is the default, so a saved per-session
@@ -145,19 +145,19 @@ export function planSessionStart(frame: SessionStartFrame, inventory: HostInvent
   // and, on CLIProxy or a native sign-in, still supplies tools and remote
   // control. Unattended, there is nobody to pick one.
   if (frame.endpoint !== undefined) {
-    if (!SAFE_SLUG.test(frame.endpoint)) throw new SessionStartRefusal("launch_failed", "endpoint must be an endpoint slug");
+    if (!SAFE_SLUG.test(frame.endpoint)) throw new SessionStartRefusal("invalid_request", "endpoint must be an endpoint slug");
     args.push("--endpoint", frame.endpoint);
   } else if (!inventory.router.endpoint) {
     throw new SessionStartRefusal("router_unavailable", "no Ditto endpoint is selected on this machine; pass endpoint, or run `heyditto endpoints use <slug>` there");
   }
   if (frame.worktree) {
     const name = frame.worktree === true ? `ditto-${frame.requestId.slice(0, 8).toLowerCase()}` : String(frame.worktree);
-    if (!SAFE_WORKTREE.test(name) || name.includes("..")) throw new SessionStartRefusal("launch_failed", "worktree must be a simple branch name");
-    if (!project.git) throw new SessionStartRefusal("launch_failed", `${project.name} is not a git repository, so it cannot get a worktree`);
+    if (!SAFE_WORKTREE.test(name) || name.includes("..")) throw new SessionStartRefusal("invalid_request", "worktree must be a simple branch name");
+    if (!project.git) throw new SessionStartRefusal("invalid_request", `${project.name} is not a git repository, so it cannot get a worktree`);
     args.push("--worktree", name);
   }
   if (frame.permissionMode === "acceptEdits") {
-    if (launcher === "cursor" || launcher === "opencode") throw new SessionStartRefusal("launch_failed", `${entry.name} has no accept-edits mode`);
+    if (launcher === "cursor" || launcher === "opencode") throw new SessionStartRefusal("invalid_request", `${entry.name} has no accept-edits mode`);
     args.push("--yellow");
   } else if (frame.permissionMode === "bypass") {
     args.push("--yolo");

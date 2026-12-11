@@ -110,6 +110,8 @@ interface SessionStartResultFrame {
 }
 type SessionStartError =
   | "disabled"              // the person has not opted in on this machine
+  | "invalid_request"       // malformed request: model id, endpoint, worktree name, requestId
+  | "not_startable"         // installed, but heyditto cannot start it remotely yet
   | "unknown_project" | "unknown_harness" | "not_installed" | "not_signed_in"
   | "unsupported_inference" // e.g. cliproxy for grok
   | "cliproxy_unavailable" | "router_unavailable"
@@ -129,7 +131,7 @@ interface SessionStartFrame {
   endpoint?: string                       // endpoint slug for any route (default: the profile's)
   worktree?: string | boolean             // run in <repo>/.worktrees/<name> on its own branch (true: a generated name)
   permissionMode?: "default" | "acceptEdits" | "bypass"   // default: harness prompts surface as prompt.request
-  title?: string
+  title?: string                          // the backend titles the thread with it; heyditto ignores it
 }
 ```
 
@@ -143,7 +145,8 @@ The host validates against its own inventory and opt-in, spawns a detached
 `heyditto <harness> --headless --remote-start-id <requestId> …` in the project
 (`-m`, `--cliproxy`/`--mcp-only`/router endpoint, `--worktree`, `--yellow`/`--yolo`),
 then answers `session.start.result`. `heyditto host start --project <dir>…` does exactly this for one frame
-read on stdin and prints the `session.start.result` JSON; Ditto Desktop pipes
+read on stdin and prints the `session.start.result` JSON (plus `pid`, the
+detached session's process id, for the local caller only); Ditto Desktop pipes
 each frame to its bundled heyditto this way, so both hosts share one
 validation and launch path. The spawned session connects as usual
 and announces itself with `startRequestId`. The backend links that session to
