@@ -1023,7 +1023,7 @@ export async function launchHarness(harness: Harness, rawArgs: string[], options
     } else if (remote === "tui") {
       exitCode = await runInTerminalWithRemote(harness, plan, { cwd, sessionId, harnessSessionId, record: nextRecord, announce });
     } else {
-      exitCode = await runInTerminal(plan, cwd);
+      exitCode = await terminalFallback(plan, { cwd, sessionId, harnessSessionId, record: nextRecord, announce });
     }
   } finally {
     titleWatcher?.stop();

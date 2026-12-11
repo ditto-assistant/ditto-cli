@@ -6,7 +6,7 @@ import path from "node:path";
 import type { Command } from "commander";
 import { configDir } from "./config.js";
 import { collectInventory, formatInventory } from "./agents/inventory.js";
-import { REQUEST_RETENTION_MS, runHostDaemon, startSession } from "./remote/daemon.js";
+import { REQUEST_RETENTION_MS, awaitSpawn, runHostDaemon, startSession } from "./remote/daemon.js";
 import type { SessionStartFrame } from "./remote/protocol.js";
 import { type StoredStart, startOnce } from "./remote/start-store.js";
 
@@ -94,9 +94,16 @@ export function registerHostCommands(
       // before forwarding the result to the backend.
       let started: StoredStart | undefined;
       try {
-        printResult(startOnce(requestId, path.join(configDir(), "host-sessions", "requests"), REQUEST_RETENTION_MS, () => {
-          const { result, pid } = startSession(frame, inventory);
-          started = { ...result, ...(pid ? { pid } : {}) };
+        printResult(await startOnce(requestId, path.join(configDir(), "host-sessions", "requests"), REQUEST_RETENTION_MS, async (markLaunched) => {
+          const { result, child, pid } = startSession(frame, inventory);
+          if (!child) return result;
+          // Recorded before the outcome is known, so a crash here can never
+          // lead a retry to launch a second session.
+          if (result.sessionId) markLaunched({ sessionId: result.sessionId, ...(pid ? { pid } : {}) });
+          const failure = await awaitSpawn(child);
+          started = failure
+            ? { requestId, ok: false, error: { code: "launch_failed", message: failure.message } }
+            : { ...result, ...(pid ? { pid } : {}) };
           return started;
         }));
       } catch (err) {

@@ -194,6 +194,7 @@ import { parseMaxSessions, parseStartFrame } from "../dist/host-commands.js";
 import { channelAnnounceExtras } from "../dist/remote/channel-server.js";
 import { withChannelServer } from "../dist/remote/channels-plan.js";
 import { startOnce } from "../dist/remote/start-store.js";
+import { awaitSpawn } from "../dist/remote/daemon.js";
 
 test("the Channels transport announces the start request too", () => {
   const plan = withChannelServer({ command: "claude", args: [], envSet: {}, envUnset: [], installHint: "" }, SESSION, "/tmp", { startRequestId: REQUEST, inference: "native" });
@@ -223,53 +224,102 @@ test("host start input is strict: frame type, max sessions", () => {
   for (const bad of ["16x", " 3 ", "0", "33", "", "1.5"]) assert.throws(() => parseMaxSessions(bad), /1 to 32/);
 });
 
-test("a retried start request returns the first result instead of launching again", (t) => {
+test("a retried start request returns the first result instead of launching again", async (t) => {
   const dir = mkdtempSync(path.join(os.tmpdir(), "heyditto-start-store-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   let launches = 0;
-  const run = () => ({ requestId: REQUEST, ok: true, sessionId: `${SESSION}`, pid: 100 + ++launches });
-  const first = startOnce(REQUEST, dir, 60_000, run);
-  const again = startOnce(REQUEST, dir, 60_000, run);
+  const run = async () => ({ requestId: REQUEST, ok: true, sessionId: `${SESSION}`, pid: 100 + ++launches });
+  const first = await startOnce(REQUEST, dir, 60_000, run);
+  const again = await startOnce(REQUEST, dir, 60_000, run);
   assert.equal(launches, 1);
   assert.deepEqual(again, first);
 
   // A run that is still writing its result answers busy rather than launching.
   const other = "11111111-2222-4333-8444-555555555555";
   writeFileSync(path.join(dir, `${other}.json`), "");
-  assert.equal(startOnce(other, dir, 60_000, run).error.code, "busy");
+  assert.equal((await startOnce(other, dir, 60_000, run)).error.code, "busy");
   assert.equal(launches, 1);
 
   // After the retry window the record is forgotten.
   const old = new Date(Date.now() - 120_000);
   utimesSync(path.join(dir, `${REQUEST}.json`), old, old);
-  startOnce(REQUEST, dir, 60_000, run);
+  await startOnce(REQUEST, dir, 60_000, run);
   assert.equal(launches, 2);
   assert.ok(existsSync(path.join(dir, `${REQUEST}.json`)));
   assert.ok(!readFileSync(path.join(dir, `${REQUEST}.json`), "utf8").includes("sk-"));
 
-  const thrown = startOnce("22222222-2222-4333-8444-555555555555", dir, 60_000, () => { throw new Error("boom"); });
+  const thrown = await startOnce("22222222-2222-4333-8444-555555555555", dir, 60_000, async () => { throw new Error("boom"); });
   assert.deepEqual(thrown.error, { code: "launch_failed", message: "boom" });
 });
 
-test("a start claim left by a crashed run is taken over instead of answering busy", (t) => {
+test("a start claim left by a crashed run is taken over instead of answering busy", async (t) => {
   const dir = mkdtempSync(path.join(os.tmpdir(), "heyditto-start-claim-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   let launches = 0;
-  const run = () => ({ requestId: REQUEST, ok: true, sessionId: SESSION, pid: ++launches });
+  const run = async () => ({ requestId: REQUEST, ok: true, sessionId: SESSION, pid: ++launches });
   const file = path.join(dir, `${REQUEST}.json`);
 
   writeFileSync(file, JSON.stringify({ claim: { pid: 999999, at: Date.now() } }));
-  assert.equal(startOnce(REQUEST, dir, 60_000, run, { alive: () => true }).error.code, "busy", "a live claimer is still starting it");
+  assert.equal((await startOnce(REQUEST, dir, 60_000, run, { alive: () => true })).error.code, "busy", "a live claimer is still starting it");
   assert.equal(launches, 0);
-  assert.equal(startOnce(REQUEST, dir, 60_000, run, { alive: () => false }).ok, true, "a dead claimer's request is started");
+  assert.equal((await startOnce(REQUEST, dir, 60_000, run, { alive: () => false })).ok, true, "a dead claimer's request is started");
   assert.equal(launches, 1);
-  assert.equal(startOnce(REQUEST, dir, 60_000, run, { alive: () => false }).pid, 1, "then its result is remembered");
+  assert.equal((await startOnce(REQUEST, dir, 60_000, run, { alive: () => false })).pid, 1, "then its result is remembered");
 
   const other = "33333333-2222-4333-8444-555555555555";
   const empty = path.join(dir, `${other}.json`);
   writeFileSync(empty, "");
   const stale = new Date(Date.now() - 30_000);
   utimesSync(empty, stale, stale);
-  assert.equal(startOnce(other, dir, 60_000, run).ok, true, "an empty claim from a crash between create and write is recovered");
+  assert.equal((await startOnce(other, dir, 60_000, run)).ok, true, "an empty claim from a crash between create and write is recovered");
   assert.equal(launches, 2);
+});
+
+test("a launched session is never started twice, and takeovers are exclusive", async (t) => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "heyditto-start-takeover-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  let launches = 0;
+  const run = async () => ({ requestId: REQUEST, ok: true, sessionId: SESSION, pid: ++launches });
+  const file = path.join(dir, `${REQUEST}.json`);
+
+  // The owner crashed after spawning: the retry reports that session.
+  writeFileSync(file, JSON.stringify({ claim: { pid: 999999, at: 1 }, launched: { sessionId: SESSION, pid: 4242 } }));
+  assert.deepEqual(await startOnce(REQUEST, dir, 60_000, run, { alive: () => false }), { requestId: REQUEST, ok: true, sessionId: SESSION, pid: 4242 });
+  assert.equal(launches, 0);
+
+  // A dead claim whose takeover is held by a live process: busy, no launch.
+  const other = "44444444-2222-4333-8444-555555555555";
+  const otherFile = path.join(dir, `${other}.json`);
+  writeFileSync(otherFile, JSON.stringify({ claim: { pid: 111, at: 1 } }));
+  writeFileSync(`${otherFile}.takeover`, JSON.stringify({ claim: { pid: 222, at: 2 } }));
+  assert.equal((await startOnce(other, dir, 60_000, run, { alive: (pid) => pid === 222 })).error.code, "busy");
+  assert.equal(launches, 0);
+  // Once that taker is gone too, its stale lock is broken and one retry starts it.
+  assert.equal((await startOnce(other, dir, 60_000, run, { alive: () => false })).ok, true);
+  assert.equal(launches, 1);
+  assert.equal(existsSync(`${otherFile}.takeover`), false, "the takeover lock is released");
+
+  // markLaunched is recorded before the outcome is known.
+  const third = "55555555-2222-4333-8444-555555555555";
+  let seen;
+  await startOnce(third, dir, 60_000, async (markLaunched) => {
+    markLaunched({ sessionId: SESSION, pid: 7 });
+    seen = JSON.parse(readFileSync(path.join(dir, `${third}.json`), "utf8"));
+    return { requestId: third, ok: false, error: { code: "launch_failed", message: "spawn ENOENT" } };
+  });
+  assert.deepEqual(seen.launched, { sessionId: SESSION, pid: 7 });
+  assert.equal(JSON.parse(readFileSync(path.join(dir, `${third}.json`), "utf8")).result.ok, false, "the final answer replaces it");
+});
+
+test("a start is answered only once the spawn outcome is known", async () => {
+  const failing = new EventEmitter();
+  setImmediate(() => failing.emit("error", new Error("spawn ENOENT")));
+  assert.equal((await awaitSpawn(failing)).message, "spawn ENOENT");
+  const ok = new EventEmitter();
+  setImmediate(() => ok.emit("spawn"));
+  assert.equal(await awaitSpawn(ok), undefined);
+  // A later error still has a listener and never crashes the process.
+  ok.emit("error", new Error("late"));
+  const silent = new EventEmitter();
+  assert.equal(await awaitSpawn(silent, 10), undefined, "no news within the timeout counts as started");
 });
