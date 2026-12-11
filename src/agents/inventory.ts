@@ -1,0 +1,235 @@
+/**
+ * `heyditto harnesses`: what this machine can run, for people and for the
+ * cloud (host protocol v1.2 inventory, docs/remote-session-start.md).
+ *
+ * Read-only and quick: binaries on PATH, `--version`, local sign-in state
+ * (files the CLIs keep, or `claude auth status`), the selected heyditto
+ * profile, Ditto sign-in and the local CLIProxy's catalog. Nothing is minted,
+ * written or sent anywhere, and no credential appears in the output.
+ */
+
+import { execFile } from "node:child_process";
+import { existsSync, realpathSync, statSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { packageVersion, resolveApiKey } from "../config.js";
+import { selectedProfile } from "../profiles.js";
+import type { HarnessInventory, HarnessName, HostInventory, InferenceRoute } from "../remote/protocol.js";
+import { INVENTORY_HARNESSES, STARTABLE_HARNESSES, supportedRoutes } from "../remote/start.js";
+import { resolveCliProxy } from "./cliproxy.js";
+import { readHarnessVersion } from "./harness-headers.js";
+
+const LABELS: Record<HarnessName, string> = {
+  "claude-code": "Claude Code",
+  codex: "Codex",
+  grok: "Grok",
+  cursor: "Cursor",
+  opencode: "OpenCode",
+  pi: "Pi",
+};
+
+const BINARIES: Record<HarnessName, string> = {
+  "claude-code": "claude",
+  codex: "codex",
+  grok: "grok",
+  cursor: "cursor-agent",
+  opencode: "opencode",
+  pi: "pi",
+};
+
+/** Which CLIProxy model ids each harness can use (matches the launch planners). */
+const CLIPROXY_MODELS: Partial<Record<HarnessName, RegExp>> = {
+  "claude-code": /^claude-/i,
+  codex: /^(?:gpt-|o\d|codex)/i,
+};
+
+/** Model aliases the harness itself accepts on its own sign-in. */
+const NATIVE_MODELS: Partial<Record<HarnessName, string[]>> = {
+  "claude-code": ["sonnet", "opus", "haiku"],
+};
+
+export interface InventoryDeps {
+  env?: NodeJS.ProcessEnv;
+  home?: string;
+  /** Absolute path of a harness binary on PATH, or undefined. */
+  which?: (command: string, env: NodeJS.ProcessEnv) => string | undefined;
+  version?: (command: string, env: NodeJS.ProcessEnv) => Promise<string | undefined>;
+  /** Claude Code sign-in: true/false, or undefined when it cannot tell. */
+  claudeSignedIn?: (command: string, env: NodeJS.ProcessEnv) => Promise<boolean | undefined>;
+  cliproxy?: () => Promise<{ models: string[] }>;
+  profile?: () => Promise<{ name: string; inference: "router" | "cliproxy"; endpoint?: string }>;
+  dittoSignedIn?: () => Promise<boolean>;
+  now?: () => Date;
+}
+
+export interface InventoryOptions {
+  projects?: string[];
+  source?: "cli" | "desktop";
+}
+
+export function whichSync(command: string, env: NodeJS.ProcessEnv = process.env): string | undefined {
+  const dirs = (env.PATH ?? env.Path ?? "").split(path.delimiter).filter(Boolean);
+  const exts = process.platform === "win32" ? (env.PATHEXT ?? ".EXE;.CMD;.BAT").split(";") : [""];
+  for (const dir of dirs) {
+    for (const ext of exts) {
+      const candidate = path.join(dir, command + ext.toLowerCase());
+      try {
+        if (statSync(candidate).isFile()) return candidate;
+      } catch {
+        // not here
+      }
+    }
+  }
+  return undefined;
+}
+
+function claudeAuthStatus(command: string, env: NodeJS.ProcessEnv): Promise<boolean | undefined> {
+  return new Promise((resolve) => {
+    try {
+      execFile(command, ["auth", "status"], { env, encoding: "utf8", timeout: 5000, windowsHide: true }, (err, stdout) => {
+        try {
+          const parsed = JSON.parse(stdout) as { loggedIn?: unknown };
+          return resolve(typeof parsed.loggedIn === "boolean" ? parsed.loggedIn : undefined);
+        } catch {
+          return resolve(err ? undefined : undefined);
+        }
+      });
+    } catch {
+      resolve(undefined);
+    }
+  });
+}
+
+/** Sign-in state from the files each CLI keeps; null when it cannot tell. */
+function fileSignIn(id: HarnessName, env: NodeJS.ProcessEnv, home: string): boolean | null {
+  const xdgData = env.XDG_DATA_HOME || path.join(home, ".local", "share");
+  const files: Partial<Record<HarnessName, string[]>> = {
+    codex: [path.join(env.CODEX_HOME || path.join(home, ".codex"), "auth.json")],
+    grok: [path.join(env.GROK_HOME || path.join(home, ".grok"), "auth.json")],
+    opencode: [path.join(xdgData, "opencode", "auth.json")],
+    pi: [path.join(env.PI_CODING_AGENT_DIR || path.join(home, ".pi", "agent"), "auth.json")],
+  };
+  const candidates = files[id];
+  if (!candidates) return null;
+  return candidates.some((file) => existsSync(file)) ? true : false;
+}
+
+function project(dir: string): HostInventory["projects"][number] | undefined {
+  try {
+    const resolved = realpathSync(dir);
+    if (!statSync(resolved).isDirectory()) return undefined;
+    return { name: path.basename(resolved), path: resolved, git: existsSync(path.join(resolved, ".git")) };
+  } catch {
+    return undefined;
+  }
+}
+
+/** Projects by unique name: a second folder with the same name gets its parent prefixed. */
+export function inventoryProjects(dirs: string[]): HostInventory["projects"] {
+  const out: HostInventory["projects"] = [];
+  for (const dir of dirs) {
+    const p = project(dir);
+    if (!p || out.some((existing) => existing.path === p.path)) continue;
+    if (out.some((existing) => existing.name === p.name)) p.name = `${path.basename(path.dirname(p.path))}/${p.name}`;
+    out.push(p);
+  }
+  return out;
+}
+
+export async function collectInventory(options: InventoryOptions = {}, deps: InventoryDeps = {}): Promise<HostInventory> {
+  const env = deps.env ?? process.env;
+  const home = deps.home ?? os.homedir();
+  const which = deps.which ?? whichSync;
+  const version = deps.version ?? ((command, e) => readHarnessVersion(command, e));
+  const claudeSignedIn = deps.claudeSignedIn ?? claudeAuthStatus;
+
+  const [profile, signedIn, proxy] = await Promise.all([
+    (deps.profile ?? (async () => {
+      const selected = await selectedProfile();
+      return {
+        name: selected.name,
+        inference: selected.profile.inference ?? "cliproxy",
+        endpoint: selected.profile.endpoint?.trim() || undefined,
+      };
+    }))().catch(() => undefined),
+    (deps.dittoSignedIn ?? (async () => Boolean((await resolveApiKey()).key)))().catch(() => false),
+    (deps.cliproxy ?? (() => resolveCliProxy(true, env)))().then(
+      (p) => ({ ok: true as const, models: p.models }),
+      (err: unknown) => ({ ok: false as const, detail: err instanceof Error ? err.message : String(err) }),
+    ),
+  ]);
+
+  const harnesses = await Promise.all(
+    INVENTORY_HARNESSES.map(async (id): Promise<HarnessInventory> => {
+      const binary = which(BINARIES[id], env);
+      const installed = Boolean(binary);
+      const [ver, signIn] = installed
+        ? await Promise.all([
+            version(binary as string, env),
+            id === "claude-code" ? claudeSignedIn(binary as string, env) : Promise.resolve(undefined),
+          ])
+        : [undefined, undefined];
+      const signedIn = !installed ? false : id === "claude-code" ? (signIn ?? null) : fileSignIn(id, env, home);
+      // Router and CLIProxy supply the model calls themselves; only the
+      // harness's own sign-in route needs the harness to be signed in.
+      const routes = supportedRoutes(id).filter((route) =>
+        route === "cliproxy" ? proxy.ok : route === "native" ? signedIn !== false : true,
+      );
+      const models: Partial<Record<InferenceRoute, string[]>> = {};
+      const pattern = CLIPROXY_MODELS[id];
+      if (proxy.ok && pattern && routes.includes("cliproxy")) models.cliproxy = proxy.models.filter((m) => pattern.test(m)).slice(0, 100);
+      if (NATIVE_MODELS[id] && routes.includes("native")) models.native = NATIVE_MODELS[id];
+      const startable = installed && STARTABLE_HARNESSES.includes(id) && routes.length > 0;
+      return {
+        id,
+        name: LABELS[id],
+        installed,
+        ...(ver ? { version: ver } : {}),
+        signedIn,
+        startable,
+        inference: routes,
+        models,
+        ...(installed ? {} : { detail: `${BINARIES[id]} is not on PATH` }),
+        ...(installed && !STARTABLE_HARNESSES.includes(id) ? { detail: "heyditto cannot start it headless yet" } : {}),
+      };
+    }),
+  );
+  // Router routes need a Ditto sign-in, whatever the harness.
+  if (!signedIn) for (const h of harnesses) h.inference = h.inference.filter((route) => route !== "router");
+  for (const h of harnesses) h.startable = h.startable && h.inference.length > 0;
+
+  return {
+    version: 1,
+    collectedAt: (deps.now ?? (() => new Date()))().toISOString(),
+    heyditto: { version: packageVersion, source: options.source ?? (env.DITTO_HEYDITTO_SOURCE === "desktop" ? "desktop" : "cli") },
+    profile: profile?.name ?? null,
+    defaultInference: profile?.inference ?? "cliproxy",
+    router: { available: signedIn, ...(profile?.endpoint ? { endpoint: profile.endpoint } : {}) },
+    cliproxy: proxy.ok
+      ? { state: "ready", available: true, models: proxy.models.slice(0, 200) }
+      : { state: "unavailable", available: false, models: [], detail: proxy.detail },
+    projects: inventoryProjects(options.projects ?? []),
+    harnesses,
+  };
+}
+
+/** Plain-text table for `heyditto harnesses`. */
+export function formatInventory(inventory: HostInventory): string {
+  const lines = [
+    `heyditto ${inventory.heyditto.version} · profile ${inventory.profile ?? "(none)"} · default route ${inventory.defaultInference}`,
+    `Ditto Router: ${inventory.router.available ? `signed in${inventory.router.endpoint ? ` (${inventory.router.endpoint})` : ""}` : "not signed in (heyditto login)"}`,
+    `CLIProxy: ${inventory.cliproxy.available ? `ready, ${inventory.cliproxy.models.length} models` : `unavailable${inventory.cliproxy.detail ? ` (${inventory.cliproxy.detail})` : ""}`}`,
+    "",
+  ];
+  const width = Math.max(...inventory.harnesses.map((h) => h.name.length));
+  for (const h of inventory.harnesses) {
+    const state = !h.installed ? "not installed" : h.signedIn === false ? "not signed in" : h.signedIn === null ? "installed" : "signed in";
+    const routes = h.inference.length ? h.inference.join(", ") : "—";
+    lines.push(`${h.name.padEnd(width)}  ${state.padEnd(13)}  ${h.version ? `v${h.version}`.padEnd(12) : "".padEnd(12)}  routes: ${routes}${h.startable ? "" : h.installed ? "  (not remotely startable)" : ""}`);
+  }
+  if (inventory.projects.length) {
+    lines.push("", "Projects:");
+    for (const p of inventory.projects) lines.push(`  ${p.name}  ${p.path}${p.git ? "" : "  (not a git repository)"}`);
+  }
+  return lines.join("\n");
+}

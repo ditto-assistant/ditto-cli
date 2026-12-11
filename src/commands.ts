@@ -1549,6 +1549,8 @@ export function registerHarnessCommands(program: Command, addExamples: (c: Comma
       .option("--dry-run", "print the command, args and env (key masked) without minting a key")
       .option("--no-remote-control", "do not announce this session to the Ditto app (no prompts from your phone)")
       .option("--headless", "no terminal UI: run each prompt sent from the Ditto app as one turn until Ctrl+C")
+      // Set by `heyditto host` / Ditto Desktop for a cloud session.start (v1.2).
+      .addOption(new Option("--remote-start-id <uuid>", "the cloud start request this session answers").hideHelp())
       // Our own flags are recognised wherever they appear; anything else
       // (unknown flags, prompt words) is forwarded to the harness in order.
       // passThroughOptions() would stop at the first unknown arg and silently

@@ -55,6 +55,8 @@ import {
 import { defaultWorktreeName, ensureWorktree } from "./worktree.js";
 import { DEFAULT_T3_INSTANCE } from "../t3/instance.js";
 import { RemoteSession } from "../remote/controller.js";
+import type { RemoteAnnounceExtras } from "../remote/protocol.js";
+import { inferenceRoute } from "../remote/start.js";
 import { startHeadlessTurn } from "../remote/headless.js";
 import { type HookServer, claudeHookSettings, codexNotifyOverride, hookScriptPath, startHookServer, withHookArgs } from "../remote/hooks.js";
 import { type PtySession, loadPty, spawnInPty } from "../remote/pty.js";
@@ -121,6 +123,12 @@ export interface LaunchOptions {
    */
   autoModeClassifier?: string;
   remoteTransport?: "cli" | "channels";
+  /**
+   * The cloud `session.start` request that asked for this session (host
+   * protocol v1.2). Announced with the session so the backend can link the
+   * two and deliver the first prompt. Set by `heyditto host` / Ditto Desktop.
+   */
+  remoteStartId?: string;
 }
 
 /**
@@ -624,6 +632,10 @@ export async function launchHarness(harness: Harness, rawArgs: string[], options
     throw new Error("The saved CLIProxy URL is empty; pass --cliproxy to auto-detect or --no-cliproxy to change inference mode");
   }
   if (options.cliproxy && options.mcpOnly) throw new Error("choose either --cliproxy or --mcp-only");
+  if (options.remoteStartId !== undefined) {
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(options.remoteStartId.trim())) throw new Error("--remote-start-id must be a UUID");
+    if (remoteMode(options) === "off") throw new Error("--remote-start-id needs remote control (it links a cloud start request to this session)");
+  }
   if (options.cliproxy && harness === "grok") throw new Error("--cliproxy is supported for claude and codex");
   if (options.cliproxy && options.budget !== undefined) throw new Error("--budget cannot cap CLIProxy subscription inference; configure limits in your local proxy instead");
   // The flag is explicit, so it fails where it cannot apply; the environment
@@ -980,6 +992,7 @@ export async function launchHarness(harness: Harness, rawArgs: string[], options
         if (typeof result.titleUpdated !== "boolean") throw new Error("Backend did not acknowledge native title synchronization");
       } });
     }
+    const announce = remoteAnnounceExtras(harness, options, Boolean(proxy), model);
     if (options.remoteTransport === "channels") {
       const { withChannelServer } = await import("../remote/channels-plan.js");
       const channelPlan = withChannelServer(plan, sessionId, cwd);
@@ -990,6 +1003,7 @@ export async function launchHarness(harness: Harness, rawArgs: string[], options
         cwd,
         sessionId,
         harnessSessionId,
+        announce,
         baseUrl: proxy?.baseUrl ?? catalog.baseUrl,
         apiKey: proxy?.apiKey ?? key.key ?? "",
         mcpApiKey: key.key ?? "",
@@ -1005,7 +1019,7 @@ export async function launchHarness(harness: Harness, rawArgs: string[], options
         claudeStarted: harness === "claude" && !resumeLast ? Boolean(transcript) : undefined,
       });
     } else if (remote === "tui") {
-      exitCode = await runInTerminalWithRemote(harness, plan, { cwd, sessionId, harnessSessionId, record: nextRecord });
+      exitCode = await runInTerminalWithRemote(harness, plan, { cwd, sessionId, harnessSessionId, record: nextRecord, announce });
     } else {
       exitCode = await runInTerminal(plan, cwd);
     }
@@ -1062,6 +1076,16 @@ type RemoteMode = "off" | "tui" | "headless";
  * One-shot `-p` runs are scripts, not sessions to type into, so they never
  * connect (unless `--headless` asked for a long-lived headless session).
  */
+/** What a session announces about how it was started and what it runs on. */
+export function remoteAnnounceExtras(harness: Harness, options: Pick<LaunchOptions, "remoteStartId" | "mcpOnly">, cliproxy: boolean, model: string | undefined): RemoteAnnounceExtras {
+  const startRequestId = options.remoteStartId?.trim();
+  return {
+    ...(startRequestId ? { startRequestId } : {}),
+    ...(model ? { model } : {}),
+    inference: inferenceRoute(harness, { cliproxy, mcpOnly: options.mcpOnly }),
+  };
+}
+
 function remoteMode(options: LaunchOptions): RemoteMode {
   if (options.headless) return "headless";
   if (options.remoteControl === false) return "off";
@@ -1099,6 +1123,8 @@ interface RemoteRunContext {
   sessionId: string;
   harnessSessionId?: string;
   record: SessionRecord;
+  /** Extra session.announce fields (v1.2): start request, model, route. */
+  announce?: RemoteAnnounceExtras;
 }
 
 /**
@@ -1136,6 +1162,7 @@ async function runInTerminalWithRemote(harness: Harness, plan: HarnessPlan, ctx:
       baseUrl,
       apiKey,
       log,
+      announce: ctx.announce,
       checkpoint: (root) => checkpointPush(root, harness, ctx.harnessSessionId),
     },
     hooks,
@@ -1224,6 +1251,7 @@ async function runHeadless(harness: Harness, ctx: HeadlessRunContext): Promise<n
       baseUrl: apiBaseURL(),
       apiKey: dittoKey,
       log,
+      announce: ctx.announce,
       checkpoint: (root) => checkpointPush(root, harness, ctx.harnessSessionId),
     },
     hooks,

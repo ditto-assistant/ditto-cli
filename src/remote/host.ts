@@ -6,12 +6,15 @@ import {
   HOST_WS_PATH,
   type HostCapabilities,
   type HostFrame,
+  type HostInventory,
   type PromptAnswerFrame,
   type ServerFrame,
   type SessionAnnounceFrame,
   type SessionCommandsFrame,
   type SessionHandedOffFrame,
   type SessionRestoreFrame,
+  type SessionStartFrame,
+  type SessionStartResultFrame,
   type SessionStatus,
   type TurnFinishedFrame,
   type TurnDeliverFrame,
@@ -36,6 +39,14 @@ export interface HostHandlers {
   onPromptAnswer?: (answer: PromptAnswerFrame) => void;
   onRestore?: (request: SessionRestoreFrame) => void;
   onHandedOff?: (notice: SessionHandedOffFrame) => void;
+  /** v1.2: only hosts that advertise `capabilities.sessionStart` get these. */
+  onSessionStart?: (request: SessionStartFrame) => void;
+}
+
+/** A UUID host id from DITTO_HOST_ID: Ditto Desktop runs sessions as its own machine. */
+export function hostIdOverride(env: NodeJS.ProcessEnv = process.env): string | undefined {
+  const value = env.DITTO_HOST_ID?.trim();
+  return value && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value) ? value.toLowerCase() : undefined;
 }
 
 export interface HostClientOptions {
@@ -44,6 +55,8 @@ export interface HostClientOptions {
   capabilities: HostCapabilities;
   handlers: HostHandlers;
   name?: string;
+  /** Default "cli". */
+  kind?: "cli" | "desktop";
   /** Called for status lines; defaults to silence. */
   log?: (line: string) => void;
   /**
@@ -73,6 +86,7 @@ function wsUrl(baseUrl: string): string {
 export class HostClient {
   readonly options: HostClientOptions;
   hostId?: string;
+  private pinnedHostId?: string;
   private socket?: WebSocket;
   private connected = false;
   private closing = false;
@@ -102,7 +116,10 @@ export class HostClient {
 
   /** Starts connecting; resolves after the first `welcome` or after `timeoutMs` (still retrying in the background). */
   async start(timeoutMs = 4000): Promise<boolean> {
-    this.hostId = (await readStoredAuth())?.hostId;
+    // A session Ditto Desktop starts belongs to Desktop's machine identity,
+    // not to whatever host id this CLI install stored for itself.
+    this.pinnedHostId = hostIdOverride();
+    this.hostId = this.pinnedHostId ?? (await readStoredAuth())?.hostId;
     void this.connectLoop();
     return new Promise<boolean>((resolve) => {
       const timer = setTimeout(() => resolve(false), timeoutMs);
@@ -152,7 +169,7 @@ export class HostClient {
       socket.addEventListener("open", () => {
         this.send({
           type: "hello",
-          kind: "cli",
+          kind: this.options.kind ?? "cli",
           name: this.options.name ?? os.hostname(),
           platform: `${process.platform}-${process.arch}`,
           version: packageVersion,
@@ -219,7 +236,7 @@ export class HostClient {
     this.missedPongs = 0;
     if (frame.hostId && frame.hostId !== this.hostId) {
       this.hostId = frame.hostId;
-      void updateStoredAuth({ hostId: frame.hostId }).catch(() => undefined);
+      if (!this.pinnedHostId) void updateStoredAuth({ hostId: frame.hostId }).catch(() => undefined);
     }
     this.startHeartbeat(frame.heartbeatSeconds || this.options.heartbeatSeconds || 30);
     for (const session of this.sessions.values()) {
@@ -272,6 +289,15 @@ export class HostClient {
       case "session.handed_off":
         this.options.handlers.onHandedOff?.(frame);
         return;
+      case "session.start": {
+        const handler = this.options.handlers.onSessionStart;
+        if (!handler || !this.options.capabilities.sessionStart) {
+          this.sessionStartResult({ requestId: frame.requestId, ok: false, error: { code: "disabled", message: "This connection does not start sessions." } });
+          return;
+        }
+        handler(frame);
+        return;
+      }
       default:
         return;
     }
@@ -310,6 +336,17 @@ export class HostClient {
     if (!socket || socket.readyState !== WebSocket.OPEN) return false;
     socket.send(JSON.stringify(frame));
     return true;
+  }
+
+  /** v1.2: replaces the inventory sent with hello and pushes it now. */
+  inventory(inventory: HostInventory): void {
+    this.options.capabilities.inventory = inventory;
+    this.send({ type: "host.inventory", inventory });
+  }
+
+  /** v1.2: answers a session.start. */
+  sessionStartResult(result: Omit<SessionStartResultFrame, "type">): void {
+    this.send({ type: "session.start.result", ...result });
   }
 
   announce(session: Omit<SessionAnnounceFrame, "type">): void {
