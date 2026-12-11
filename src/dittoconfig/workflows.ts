@@ -277,8 +277,8 @@ function checkEdges(decl: WorkflowDecl, fail: Fail): void {
 function checkDecisionGuard(step: WorkflowStepDecl, g: WorkflowConditionDecl, at: string, fail: Fail): void {
   const [root, ...path] = g.key.trim().split(".");
   if (root !== step.key) fail(`${at}.key`, `a branch of decision ${step.key} must read its answer: ${step.key} or ${step.key}.<field>`);
-  // The whole answer can be tested (exists, truthy), but never equals a value.
-  if (path.length === 0 && (g.op === "equals" || g.op === "not_equals")) fail(`${at}.key`, `a guard that compares a value must read a field: ${step.key}.<field>`);
+  // The whole answer can only be tested without a value (exists, truthy).
+  if (path.length === 0 && !OPS_WITHOUT_VALUE.has(g.op)) fail(`${at}.key`, `a guard that compares a value must read a field: ${step.key}.<field>`);
   let field: Table = step.output_schema as Table;
   for (const seg of path) {
     const props = field.properties;

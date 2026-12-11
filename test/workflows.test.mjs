@@ -1060,6 +1060,7 @@ const decisionInvalid = [
   ["condition without a value", (w) => w.replace('op = "equals", value = true }', 'op = "equals" }'), /steps\[file\]\.condition\.value: required for op = "equals"/],
   ["event and cron", (w) => w.replace("event = true", 'event = true\ncron = "0 * * * *"'), /schedule: event = true takes no cron or timezone/],
   ["value compared with the whole decision", (w) => w.replace('{ key = "triage.category", op = "equals", value = "spam" }', '{ key = "triage", op = "equals", value = "spam" }'), /edges\[1\]\.guard\.key: a guard that compares a value must read a field: triage\.<field>/],
+  ["contains on the whole decision", (w) => w.replace('{ key = "triage.category", op = "equals", value = "spam" }', '{ key = "triage", op = "contains", value = "spam" }'), /edges\[1\]\.guard\.key: a guard that compares a value must read a field/],
   ["token in a guard value", (w) => w.replace('value = "spam" }', 'value = "ghp_abcdefghijklmnopqrstuvwxyz0123456789" }'), /edges\[1\]\.guard\.value: contains what looks like a credential/],
   ["token in a condition value", (w) => w.replace('op = "equals", value = true }', 'op = "contains", value = "sk-ant-abcdefghijklmnopqrstuvwxyz" }'), /steps\[file\]\.condition\.value: contains what looks like a credential/],
 ];
