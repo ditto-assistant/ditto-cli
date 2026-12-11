@@ -92,10 +92,18 @@ export function registerHostCommands(
       // Idempotent across runs: a retried frame gets the first result back.
       // pid is for the local caller (Ditto Desktop's Stop); hosts strip it
       // before forwarding the result to the backend.
-      printResult(startOnce(requestId, path.join(configDir(), "host-sessions", "requests"), REQUEST_RETENTION_MS, () => {
-        const { result, pid } = startSession(frame, inventory);
-        return { ...result, ...(pid ? { pid } : {}) };
-      }));
+      let started: StoredStart | undefined;
+      try {
+        printResult(startOnce(requestId, path.join(configDir(), "host-sessions", "requests"), REQUEST_RETENTION_MS, () => {
+          const { result, pid } = startSession(frame, inventory);
+          started = { ...result, ...(pid ? { pid } : {}) };
+          return started;
+        }));
+      } catch (err) {
+        // The request record could not be used; still answer, with the real
+        // result when the session already started.
+        printResult(started ?? { requestId, ok: false, error: { code: "launch_failed", message: `could not record the start request: ${err instanceof Error ? err.message : String(err)}` } });
+      }
     });
   addExamples(host, `  heyditto host --project ~/code/app --project ~/code/api
   heyditto harnesses --json --project ~/code/app      what Ditto sees from this host`);

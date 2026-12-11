@@ -145,6 +145,11 @@ export async function runHostDaemon(options: HostDaemonOptions): Promise<void> {
           // An asynchronous spawn failure must not take the daemon down.
           child.once("error", (err) => {
             release();
+            // The cached success was premature: a retry must see the failure.
+            results.set(frame.requestId, {
+              result: { requestId: frame.requestId, ok: false, error: { code: "launch_failed", message: err.message } },
+              at: Date.now(),
+            });
             options.log(`session ${result.sessionId} failed to start: ${err.message}`);
           });
         }

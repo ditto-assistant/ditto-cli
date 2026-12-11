@@ -250,3 +250,26 @@ test("a retried start request returns the first result instead of launching agai
   const thrown = startOnce("22222222-2222-4333-8444-555555555555", dir, 60_000, () => { throw new Error("boom"); });
   assert.deepEqual(thrown.error, { code: "launch_failed", message: "boom" });
 });
+
+test("a start claim left by a crashed run is taken over instead of answering busy", (t) => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "heyditto-start-claim-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  let launches = 0;
+  const run = () => ({ requestId: REQUEST, ok: true, sessionId: SESSION, pid: ++launches });
+  const file = path.join(dir, `${REQUEST}.json`);
+
+  writeFileSync(file, JSON.stringify({ claim: { pid: 999999, at: Date.now() } }));
+  assert.equal(startOnce(REQUEST, dir, 60_000, run, { alive: () => true }).error.code, "busy", "a live claimer is still starting it");
+  assert.equal(launches, 0);
+  assert.equal(startOnce(REQUEST, dir, 60_000, run, { alive: () => false }).ok, true, "a dead claimer's request is started");
+  assert.equal(launches, 1);
+  assert.equal(startOnce(REQUEST, dir, 60_000, run, { alive: () => false }).pid, 1, "then its result is remembered");
+
+  const other = "33333333-2222-4333-8444-555555555555";
+  const empty = path.join(dir, `${other}.json`);
+  writeFileSync(empty, "");
+  const stale = new Date(Date.now() - 30_000);
+  utimesSync(empty, stale, stale);
+  assert.equal(startOnce(other, dir, 60_000, run).ok, true, "an empty claim from a crash between create and write is recovered");
+  assert.equal(launches, 2);
+});
