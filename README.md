@@ -109,7 +109,11 @@ heyditto profile ...                           # named endpoint profiles
 heyditto session new|list|use|current|end      # explicit MCP session bookkeeping
 heyditto sessions [--json --all] | rm <id>
 heyditto agents [--space <alias>] | threads | send <msg> | message <id> | archive|restore <id...>
+heyditto harnesses [--json] [--project <dir>]  # harnesses, sign-ins, inference routes and models on this machine
+heyditto host --project <dir> [--project …]    # let Ditto start coding sessions here (until Ctrl+C)
 ```
+
+Cloud agents and workflows can list your machines, see what each can run (`heyditto harnesses --json`), and start a session on one with a chosen harness, model and inference route: Ditto Router (credits), a local CLIProxy, or the harness's own sign-in. Run `heyditto host` on a machine to allow that; Ditto Desktop does the same with its bundled heyditto when you turn it on. See [docs/remote-session-start.md](docs/remote-session-start.md).
 
 Repositories can commit `.ditto/config.toml`, `.ditto/endpoints/<name>.toml` (schema in `src/dittoconfig/schema.json`) and `.ditto/workflows/<slug>.toml` (see [Workflows](#workflows-workflows-and-dittoworkflows)) to pin default Router endpoints, prompt files, `[review]` defaults, and `claude_hooks`. See [docs/t3-code.md](docs/t3-code.md), [docs/claude-hooks.md](docs/claude-hooks.md), [docs/claude-channel-approval.md](docs/claude-channel-approval.md), and [docs/claude-remote-input.md](docs/claude-remote-input.md).
 
@@ -341,6 +345,7 @@ account mode even when `DITTO_PROFILE` is set.
 - `DITTO_API_KEY`: static `ditto_mcp_` API key (overrides config file).
 - `DITTO_API_BASE`: API origin (default `https://api.heyditto.ai`).
 - `DITTO_PROFILE`: named endpoint profile override for the current shell (overridden by `--endpoint` or `--personal` on `heyditto tools`).
+- `DITTO_HOST_ID`: Remote Control host id for this process's sessions (set by Ditto Desktop so the sessions it starts belong to its machine).
 - `DITTO_CONFIG_DIR`: config and `updates/` directory (default `~/.config/heyditto/cli`).
 - `DITTO_CLI_AUTO_UPDATE=0` / `DISABLE_AUTOUPDATER=1`: disable background update checks.
 - `DITTO_CLI_PINNED=1`: bypass cached self-updates and run the installed package.

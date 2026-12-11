@@ -11,6 +11,7 @@ import type {
   CheckpointRequestFrame,
   CommandEntry,
   HarnessName,
+  RemoteAnnounceExtras,
   PromptAnswerFrame,
   PromptRequestFrame,
   SessionMode,
@@ -41,10 +42,12 @@ export interface RemoteSessionContext {
   /** Upper bound for waiting on a missing Claude Stop hook; tests can shorten it. */
   hookCompletionTimeoutMs?: number;
   hostOptions?: Partial<HostClientOptions>;
+  /** v1.2 announce fields: the start request, model and inference route. */
+  announce?: RemoteAnnounceExtras;
 }
 
 export function harnessName(harness: Harness): HarnessName {
-  return harness === "claude" ? "claude-code" : harness === "grok" ? "grok" : "codex";
+  return harness === "claude" ? "claude-code" : harness;
 }
 
 interface PendingPrompt extends Omit<PromptRequestFrame, "type"> {
@@ -155,6 +158,7 @@ export class RemoteSession {
   async start(): Promise<boolean> {
     const ok = await this.host.start();
     this.host.announce({
+      ...this.ctx.announce,
       sessionId: this.ctx.sessionId,
       harness: harnessName(this.ctx.harness),
       cwd: this.ctx.cwd,

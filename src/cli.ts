@@ -52,6 +52,7 @@ import { registerSelfUpdateCommands } from "./self-update.js";
 import { registerRelayCommands } from "./relay/commands.js";
 import { registerMcpConfigCommand } from "./agents/mcp-config.js";
 import { registerT3Commands } from "./t3/setup.js";
+import { registerHostCommands } from "./host-commands.js";
 import { registerToolsCommands } from "./tools-commands.js";
 import { registerMsgCommands } from "./msg-commands.js";
 import { registerGammaCommands, addChatOptions, checkChatOptions } from "./gamma/commands.js";
@@ -1521,6 +1522,7 @@ your own workspace or an app workspace.`,
   registerReviewCommands(program, addExamples, outputOption, orgOption);
   registerComputerCommands(program, addExamples, outputOption);
   registerSelfUpdateCommands(program, outputOption);
+  registerHostCommands(program, addExamples);
   registerConversationCommands(program, addExamples);
   registerHarnessCommands(program, addExamples);
   registerRelayCommands(program);

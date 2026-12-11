@@ -1,0 +1,166 @@
+/**
+ * Starting a session for a cloud `session.start` (host protocol v1.2,
+ * docs/remote-session-start.md). Pure decisions only: which routes a harness
+ * supports, whether a request fits this machine's inventory, and the
+ * `heyditto <harness>` argv that runs it. `heyditto host` and Ditto Desktop
+ * both spawn exactly this argv, so a cloud start behaves like a terminal one.
+ */
+
+import path from "node:path";
+import type { Harness } from "../agents/types.js";
+import type {
+  HarnessName,
+  HostInventory,
+  InferenceRoute,
+  SessionStartError,
+  SessionStartFrame,
+} from "./protocol.js";
+
+/** Harnesses heyditto can run headless today (src/remote/headless.ts). */
+export const STARTABLE_HARNESSES: readonly HarnessName[] = ["claude-code", "codex", "grok"];
+
+/** Inventory ids in display order. */
+export const INVENTORY_HARNESSES: readonly HarnessName[] = ["claude-code", "codex", "grok", "cursor", "opencode", "pi"];
+
+/** The heyditto subcommand for a protocol harness id (pi has none yet). */
+export function launcherHarness(id: HarnessName): Harness | undefined {
+  switch (id) {
+    case "claude-code":
+      return "claude";
+    case "codex":
+    case "grok":
+    case "cursor":
+    case "opencode":
+      return id;
+    default:
+      return undefined;
+  }
+}
+
+/**
+ * Inference routes heyditto supports per harness, matching the launch
+ * flags: Router is the default launch, `--cliproxy` exists for Claude and
+ * Codex, and the harness's own sign-in is `--mcp-only` for Claude and the
+ * only mode for Cursor (Cursor's service runs its inference).
+ */
+export function supportedRoutes(id: HarnessName): InferenceRoute[] {
+  switch (id) {
+    case "claude-code":
+      return ["router", "cliproxy", "native"];
+    case "codex":
+      return ["router", "cliproxy"];
+    case "grok":
+    case "opencode":
+      return ["router"];
+    case "cursor":
+      return ["native"];
+    default:
+      return [];
+  }
+}
+
+/** The route a launch with these options uses. */
+export function inferenceRoute(harness: Harness, options: { cliproxy?: boolean; mcpOnly?: boolean }): InferenceRoute {
+  if (harness === "cursor" || options.mcpOnly) return "native";
+  return options.cliproxy ? "cliproxy" : "router";
+}
+
+export class SessionStartRefusal extends Error {
+  constructor(readonly code: SessionStartError, message: string) {
+    super(message);
+  }
+}
+
+export interface PlannedStart {
+  /** argv after the heyditto entry point. */
+  args: string[];
+  cwd: string;
+  sessionId: string;
+  route: InferenceRoute;
+}
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const SAFE_MODEL = /^[A-Za-z0-9._:/@-]{1,128}$/;
+const SAFE_SLUG = /^[A-Za-z0-9._-]{1,128}$/;
+const SAFE_WORKTREE = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$/;
+
+/** Finds a request's project by name, or by a path inside one of them. */
+export function resolveProject(project: string, inventory: Pick<HostInventory, "projects">): HostInventory["projects"][number] | undefined {
+  const wanted = project.trim();
+  if (!wanted) return undefined;
+  const byName = inventory.projects.filter((p) => p.name === wanted);
+  if (byName.length === 1) return byName[0];
+  if (path.isAbsolute(wanted)) {
+    const resolved = path.resolve(wanted);
+    return inventory.projects.find((p) => {
+      const rel = path.relative(p.path, resolved);
+      return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+    });
+  }
+  return undefined;
+}
+
+/**
+ * Validates a session.start against this machine and returns the launch.
+ * Throws SessionStartRefusal with the contract's error code.
+ */
+export function planSessionStart(frame: SessionStartFrame, inventory: HostInventory, sessionId: string): PlannedStart {
+  if (!UUID.test(frame.requestId ?? "")) throw new SessionStartRefusal("invalid_request", "requestId must be a UUID");
+  const entry = inventory.harnesses.find((h) => h.id === frame.harness);
+  const launcher = launcherHarness(frame.harness);
+  if (!entry) throw new SessionStartRefusal("unknown_harness", `unknown harness ${String(frame.harness)}`);
+  if (!entry.installed) throw new SessionStartRefusal("not_installed", `${entry.name} is not installed on this machine`);
+  if (!launcher || !entry.startable) throw new SessionStartRefusal("not_startable", `${entry.name} cannot be started remotely yet`);
+  const project = resolveProject(String(frame.project ?? ""), inventory);
+  if (!project) throw new SessionStartRefusal("unknown_project", `no project ${JSON.stringify(frame.project)} on this machine`);
+
+  const route = frame.inference ?? inventory.defaultInference;
+  if (!supportedRoutes(frame.harness).includes(route)) {
+    throw new SessionStartRefusal("unsupported_inference", `${entry.name} does not support ${route} inference (supported: ${supportedRoutes(frame.harness).join(", ")})`);
+  }
+  if (route === "cliproxy" && !inventory.cliproxy.available) {
+    throw new SessionStartRefusal("cliproxy_unavailable", inventory.cliproxy.detail || "CLIProxy is not available on this machine");
+  }
+  if (route === "router" && !inventory.router.available) {
+    throw new SessionStartRefusal("router_unavailable", "this machine is not signed in to Ditto Router");
+  }
+  if (route === "native" && entry.signedIn === false) {
+    throw new SessionStartRefusal("not_signed_in", `${entry.name} is not signed in on this machine`);
+  }
+
+  const args: string[] = [launcher, "--headless", "--remote-start-id", frame.requestId.toLowerCase(), "--session", sessionId];
+  if (frame.model !== undefined) {
+    if (!SAFE_MODEL.test(frame.model)) throw new SessionStartRefusal("invalid_request", "model must be a plain model id");
+    args.push("-m", frame.model);
+  }
+  // State the route even when it is the default, so a saved per-session
+  // default (native account, CLIProxy) never silently overrides the request.
+  if (route === "cliproxy") args.push("--cliproxy");
+  else if (route === "native" && launcher === "claude") args.push("--mcp-only");
+  else if (route === "router") {
+    if (launcher === "claude" || launcher === "codex") args.push("--no-cliproxy");
+    if (launcher === "claude") args.push("--no-mcp-only");
+  }
+  // Every route launches against a Ditto endpoint: it bills Router inference
+  // and, on CLIProxy or a native sign-in, still supplies tools and remote
+  // control. Unattended, there is nobody to pick one.
+  if (frame.endpoint !== undefined) {
+    if (!SAFE_SLUG.test(frame.endpoint)) throw new SessionStartRefusal("invalid_request", "endpoint must be an endpoint slug");
+    args.push("--endpoint", frame.endpoint);
+  } else if (!inventory.router.endpoint) {
+    throw new SessionStartRefusal("router_unavailable", "no Ditto endpoint is selected on this machine; pass endpoint, or run `heyditto endpoints use <slug>` there");
+  }
+  if (frame.worktree) {
+    const name = frame.worktree === true ? `ditto-${frame.requestId.slice(0, 8).toLowerCase()}` : String(frame.worktree);
+    if (!SAFE_WORKTREE.test(name) || name.includes("..")) throw new SessionStartRefusal("invalid_request", "worktree must be a simple branch name");
+    if (!project.git) throw new SessionStartRefusal("invalid_request", `${project.name} is not a git repository, so it cannot get a worktree`);
+    args.push("--worktree", name);
+  }
+  if (frame.permissionMode === "acceptEdits") {
+    if (launcher === "cursor" || launcher === "opencode") throw new SessionStartRefusal("invalid_request", `${entry.name} has no accept-edits mode`);
+    args.push("--yellow");
+  } else if (frame.permissionMode === "bypass") {
+    args.push("--yolo");
+  }
+  return { args, cwd: project.path, sessionId, route };
+}

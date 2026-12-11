@@ -1,16 +1,61 @@
 /**
- * Host bridge protocol v1 — the JSON frames a Remote Control host (this CLI,
+ * Host bridge protocol v1.2 — the JSON frames a Remote Control host (this CLI,
  * or ditto-desktop) exchanges with the backend over one WebSocket. Field
  * names are the contract shared with the backend; keep them stable.
  */
 
 export const HOST_WS_PATH = "/api/v5/hosts/ws";
-export const PROTOCOL_VERSION = "1.1";
+export const PROTOCOL_VERSION = "1.2";
 
 export type HostKind = "cli" | "desktop";
 export type SessionMode = "tui" | "headless";
 export type SessionStatus = "idle" | "running";
-export type HarnessName = "claude-code" | "codex" | "grok" | "pi";
+export type HarnessName = "claude-code" | "codex" | "grok" | "cursor" | "opencode" | "pi";
+
+/**
+ * How a session's model calls are paid for (v1.2): Ditto Router endpoint
+ * (Ditto credits), a local CLIProxy, or the harness's own sign-in with Ditto
+ * supplying only tools. See docs/remote-session-start.md.
+ */
+export type InferenceRoute = "router" | "cliproxy" | "native";
+
+/** What a machine can run, from `heyditto harnesses --json` (v1.2). */
+export interface HostInventory {
+  version: 1;
+  collectedAt: string;
+  heyditto: { version: string; source: "cli" | "desktop" };
+  /** Active heyditto profile, or null when none is selected. */
+  profile: string | null;
+  /** The route a session gets when a start request names none. */
+  defaultInference: "router" | "cliproxy";
+  router: { available: boolean; endpoint?: string };
+  cliproxy: { state: string; available: boolean; models: string[]; detail?: string };
+  projects: Array<{ name: string; path: string; git: boolean }>;
+  harnesses: HarnessInventory[];
+}
+
+export interface HarnessInventory {
+  id: HarnessName;
+  name: string;
+  installed: boolean;
+  version?: string;
+  /** null when sign-in cannot be determined without side effects. */
+  signedIn: boolean | null;
+  /** heyditto can start it headless for a cloud request on this machine. */
+  startable: boolean;
+  /** Routes heyditto supports for this harness here, now. */
+  inference: InferenceRoute[];
+  /** Known model ids per route; partial, any id may still be requested. */
+  models: Partial<Record<InferenceRoute, string[]>>;
+  detail?: string;
+}
+
+/** Fields a v1.2 session.announce adds about how it was started. */
+export interface RemoteAnnounceExtras {
+  startRequestId?: string;
+  model?: string;
+  inference?: InferenceRoute;
+}
 export type PromptDeliveryMode = "queue" | "steer";
 
 export interface PromptDeliveryCapabilities {
@@ -31,6 +76,10 @@ export interface HostCapabilities {
   headless: boolean;
   teleport: boolean;
   promptDelivery?: PromptDeliveryCapabilities;
+  /** v1.2: this long-lived connection accepts `session.start` (opted in). */
+  sessionStart?: boolean;
+  /** v1.2: what this machine can run. */
+  inventory?: HostInventory;
 }
 
 export interface HelloFrame {
@@ -51,7 +100,7 @@ export interface WelcomeFrame {
   serverTime: string;
 }
 
-export interface SessionAnnounceFrame {
+export interface SessionAnnounceFrame extends RemoteAnnounceExtras {
   type: "session.announce";
   sessionId: string;
   harness: HarnessName;
@@ -228,6 +277,54 @@ export interface PongFrame {
   t?: number;
 }
 
+/** v1.2: the machine's inventory changed. */
+export interface HostInventoryFrame {
+  type: "host.inventory";
+  inventory: HostInventory;
+}
+
+/** v1.2: the cloud asks this machine to start a session. */
+export interface SessionStartFrame {
+  type: "session.start";
+  requestId: string;
+  harness: HarnessName;
+  /** A project name (or path) from the inventory. */
+  project: string;
+  model?: string;
+  /** Omitted: the machine's profile default (inventory.defaultInference). */
+  inference?: InferenceRoute;
+  /** router only: endpoint slug (default: the profile's). */
+  endpoint?: string;
+  /** Run in <repo>/.worktrees/<name> on its own branch; true: a generated name. */
+  worktree?: string | boolean;
+  permissionMode?: "default" | "acceptEdits" | "bypass";
+  /** Display title for the session's thread; the backend applies it, heyditto ignores it. */
+  title?: string;
+}
+
+export type SessionStartError =
+  | "disabled"
+  | "invalid_request"
+  | "not_startable"
+  | "unknown_project"
+  | "unknown_harness"
+  | "not_installed"
+  | "not_signed_in"
+  | "unsupported_inference"
+  | "cliproxy_unavailable"
+  | "router_unavailable"
+  | "busy"
+  | "launch_failed";
+
+/** v1.2: the answer to a session.start. */
+export interface SessionStartResultFrame {
+  type: "session.start.result";
+  requestId: string;
+  ok: boolean;
+  sessionId?: string;
+  error?: { code: SessionStartError; message: string };
+}
+
 /** Frames the host sends. */
 export type HostFrame =
   | HelloFrame
@@ -243,6 +340,8 @@ export type HostFrame =
   | CheckpointFailedFrame
   | SessionRestoreDoneFrame
   | SessionRestoreFailedFrame
+  | HostInventoryFrame
+  | SessionStartResultFrame
   | PingFrame
   | PongFrame;
 
@@ -255,6 +354,7 @@ export type ServerFrame =
   | PromptAnswerFrame
   | SessionRestoreFrame
   | SessionHandedOffFrame
+  | SessionStartFrame
   | PingFrame
   | PongFrame;
 
