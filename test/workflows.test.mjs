@@ -200,7 +200,7 @@ const invalid = [
   ["goal_file escapes with ..", DIGEST_WORKFLOW.replace('goal = "Summarise the week."', 'goal_file = "../outside.md"'), /goal_file: must stay inside \.ditto\//],
   ["auto_approve not in allowed", DIGEST_WORKFLOW.replace('goal = "Summarise the week."', 'goal = "x"\nallowed_tools = ["a"]\nauto_approve_tools = ["a", "b"]'), /auto_approve_tools: must be a subset of allowed_tools; not allowed: b/],
   ["schedule without cron", `name = "x"\n[schedule]\ntimezone = "UTC"\n${ONE_STEP}`, /schedule\.cron: required/],
-  ["bad kind", DIGEST_WORKFLOW.replace('goal = "Summarise the week."', 'goal = "x"\nkind = "llm"'), /kind: must be agentic or script/],
+  ["bad kind", DIGEST_WORKFLOW.replace('goal = "Summarise the week."', 'goal = "x"\nkind = "llm"'), /kind: must be agentic, script or decision/],
   ["script step without script", DIGEST_WORKFLOW.replace('goal = "Summarise the week."', 'kind = "script"'), /script: required/],
   ["no steps", `name = "x"\n`, /steps: at least one/],
   ["token in goal", DIGEST_WORKFLOW.replace("Summarise the week.", "use ghp_abcdefghijklmnopqrstuvwxyz0123456789 to push"), /steps\[write\]\.goal: contains what looks like a credential/],
@@ -936,4 +936,160 @@ test("a .ts first step runs without a context binding", async () => {
   assert.ok("script" in res, JSON.stringify(res));
   const fn = new Function("tools", "mcp", "console", res.script);
   assert.deepEqual(fn({ feedback_triage_pending: (a) => ({ count: a.limit }) }, undefined, console), { count: 3 });
+});
+
+// ---------------------------------------------------------------------------
+// Decision steps (DITTO-3804)
+
+const DECISION_WORKFLOW = `name = "Report triage"
+
+[schedule]
+event = true
+
+[[steps]]
+key = "fetch"
+name = "Fetch the newest report"
+kind = "script"
+script = "return tools.list_reports({ limit: 1 })"
+
+[[steps]]
+key = "triage"
+name = "Worth acting on?"
+kind = "decision"
+goal = "Is this report worth acting on, and what kind is it?"
+[steps.output_schema]
+type = "object"
+required = ["worth_acting", "category"]
+properties.worth_acting = { type = "boolean" }
+properties.category = { type = "string", enum = ["spam", "actionable", "other"] }
+
+[[steps]]
+key = "close"
+name = "Close as spam"
+goal = "Close the report as spam."
+allowed_tools = ["close_report"]
+
+[[steps]]
+key = "file"
+name = "File an issue"
+goal = "File an issue for the report."
+allowed_tools = ["create_issue"]
+auto_approve_tools = ["create_issue"]
+condition = { key = "triage.worth_acting", op = "equals", value = true }
+
+[[edges]]
+from = "fetch"
+to = "triage"
+
+[[edges]]
+from = "triage"
+to = "close"
+kind = "branch"
+guard = { key = "triage.category", op = "equals", value = "spam" }
+
+[[edges]]
+from = "triage"
+to = "file"
+kind = "branch"
+guard = { key = "triage.worth_acting", op = "truthy" }
+`;
+
+test("a decision workflow is sent with its answer schema, conditions, edges and event trigger", async () => {
+  const { r, calls } = await planArgs({ ".ditto/workflows/report-triage.toml": DECISION_WORKFLOW });
+  assert.equal(r.status, 0, r.stderr);
+  const a = calls[0].arguments;
+  assert.deepEqual(a.schedule, { event: true });
+  assert.deepEqual(a.steps[1], {
+    key: "triage", name: "Worth acting on?", kind: "decision", goal: "Is this report worth acting on, and what kind is it?",
+    output_schema: {
+      type: "object", required: ["worth_acting", "category"],
+      properties: { worth_acting: { type: "boolean" }, category: { type: "string", enum: ["spam", "actionable", "other"] } },
+    },
+  });
+  assert.deepEqual(a.steps[3].condition, { key: "triage.worth_acting", op: "equals", value: true });
+  assert.deepEqual(a.edges, [
+    { from: "fetch", to: "triage", kind: "seq" },
+    { from: "triage", to: "close", kind: "branch", guard: { key: "triage.category", op: "equals", value: "spam" } },
+    { from: "triage", to: "file", kind: "branch", guard: { key: "triage.worth_acting", op: "truthy" } },
+  ]);
+  assert.deepEqual(a.allow_unattended_tools, ["create_issue"]);
+});
+
+test("a decision's allowed_tools = [\"none\"] is accepted and sends no tools; repo show names an event schedule", async () => {
+  const body = DECISION_WORKFLOW.replace('goal = "Is this report worth acting on, and what kind is it?"', 'goal = "Is this report worth acting on, and what kind is it?"\nallowed_tools = ["none"]');
+  const { r, calls, dir } = await planArgs({ ".ditto/workflows/report-triage.toml": body });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal("allowed_tools" in calls[0].arguments.steps[1], false);
+  const stub = await startStub();
+  try {
+    const show = await run(["repo", "show"], stub.base, dir);
+    assert.equal(show.status, 0, show.stderr);
+    assert.match(show.stdout, /workflow report-triage: Report triage -> personal, 4 step\(s\), schedule on event/);
+  } finally {
+    stub.close();
+  }
+});
+
+test("repo apply prints the server's warnings under the workflow", async () => {
+  const warning = '"Worth acting on?" decides from the event that starts this workflow, and a path it can choose makes changes in GitHub without asking.';
+  const stub = await startStub({ apply_workflow: (args) => ({ ...applyTool()(args), warnings: [warning] }) });
+  try {
+    const dir = await repo(baseFiles({ ".ditto/workflows/report-triage.toml": DECISION_WORKFLOW }));
+    const r = await run(["repo", "apply", "--dry-run"], stub.base, dir);
+    assert.equal(r.status, 0, r.stderr);
+    assert.ok(r.stdout.includes(`  warning: ${warning}`), r.stdout);
+  } finally {
+    stub.close();
+  }
+});
+
+const decisionInvalid = [
+  ["decision without output_schema", (w) => w.replace(/\[steps\.output_schema\][\s\S]*?enum = \["spam", "actionable", "other"\] \}\n/, ""), /steps\[triage\]\.output_schema: required for kind = "decision"/],
+  ["output_schema not an object schema", (w) => w.replace('type = "object"\nrequired', 'type = "array"\nrequired'), /steps\[triage\]\.output_schema\.type: must be "object"/],
+  ["output_schema on an agentic step", (w) => w.replace('goal = "Close the report as spam."', 'goal = "Close the report as spam."\noutput_schema = { type = "object" }'), /steps\[close\]\.output_schema: only for kind = "decision"/],
+  ["decision with tools", (w) => w.replace('goal = "Is this report worth acting on, and what kind is it?"', 'goal = "Is it?"\nallowed_tools = ["search_web"]'), /steps\[triage\]: a decision step makes one model call without tools/],
+  ["guard on another step", (w) => w.replace('key = "triage.category"', 'key = "fetch.category"'), /edges\[1\]\.guard\.key: a branch of decision triage must read its answer/],
+  ["guard on an undeclared field", (w) => w.replace('key = "triage.category"', 'key = "triage.priority"'), /edges\[1\]\.guard\.key: triage\.priority is not a field/],
+  ["guard value not in the enum", (w) => w.replace('value = "spam" }', 'value = "phishing" }'), /edges\[1\]\.guard\.value: "phishing" is not one of the values triage\.category allows/],
+  ["boolean guard compared with text", (w) => w.replace('{ key = "triage.worth_acting", op = "truthy" }', '{ key = "triage.worth_acting", op = "equals", value = "yes" }'), /edges\[2\]\.guard\.value: triage\.worth_acting is true\/false/],
+  ["edge to an unknown step", (w) => w.replace('to = "close"', 'to = "nowhere"'), /edges\[1\]\.to: must be a step key/],
+  ["unknown edge kind", (w) => w.replace('kind = "branch"\nguard = { key = "triage.category"', 'kind = "jump"\nguard = { key = "triage.category"'), /edges\[1\]\.kind: must be one of seq, branch, parallel, loop_back/],
+  ["unknown edge key", (w) => w.replace('from = "fetch"', 'from = "fetch"\nwhen = "always"'), /edges\[0\]\.when: unknown key/],
+  ["max_iterations on a seq edge", (w) => w.replace('from = "fetch"\nto = "triage"', 'from = "fetch"\nto = "triage"\nmax_iterations = 2'), /edges\[0\]\.max_iterations: only for kind = "loop_back"/],
+  ["condition with an unknown op", (w) => w.replace('op = "equals", value = true }', 'op = "is", value = true }'), /steps\[file\]\.condition\.op: must be one of/],
+  ["condition without a value", (w) => w.replace('op = "equals", value = true }', 'op = "equals" }'), /steps\[file\]\.condition\.value: required for op = "equals"/],
+  ["event and cron", (w) => w.replace("event = true", 'event = true\ncron = "0 * * * *"'), /schedule: event = true takes no cron or timezone/],
+  ["value compared with the whole decision", (w) => w.replace('{ key = "triage.category", op = "equals", value = "spam" }', '{ key = "triage", op = "equals", value = "spam" }'), /edges\[1\]\.guard\.key: a guard that compares a value must read a field: triage\.<field>/],
+  ["contains on the whole decision", (w) => w.replace('{ key = "triage.category", op = "equals", value = "spam" }', '{ key = "triage", op = "contains", value = "spam" }'), /edges\[1\]\.guard\.key: a guard that compares a value must read a field/],
+  ["token in a guard value", (w) => w.replace('value = "spam" }', 'value = "ghp_abcdefghijklmnopqrstuvwxyz0123456789" }'), /edges\[1\]\.guard\.value: contains what looks like a credential/],
+  ["token in a condition value", (w) => w.replace('op = "equals", value = true }', 'op = "contains", value = "sk-ant-abcdefghijklmnopqrstuvwxyz" }'), /steps\[file\]\.condition\.value: contains what looks like a credential/],
+];
+
+for (const [label, edit, want] of decisionInvalid) {
+  test(`invalid decision workflow: ${label}`, async () => {
+    const body = edit(DECISION_WORKFLOW);
+    assert.notEqual(body, DECISION_WORKFLOW, "the edit must change the file");
+    const dir = await repo(baseFiles({ ".ditto/workflows/w.toml": body }));
+    await assert.rejects(loadDittoConfig(dir), (e) => {
+      assert.ok(e instanceof DittoConfigError, e.message);
+      assert.match(e.message, want);
+      return true;
+    });
+  });
+}
+
+test("a condition's or guard's key is a context path, not a credential", async () => {
+  const dir = await repo(baseFiles({ ".ditto/workflows/report-triage.toml": DECISION_WORKFLOW }));
+  const eff = await loadDittoConfig(dir);
+  assert.equal(eff.workflows["report-triage"].edges.length, 3);
+  // A credential-named field elsewhere in the condition is still refused.
+  const leaky = DECISION_WORKFLOW.replace('op = "equals", value = true }', 'op = "equals", value = true, otherwise = "skip", api_key = "abc" }');
+  const bad = await repo(baseFiles({ ".ditto/workflows/w.toml": leaky }));
+  await assert.rejects(loadDittoConfig(bad), /(api_key: unknown key|looks like a credential)/);
+});
+
+test("workflows apply --help documents decision steps", async () => {
+  const r = await run(["workflows", "apply", "--help"], "http://127.0.0.1:9", os.tmpdir());
+  assert.equal(r.status, 0, r.stderr);
+  for (const want of ['kind = "decision"', "[steps.output_schema]", "[[edges]]", "event = true"]) assert.ok(r.stdout.includes(want), want);
 });
