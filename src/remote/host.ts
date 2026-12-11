@@ -234,9 +234,10 @@ export class HostClient {
     this.connected = true;
     this.attempt = 0;
     this.missedPongs = 0;
-    if (frame.hostId && frame.hostId !== this.hostId) {
+    // A pinned id (DITTO_HOST_ID) is Desktop's machine identity: never replaced.
+    if (frame.hostId && !this.pinnedHostId && frame.hostId !== this.hostId) {
       this.hostId = frame.hostId;
-      if (!this.pinnedHostId) void updateStoredAuth({ hostId: frame.hostId }).catch(() => undefined);
+      void updateStoredAuth({ hostId: frame.hostId }).catch(() => undefined);
     }
     this.startHeartbeat(frame.heartbeatSeconds || this.options.heartbeatSeconds || 30);
     for (const session of this.sessions.values()) {

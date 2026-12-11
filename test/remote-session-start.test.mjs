@@ -186,3 +186,67 @@ test("inventory comparison ignores the collection time; project names stay uniqu
   assert.equal(sameInventory(base, { ...base, harnesses: [{ id: "codex" }] }), false);
   assert.equal(sameInventory(undefined, base), false);
 });
+
+// --- review follow-ups ---
+
+import { existsSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
+import { parseMaxSessions, parseStartFrame } from "../dist/host-commands.js";
+import { channelAnnounceExtras } from "../dist/remote/channel-server.js";
+import { withChannelServer } from "../dist/remote/channels-plan.js";
+import { startOnce } from "../dist/remote/start-store.js";
+
+test("the Channels transport announces the start request too", () => {
+  const plan = withChannelServer({ command: "claude", args: [], envSet: {}, envUnset: [], installHint: "" }, SESSION, "/tmp", { startRequestId: REQUEST, inference: "native" });
+  const config = JSON.parse(plan.args[plan.args.indexOf("--mcp-config") + 1]);
+  const env = config.mcpServers["ditto-remote"].env;
+  assert.deepEqual(channelAnnounceExtras(env.DITTO_REMOTE_ANNOUNCE), { startRequestId: REQUEST, inference: "native" });
+  assert.deepEqual(channelAnnounceExtras(undefined), {});
+  assert.deepEqual(channelAnnounceExtras("{not json"), {});
+  assert.deepEqual(channelAnnounceExtras(JSON.stringify({ inference: "free credits", model: 3 })), {});
+});
+
+test("project names stay unique when parents collide too", (t) => {
+  const { root } = tempProjects(t);
+  const dirs = ["a", "b", "c"].map((top) => path.join(root, top, "y", "project"));
+  for (const dir of dirs) mkdirSync(dir, { recursive: true });
+  const projects = inventoryProjects(dirs);
+  assert.equal(new Set(projects.map((p) => p.name)).size, 3);
+  for (const p of projects) assert.equal(resolveProject(p.name, { projects }).path, p.path);
+});
+
+test("host start input is strict: frame type, max sessions", () => {
+  assert.equal(parseStartFrame("{oops"), undefined);
+  assert.equal(parseStartFrame("null"), undefined);
+  assert.equal(parseStartFrame(JSON.stringify({ type: "turn.deliver", requestId: REQUEST })), undefined);
+  assert.equal(parseStartFrame(JSON.stringify(frame())).requestId, REQUEST);
+  assert.equal(parseMaxSessions("4"), 4);
+  for (const bad of ["16x", " 3 ", "0", "33", "", "1.5"]) assert.throws(() => parseMaxSessions(bad), /1 to 32/);
+});
+
+test("a retried start request returns the first result instead of launching again", (t) => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "heyditto-start-store-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  let launches = 0;
+  const run = () => ({ requestId: REQUEST, ok: true, sessionId: `${SESSION}`, pid: 100 + ++launches });
+  const first = startOnce(REQUEST, dir, 60_000, run);
+  const again = startOnce(REQUEST, dir, 60_000, run);
+  assert.equal(launches, 1);
+  assert.deepEqual(again, first);
+
+  // A run that is still writing its result answers busy rather than launching.
+  const other = "11111111-2222-4333-8444-555555555555";
+  writeFileSync(path.join(dir, `${other}.json`), "");
+  assert.equal(startOnce(other, dir, 60_000, run).error.code, "busy");
+  assert.equal(launches, 1);
+
+  // After the retry window the record is forgotten.
+  const old = new Date(Date.now() - 120_000);
+  utimesSync(path.join(dir, `${REQUEST}.json`), old, old);
+  startOnce(REQUEST, dir, 60_000, run);
+  assert.equal(launches, 2);
+  assert.ok(existsSync(path.join(dir, `${REQUEST}.json`)));
+  assert.ok(!readFileSync(path.join(dir, `${REQUEST}.json`), "utf8").includes("sk-"));
+
+  const thrown = startOnce("22222222-2222-4333-8444-555555555555", dir, 60_000, () => { throw new Error("boom"); });
+  assert.deepEqual(thrown.error, { code: "launch_failed", message: "boom" });
+});

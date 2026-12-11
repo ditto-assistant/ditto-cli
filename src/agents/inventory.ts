@@ -130,7 +130,20 @@ export function inventoryProjects(dirs: string[]): HostInventory["projects"] {
   for (const dir of dirs) {
     const p = project(dir);
     if (!p || out.some((existing) => existing.path === p.path)) continue;
-    if (out.some((existing) => existing.name === p.name)) p.name = `${path.basename(path.dirname(p.path))}/${p.name}`;
+    // Prefix parent folders until the name is unique; the full path last.
+    let name = p.name;
+    let parent = path.dirname(p.path);
+    while (out.some((existing) => existing.name === name)) {
+      const next = path.dirname(parent);
+      const component = path.basename(parent);
+      if (!component || next === parent) {
+        name = p.path;
+        break;
+      }
+      name = `${component}/${name}`;
+      parent = next;
+    }
+    p.name = name;
     out.push(p);
   }
   return out;

@@ -634,7 +634,9 @@ export async function launchHarness(harness: Harness, rawArgs: string[], options
   if (options.cliproxy && options.mcpOnly) throw new Error("choose either --cliproxy or --mcp-only");
   if (options.remoteStartId !== undefined) {
     if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(options.remoteStartId.trim())) throw new Error("--remote-start-id must be a UUID");
-    if (remoteMode(options) === "off") throw new Error("--remote-start-id needs remote control (it links a cloud start request to this session)");
+    if (LOCAL_ONLY_HARNESSES.includes(harness) || remoteMode(options) === "off") {
+      throw new Error("--remote-start-id needs a remote-control-capable harness with remote control on (it links a cloud start request to this session)");
+    }
   }
   if (options.cliproxy && harness === "grok") throw new Error("--cliproxy is supported for claude and codex");
   if (options.cliproxy && options.budget !== undefined) throw new Error("--budget cannot cap CLIProxy subscription inference; configure limits in your local proxy instead");
@@ -995,7 +997,7 @@ export async function launchHarness(harness: Harness, rawArgs: string[], options
     const announce = remoteAnnounceExtras(harness, options, Boolean(proxy), model);
     if (options.remoteTransport === "channels") {
       const { withChannelServer } = await import("../remote/channels-plan.js");
-      const channelPlan = withChannelServer(plan, sessionId, cwd);
+      const channelPlan = withChannelServer(plan, sessionId, cwd, announce);
       exitCode = await runInTerminal(channelPlan, cwd);
     } else
     if (remote === "headless") {

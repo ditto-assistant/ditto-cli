@@ -26,6 +26,9 @@ import { HostClient } from "./host.js";
 import type { HostInventory, SessionStartFrame, SessionStartResultFrame } from "./protocol.js";
 import { STARTABLE_HARNESSES, SessionStartRefusal, planSessionStart } from "./start.js";
 
+/** How long a start request's result is remembered for retries. */
+export const REQUEST_RETENTION_MS = 24 * 60 * 60_000;
+
 export interface StartDeps {
   /** The heyditto entry script (default: this process's). */
   entry?: string;
@@ -98,7 +101,13 @@ export async function runHostDaemon(options: HostDaemonOptions): Promise<void> {
   if (!inventory.projects.length) throw new Error("none of the --project folders exist");
   const maxSessions = options.maxSessions ?? 4;
   const running = new Set<ChildProcess>();
-  const results = new Map<string, Omit<SessionStartResultFrame, "type">>();
+  // Results are kept for the protocol's retry window, not by count, so a
+  // retried request never starts a second session.
+  const results = new Map<string, { result: Omit<SessionStartResultFrame, "type">; at: number }>();
+  const forgetOld = () => {
+    const cutoff = Date.now() - REQUEST_RETENTION_MS;
+    for (const [id, entry] of results) if (entry.at < cutoff) results.delete(id);
+  };
 
   const host: HostClient = new HostClient({
     baseUrl: apiBaseURL(),
@@ -119,8 +128,9 @@ export async function runHostDaemon(options: HostDaemonOptions): Promise<void> {
       onInterrupt: () => undefined,
       onCheckpoint: () => undefined,
       onSessionStart: (frame) => {
+        forgetOld();
         const previous = results.get(frame.requestId);
-        if (previous) return host.sessionStartResult(previous);
+        if (previous) return host.sessionStartResult(previous.result);
         if (running.size >= maxSessions) {
           return host.sessionStartResult({ requestId: frame.requestId, ok: false, error: { code: "busy", message: `${maxSessions} sessions are already running here` } });
         }
@@ -130,10 +140,15 @@ export async function runHostDaemon(options: HostDaemonOptions): Promise<void> {
         });
         if (child) {
           running.add(child);
-          child.once("exit", () => running.delete(child));
+          const release = () => running.delete(child);
+          child.once("exit", release);
+          // An asynchronous spawn failure must not take the daemon down.
+          child.once("error", (err) => {
+            release();
+            options.log(`session ${result.sessionId} failed to start: ${err.message}`);
+          });
         }
-        results.set(frame.requestId, result);
-        if (results.size > 500) results.delete(results.keys().next().value as string);
+        results.set(frame.requestId, { result, at: Date.now() });
         options.log(result.ok
           ? `started ${frame.harness} session ${result.sessionId} in ${frame.project}`
           : `refused ${frame.harness} session in ${frame.project}: ${result.error?.message}`);
