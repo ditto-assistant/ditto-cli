@@ -7,8 +7,10 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { Command, Option } from "commander";
 import {
   buildFollowUpArgs,
+  buildResumeArgs,
   buildRunArgs,
   printJobProposal,
+  printJobStatus,
   registerCodeCommands,
 } from "../dist/code-commands.js";
 import { cmdTeleport, cmdTeleportHandoff, cmdTeleportHandoffs, registerTeleportCommands } from "../dist/teleport/commands.js";
@@ -94,6 +96,12 @@ test("code run and followup build expected MCP tool arguments", () => {
     ],
   });
 
+  assert.deepEqual(buildResumeArgs(" job-1 ", " Continue from checkpoint "), {
+    jobId: "job-1",
+    prompt: "Continue from checkpoint",
+  });
+  assert.deepEqual(buildResumeArgs("job-1", "  "), { jobId: "job-1" });
+
   const followArgs = buildFollowUpArgs("job-1", "Publish the guide", {
     repo: ["https://github.com/ditto-assistant/ditto-app"],
     publish: true,
@@ -116,6 +124,7 @@ test("heyditto code subcommands invoke the matching Ditto Code MCP tools", async
 
   await program.parseAsync(["node", "heyditto", "code", "run", "Add", "unit", "tests", "--harness", "pi", "--json"]);
   await program.parseAsync(["node", "heyditto", "code", "followup", "job-1", "Publish", "now", "--publish", "--deploy"]);
+  await program.parseAsync(["node", "heyditto", "code", "resume", "job-1", "Continue", "from", "checkpoint"]);
   await program.parseAsync(["node", "heyditto", "code", "status", "job-1"]);
   await program.parseAsync(["node", "heyditto", "code", "events", "job-1", "--since", "10", "--limit", "25"]);
   await program.parseAsync(["node", "heyditto", "code", "files", "job-1", "--pattern", "*.go"]);
@@ -131,6 +140,7 @@ test("heyditto code subcommands invoke the matching Ditto Code MCP tools", async
     [
       "execute_agent_job",
       "followup_agent_job",
+      "resume_agent_job",
       "get_agent_job_status",
       "get_agent_job_events",
       "list_agent_job_files",
@@ -145,8 +155,9 @@ test("heyditto code subcommands invoke the matching Ditto Code MCP tools", async
   assert.equal(calls[0].output, "json");
   assert.equal(calls[1].args.publish, true);
   assert.equal(calls[1].args.deploy, true);
-  assert.deepEqual(calls[2].args, { job_id: "job-1" });
-  assert.equal(calls[10].args.refresh, true);
+  assert.deepEqual(calls[2].args, { jobId: "job-1", prompt: "Continue from checkpoint" });
+  assert.deepEqual(calls[3].args, { job_id: "job-1" });
+  assert.equal(calls[11].args.refresh, true);
 });
 
 test("printJobProposal renders generic approval requirement and reason without approvalUrl", () => {
@@ -189,6 +200,33 @@ test("printJobProposal renders generic approval requirement and reason without a
   const bothOut = bothChunks.join("");
   assert.ok(bothOut.includes("publish/deploy requires explicit approval"), bothOut);
   assert.ok(bothOut.includes("required (publish_or_deploy)"), bothOut);
+});
+
+test("printJobStatus surfaces checkpoint and archive details", async () => {
+  const chunks = [];
+  const origWrite = process.stdout.write.bind(process.stdout);
+  process.stdout.write = (chunk) => {
+    chunks.push(String(chunk));
+    return true;
+  };
+  try {
+    printJobStatus({
+      jobId: "job-1",
+      status: "failed",
+      sessionId: "code-session",
+      parentJobId: "parent-1",
+      hasCheckpoint: true,
+      canResume: true,
+      checkpointSavedAt: "2026-12-11T10:00:00Z",
+      workspaceArchiveUrl: "https://api.heyditto.ai/workspace.zip",
+    });
+  } finally {
+    process.stdout.write = origWrite;
+  }
+  const output = chunks.join("");
+  assert.match(output, /Checkpoint:\s+saved at 2026-12-11T10:00:00Z/);
+  assert.match(output, /Resumable:\s+yes/);
+  assert.match(output, /Workspace:\s+https:\/\/api\.heyditto\.ai\/workspace\.zip/);
 });
 
 test("locatePi finds nested session directory inside $HOME and rejects transcripts outside $HOME", async () => {
