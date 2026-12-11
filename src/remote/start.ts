@@ -65,6 +65,16 @@ export function inferenceRoute(harness: Harness, options: { cliproxy?: boolean; 
   return options.cliproxy ? "cliproxy" : "router";
 }
 
+/** Permission modes from least to most permissive. */
+export const PERMISSION_MODES = ["default", "acceptEdits", "bypass"] as const;
+export type PermissionMode = (typeof PERMISSION_MODES)[number];
+
+/** Whether a requested mode is within a machine's local cap. */
+export function permissionAllowed(requested: string | undefined, cap: PermissionMode): boolean {
+  const index = PERMISSION_MODES.indexOf((requested ?? "default") as PermissionMode);
+  return index !== -1 && index <= PERMISSION_MODES.indexOf(cap);
+}
+
 export class SessionStartRefusal extends Error {
   constructor(readonly code: SessionStartError, message: string) {
     super(message);
@@ -104,8 +114,15 @@ export function resolveProject(project: string, inventory: Pick<HostInventory, "
  * Validates a session.start against this machine and returns the launch.
  * Throws SessionStartRefusal with the contract's error code.
  */
-export function planSessionStart(frame: SessionStartFrame, inventory: HostInventory, sessionId: string): PlannedStart {
+export function planSessionStart(frame: SessionStartFrame, inventory: HostInventory, sessionId: string, maxPermission: PermissionMode = "bypass"): PlannedStart {
   if (!UUID.test(frame.requestId ?? "")) throw new SessionStartRefusal("invalid_request", "requestId must be a UUID");
+  if (frame.permissionMode !== undefined && !PERMISSION_MODES.includes(frame.permissionMode as PermissionMode)) {
+    throw new SessionStartRefusal("invalid_request", `unknown permission mode ${JSON.stringify(frame.permissionMode)}`);
+  }
+  // The person's local cap: the cloud can never raise it.
+  if (!permissionAllowed(frame.permissionMode, maxPermission)) {
+    throw new SessionStartRefusal("disabled", `this machine allows Ditto to start sessions in ${maxPermission === "default" ? "ask-first" : maxPermission} mode at most (heyditto host --max-permission)`);
+  }
   const entry = inventory.harnesses.find((h) => h.id === frame.harness);
   const launcher = launcherHarness(frame.harness);
   if (!entry) throw new SessionStartRefusal("unknown_harness", `unknown harness ${String(frame.harness)}`);
