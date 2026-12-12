@@ -4,6 +4,7 @@
  * set_workflow_paused, apply_workflow). The capability lives in the MCP tool;
  * this file only maps flags to arguments and renders results as text.
  */
+import { registerWorkflowControls } from "./workflow-controls.js";
 import { mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { type Command, Option } from "commander";
@@ -264,6 +265,7 @@ export function registerWorkflowCommands(
     .command("workflows")
     .description("list, run, pause and apply Ditto workflows (also: .ditto/workflows/*.toml with heyditto repo apply)")
     .summary("list, run and apply Ditto workflows");
+  registerWorkflowControls(workflows, outputOption, callRendered, workflowRef);
 
   addExamples(
     workflows

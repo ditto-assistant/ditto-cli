@@ -141,6 +141,19 @@ heyditto workflows [list] [--space <alias>]              # NAME, SCHEDULE, STATE
 heyditto workflows get|runs|pause|resume <id|name> [--space <alias>]
 heyditto workflows run <id|name> [--input k=v ...] [--inputs-json '{"k":"v"}']
 heyditto workflows apply .ditto/workflows/<slug>.toml [--dry-run]
+heyditto workflows run-info <run-id> [--space <alias>]
+heyditto workflows output <run-id> [--step <step>] [--page 1 | --offset 0] [--page-size 4000]
+heyditto workflows preview <id|name> [--simulate] [--inputs-json '{}']
+heyditto workflows cancel <run-id> [--reason <text>]
+heyditto workflows retry <run-id>
+heyditto workflows restart <run-id> [--step <step>] [--inputs-json '{}']
+heyditto workflows triggers <id|name>
+heyditto workflows test-trigger <id|name> <trigger-id> [--payload '{}']
+heyditto workflows delete-trigger <id|name> <trigger-id> --confirm
+heyditto workflows clone <id|name> <new-name>
+heyditto workflows resolve <action-id> --decision approve|decline
+heyditto workflows access <workflow-id>
+heyditto workflows set-access <workflow-id> --agent <id> --role runner --confirm
 heyditto workflows types [--space <alias>] [--names a,b] [--out <file>]   # .d.ts for script steps
 heyditto repo apply [--dry-run] [--json]                 # endpoints, then every workflow
 ```
@@ -271,6 +284,13 @@ function main(context     ) {
 const __step = main;
 return __step(typeof context === 'undefined' ? undefined : context);
 ```
+
+Run controls use the signed-in operator's permissions and the server's feature flags.
+Use `preview --simulate` for rehearsal. Retrying, restarting, approving or delivering
+a test event can run tools and incur charges. A clone starts without copied
+auto-approvals. Access changes require a personal connection and explicit
+`--confirm`. Run output may contain private data. Page through it in the same
+space as the original run and avoid forwarding it to shared logs.
 
 `heyditto workflows types` generates declarations for the tools those globals expose from the `list_workflow_tools` MCP tool: `declare const tools: DittoWorkflowTools` and `mcp`, one typed method per tool (JSON Schema parameters mapped to TypeScript, with the description, `@returns` and an approval note), a generic `tools.call(name, args)`, and `console.log`. `context` is not declared globally; type it as the step function's parameter. `--names` limits the output to some tools (an unknown name exits 1), `--space` lists the tools a space's workflows can use, and `--out` writes the file instead of stdout. The output has no timestamp, so regenerating it is diff-free. Typecheck the steps with a tsconfig that includes the generated file and leaves out DOM and Node types:
 

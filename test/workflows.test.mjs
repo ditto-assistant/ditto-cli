@@ -1093,3 +1093,38 @@ test("workflows apply --help documents decision steps", async () => {
   assert.equal(r.status, 0, r.stderr);
   for (const want of ['kind = "decision"', "[steps.output_schema]", "[[edges]]", "event = true"]) assert.ok(r.stdout.includes(want), want);
 });
+
+test("workflow controls preserve scope, page bounds and explicit approvals", async () => {
+  const cases = [
+    [["run-info", "rid"], "get_workflow_run", {run_id:"rid"}],
+    [["output", "rid", "--step", "build", "--offset", "0", "--page-size", "400"], "read_workflow_run_output", {run_id:"rid",step:"build",offset:0,page_size:400}],
+    [["clone", "Digest", "Copy"], "clone_workflow",{name:"Digest",new_name:"Copy",copy_auto_approve:false}],
+    [["preview", "Digest", "--simulate", "--inputs-json", '{"a":1}'], "dry_run_workflow",{name:"Digest",simulate:true,inputs:{a:1}}],
+    [["restart","rid","--step","build"], "resume_workflow_run_from_step",{run_id:"rid",step:"build"}],
+    [["resolve","action","--decision","decline"], "resolve_workflow_approval",{action_id:"action",decision:"decline"}],
+    [["delete-trigger","Digest","trigger","--confirm"], "delete_workflow_event_trigger",{name:"Digest",trigger_id:"trigger"}],
+    [["triggers","Digest"], "list_workflow_event_triggers",{name:"Digest"}],
+    [["test-trigger","Digest","trigger"], "test_workflow_event_trigger",{name:"Digest",trigger_id:"trigger"}],
+    [["cancel","rid"], "cancel_workflow_run",{run_id:"rid"}],
+    [["retry","rid"], "retry_workflow_run",{run_id:"rid"}],
+  ];
+  const stub = await startStub(Object.fromEntries([...cases.map(c=>c[1]), "set_workflow_access","get_workflow_access"].map(name=>[name,()=>({ok:true})])));
+  try {
+    const dir=await repo(baseFiles({}));
+    for (const [args,name,expected] of cases) {
+      const r=await run(["workflows",...args,"--space","acme/team","--output","json"],stub.base,dir);
+      assert.equal(r.status,0,r.stderr);
+      assert.equal(stub.calls.at(-1).name,name);
+      assert.deepEqual(stub.calls.at(-1).arguments,{...expected,space:"acme/team"});
+    }
+    const access=await run(["workflows","set-access","id","--agent","a","--role","runner","--confirm"],stub.base,dir);
+    assert.equal(access.status,0,access.stderr);
+    assert.deepEqual(stub.calls.at(-1).arguments,{workflow_id:"id",agent_id:"a",role:"runner"});
+    const before=stub.calls.length;
+    for(const args of [["delete-trigger","Digest","t"],["output","rid","--page","0"],["resolve","a","--decision","always"],["set-access","id","--mode","space"],["set-access","id","--agent","a","--confirm"],["preview","Digest","--inputs-json","[]"]]){
+      const r=await run(["workflows",...args],stub.base,dir);
+      assert.notEqual(r.status,0);
+    }
+    assert.equal(stub.calls.length,before);
+  } finally {await stub.close();}
+});
