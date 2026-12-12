@@ -262,6 +262,27 @@ function formatUSD(usd: number): string {
   return `$${usd.toFixed(4)}`;
 }
 
+function parseNonNegativeNumber(raw: string | undefined, fallback: string, flagName: string): number {
+  const s = (raw ?? fallback).trim();
+  const n = s === "" ? Number.NaN : Number(s);
+  if (!Number.isFinite(n) || n < 0) {
+    throw new Error(`${flagName} must be a non-negative number (got ${JSON.stringify(raw)})`);
+  }
+  return n;
+}
+
+function parsePositiveInt(raw: string | undefined, fallback: string, flagName: string): number {
+  const s = (raw ?? fallback).trim();
+  if (!/^\d+$/.test(s)) {
+    throw new Error(`${flagName} must be a positive integer (got ${JSON.stringify(raw)})`);
+  }
+  const n = Number.parseInt(s, 10);
+  if (!Number.isSafeInteger(n) || n <= 0) {
+    throw new Error(`${flagName} must be a positive integer (got ${JSON.stringify(raw)})`);
+  }
+  return n;
+}
+
 /**
  * Streams SSE frames from `POST /api/v5/compute/vms/:id/exec` and returns the
  * aggregated result. Writes live stdout/stderr when `streamToTerminal` is true.
@@ -269,127 +290,184 @@ function formatUSD(usd: number): string {
 export async function streamVMExec(
   vmId: string,
   body: Record<string, unknown>,
-  options: { streamToTerminal: boolean; signal?: AbortSignal },
+  options: { streamToTerminal: boolean; signal?: AbortSignal; timeoutMs?: number },
 ): Promise<ExecVMResponse> {
   const key = await requireAPIKey();
   const pathUrl = `/api/v5/compute/vms/${encodeURIComponent(vmId)}/exec`;
-  const response = await fetch(`${apiBase()}${pathUrl}`, {
-    method: "POST",
-    headers: {
-      Accept: "text/event-stream",
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${key}`,
-      "User-Agent": `${packageName}/${packageVersion}`,
-      ...clientHeaders(),
-    },
-    body: JSON.stringify({ ...body, stream: true }),
-    signal: options.signal,
-  });
-  noteUpgradeNotice(response);
 
-  if (!response.ok) {
-    const text = await response.text().catch(() => "");
-    let detail = text;
-    try {
-      const parsed = JSON.parse(text) as { message?: string; error?: string };
-      detail = parsed.message || parsed.error || text;
-    } catch {
-      /* raw */
-    }
-    throw new ApiError(
-      `POST ${pathUrl} failed: HTTP ${response.status}${detail ? ` - ${detail.slice(0, 300)}` : ""}`,
-      response.status,
-      text,
-    );
-  }
+  // Bound the entire fetch + SSE read by a client-side deadline derived from
+  // body.timeoutSeconds (plus a grace margin for server finalization) so a
+  // blackholed or stalled SSE stream never hangs forever.
+  const rawTimeoutSec = typeof body.timeoutSeconds === "number" && body.timeoutSeconds > 0 ? body.timeoutSeconds : 600;
+  const graceMs = (() => {
+    const envRaw = process.env.DITTO_VM_EXEC_STREAM_GRACE_MS?.trim();
+    if (envRaw && /^\d+$/.test(envRaw)) return Number.parseInt(envRaw, 10);
+    return 30_000;
+  })();
+  const deadlineMs = options.timeoutMs ?? rawTimeoutSec * 1000 + graceMs;
 
-  const contentType = response.headers.get("content-type") ?? "";
-  if (contentType.includes("application/json")) {
-    const res = (await response.json()) as ExecVMResponse;
-    if (options.streamToTerminal) {
-      if (res.stdout) process.stdout.write(res.stdout);
-      if (res.stderr) process.stderr.write(res.stderr);
-    }
-    return res;
-  }
-
-  if (!response.body) {
-    throw new Error("streaming exec response had no body");
-  }
-
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
-  let stdout = "";
-  let stderr = "";
-  let exitCode: number | undefined;
-  let durationMs = 0;
-  let timedOut = false;
-
-  const processLine = (line: string) => {
-    const trimmed = line.trim();
-    if (!trimmed.startsWith("data:")) return;
-    const raw = trimmed.slice(5).trim();
-    if (!raw) return;
-    let ev: ExecStreamEvent;
-    try {
-      ev = JSON.parse(raw) as ExecStreamEvent;
-    } catch {
-      return;
-    }
-    switch (ev.type) {
-      case "stdout":
-        if (ev.data) {
-          if (options.streamToTerminal) process.stdout.write(ev.data);
-          else stdout += ev.data;
-        }
-        break;
-      case "stderr":
-        if (ev.data) {
-          if (options.streamToTerminal) process.stderr.write(ev.data);
-          else stderr += ev.data;
-        }
-        break;
-      case "exit":
-        exitCode = typeof ev.exitCode === "number" ? ev.exitCode : 1;
-        durationMs = ev.durationMs ?? 0;
-        timedOut = Boolean(ev.timedOut);
-        break;
-      case "error":
-        if (ev.message && options.streamToTerminal) {
-          process.stderr.write(`error: ${ev.message}\n`);
-        }
-        break;
-      case "started":
-      case "heartbeat":
-        break;
-    }
-  };
-
-  while (true) {
-    const { value, done } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    let nl = buffer.indexOf("\n");
-    while (nl !== -1) {
-      processLine(buffer.slice(0, nl));
-      buffer = buffer.slice(nl + 1);
-      nl = buffer.indexOf("\n");
+  const ac = new AbortController();
+  let timedOutLocally = false;
+  let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+  let onCallerAbort: (() => void) | undefined;
+  if (options.signal) {
+    if (options.signal.aborted) {
+      ac.abort(options.signal.reason);
+    } else {
+      onCallerAbort = () => {
+        ac.abort(options.signal?.reason);
+        void reader?.cancel().catch(() => undefined);
+      };
+      options.signal.addEventListener("abort", onCallerAbort, { once: true });
     }
   }
-  if (buffer.trim()) processLine(buffer);
+  const timer =
+    deadlineMs > 0
+      ? setTimeout(() => {
+          timedOutLocally = true;
+          ac.abort();
+          void reader?.cancel().catch(() => undefined);
+        }, deadlineMs)
+      : undefined;
+  timer?.unref?.();
 
-  if (exitCode === undefined) {
-    throw new Error("exec stream ended without an exit event (connection closed before the command finished)");
+  try {
+    const response = await fetch(`${apiBase()}${pathUrl}`, {
+      method: "POST",
+      headers: {
+        Accept: "text/event-stream",
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${key}`,
+        "User-Agent": `${packageName}/${packageVersion}`,
+        ...clientHeaders(),
+      },
+      body: JSON.stringify({ ...body, stream: true }),
+      signal: ac.signal,
+    });
+    noteUpgradeNotice(response);
+
+    if (!response.ok) {
+      const text = await response.text().catch(() => "");
+      let detail = text;
+      try {
+        const parsed = JSON.parse(text) as { message?: string; error?: string };
+        detail = parsed.message || parsed.error || text;
+      } catch {
+        /* raw */
+      }
+      throw new ApiError(
+        `POST ${pathUrl} failed: HTTP ${response.status}${detail ? ` - ${detail.slice(0, 300)}` : ""}`,
+        response.status,
+        text,
+      );
+    }
+
+    const contentType = response.headers.get("content-type") ?? "";
+    if (contentType.includes("application/json")) {
+      const res = (await response.json()) as ExecVMResponse;
+      if (options.streamToTerminal) {
+        if (res.stdout) process.stdout.write(res.stdout);
+        if (res.stderr) process.stderr.write(res.stderr);
+      }
+      return res;
+    }
+
+    if (!response.body) {
+      throw new Error("streaming exec response had no body");
+    }
+
+    reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    let stdout = "";
+    let stderr = "";
+    let exitCode: number | undefined;
+    let durationMs = 0;
+    let timedOut = false;
+
+    const processLine = (line: string) => {
+      const trimmed = line.trim();
+      if (!trimmed.startsWith("data:")) return;
+      const raw = trimmed.slice(5).trim();
+      if (!raw) return;
+      let ev: ExecStreamEvent;
+      try {
+        ev = JSON.parse(raw) as ExecStreamEvent;
+      } catch {
+        return;
+      }
+      switch (ev.type) {
+        case "stdout":
+          if (ev.data) {
+            if (options.streamToTerminal) process.stdout.write(ev.data);
+            else stdout += ev.data;
+          }
+          break;
+        case "stderr":
+          if (ev.data) {
+            if (options.streamToTerminal) process.stderr.write(ev.data);
+            else stderr += ev.data;
+          }
+          break;
+        case "exit":
+          exitCode = typeof ev.exitCode === "number" ? ev.exitCode : 1;
+          durationMs = ev.durationMs ?? 0;
+          timedOut = Boolean(ev.timedOut);
+          break;
+        case "error":
+          if (ev.message && options.streamToTerminal) {
+            process.stderr.write(`error: ${ev.message}\n`);
+          }
+          break;
+        case "started":
+        case "heartbeat":
+          break;
+      }
+    };
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let nl = buffer.indexOf("\n");
+      while (nl !== -1) {
+        processLine(buffer.slice(0, nl));
+        buffer = buffer.slice(nl + 1);
+        nl = buffer.indexOf("\n");
+      }
+    }
+    if (buffer.trim()) processLine(buffer);
+
+    if (timedOutLocally) {
+      throw new Error(`exec stream timed out after ${Math.ceil(deadlineMs / 1000)}s waiting for command completion`);
+    }
+    if (options.signal?.aborted) {
+      const abortErr = new Error("exec stream aborted");
+      abortErr.name = "AbortError";
+      throw abortErr;
+    }
+    if (exitCode === undefined) {
+      throw new Error("exec stream ended without an exit event (connection closed before the command finished)");
+    }
+
+    return {
+      stdout,
+      stderr,
+      exitCode,
+      durationMs,
+      timedOut,
+    };
+  } catch (error) {
+    if (timedOutLocally) {
+      throw new Error(`exec stream timed out after ${Math.ceil(deadlineMs / 1000)}s waiting for command completion`);
+    }
+    throw error;
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (options.signal && onCallerAbort) {
+      options.signal.removeEventListener("abort", onCallerAbort);
+    }
   }
-
-  return {
-    stdout,
-    stderr,
-    exitCode,
-    durationMs,
-    timedOut,
-  };
 }
 
 /** Uploads a gzipped tarball to `POST /api/v5/compute/vms/:id/sync`. */
@@ -649,12 +727,12 @@ export function registerVMCommands(
           json?: boolean;
         }) => {
           const companyId = await resolveOptionalCompanyId(options.org);
-          const minFreeGiB = Number.parseFloat(options.minFreeGib ?? "25");
-          const maxLoadPerCpu = Number.parseFloat(options.maxLoadPerCpu ?? "1.0");
-          const maxBuilders = Number.parseInt(options.maxBuilders ?? "8", 10);
+          const minFreeGiB = parseNonNegativeNumber(options.minFreeGib, "25", "--min-free-gib");
+          const maxLoadPerCpu = parseNonNegativeNumber(options.maxLoadPerCpu, "1.0", "--max-load-per-cpu");
+          const maxBuilders = parsePositiveInt(options.maxBuilders, "8", "--max-builders");
           const ttlSeconds = parseDurationSeconds(options.ttl ?? "12h", "--ttl");
-          const staleHours = Number.parseFloat(options.staleHours ?? "4");
-          const goCacheMaxGiB = Number.parseFloat(options.goCacheMaxGib ?? "10");
+          const staleHours = parseNonNegativeNumber(options.staleHours, "4", "--stale-hours");
+          const goCacheMaxGiB = parseNonNegativeNumber(options.goCacheMaxGib, "10", "--go-cache-max-gib");
 
           const data = await apiFetch<PickVMResponse>("/api/v5/compute/vms/pick", {
             method: "POST",
@@ -810,9 +888,9 @@ export function registerVMCommands(
         ) => {
           const timeoutSeconds = parseDurationSeconds(options.timeout ?? "10m", "--timeout");
           const env = parseKeyValueArgs(options.env, "--env");
-          const minFreeGiB = Number.parseFloat(options.minFreeGib ?? "0");
-          const staleHours = Number.parseFloat(options.staleHours ?? "4");
-          const goCacheMaxGiB = Number.parseFloat(options.goCacheMaxGib ?? "10");
+          const minFreeGiB = parseNonNegativeNumber(options.minFreeGib, "0", "--min-free-gib");
+          const staleHours = parseNonNegativeNumber(options.staleHours, "4", "--stale-hours");
+          const goCacheMaxGiB = parseNonNegativeNumber(options.goCacheMaxGib, "10", "--go-cache-max-gib");
 
           const body: Record<string, unknown> = {
             command,
@@ -842,6 +920,13 @@ export function registerVMCommands(
             process.once("SIGINT", onSigInt);
             try {
               res = await streamVMExec(id, body, { streamToTerminal: !jsonOut, signal: ac.signal });
+            } catch (error) {
+              if (ac.signal.aborted) {
+                process.stderr.write("vm run: interrupted\n");
+                process.exitCode = 130;
+                return;
+              }
+              throw error;
             } finally {
               process.off("SIGINT", onSigInt);
             }
@@ -1257,7 +1342,11 @@ export function registerVMCommands(
           process.stdout.write(`${JSON.stringify(data, null, 2)}\n`);
           return;
         }
-        process.stdout.write(`Closed port ${port} on ${id}\n`);
+        if (data.closed) {
+          process.stdout.write(`Closed port ${port} on ${id}\n`);
+        } else {
+          process.stdout.write(`Port ${port} on ${id} was not open (nothing to close)\n`);
+        }
       }),
     "  heyditto vm port close <id> 5173",
   );
@@ -1331,7 +1420,11 @@ export function registerVMCommands(
           }).catch(() => undefined);
           throw error;
         }
-        process.stdout.write(`Forwarding ${handle.url} -> vm ${id}:${remotePort} (Ctrl+C to stop)\n`);
+        process.stdout.write(
+          `Forwarding ${handle.url} -> vm ${id}:${remotePort} (Ctrl+C to stop)\n` +
+            `  Browser URL: ${handle.authUrl}\n` +
+            `  API header:  X-Ditto-Forward-Token: ${handle.token}\n`,
+        );
         await new Promise<void>((resolve) => {
           const stop = () => {
             void handle.close().finally(resolve);

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -146,7 +147,8 @@ test("end-to-end vm CLI commands against mock Compute Router API", async () => {
     updatedAt: "2026-12-12T18:00:00Z",
   };
 
-  let uploadedTarSize = 0;
+  let uploadedTar = null;
+  let lastPickBody = null;
   const server = http.createServer((req, res) => {
     const chunks = [];
     req.on("data", (c) => chunks.push(c));
@@ -156,14 +158,13 @@ test("end-to-end vm CLI commands against mock Compute Router API", async () => {
       requests.push({ method: req.method, path: url.pathname, search: url.search, auth: req.headers.authorization });
 
       if (req.method === "POST" && url.pathname === "/api/v5/compute/vms/pick") {
+        lastPickBody = JSON.parse(buf.toString("utf8"));
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ vm: vmObj, action: "reused", otherRunning: 1, otherStopped: 2 }));
         return;
       }
       if (req.method === "POST" && url.pathname === `/api/v5/compute/vms/${vmObj.id}/sync`) {
-        uploadedTarSize = buf.length;
-        const unpacked = gunzipSync(buf).toString("latin1");
-        assert.ok(unpacked.includes("main.go"));
+        uploadedTar = buf;
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(
           JSON.stringify({
@@ -187,6 +188,10 @@ test("end-to-end vm CLI commands against mock Compute Router API", async () => {
             res.end();
             return;
           }
+          if (body.command?.[0] === "hang-stream") {
+            // Keep open silently until client timeout cancels the stream.
+            return;
+          }
           res.write(`data: ${JSON.stringify({ type: "stdout", data: "running tests...\n" })}\n\n`);
           res.write(`data: ${JSON.stringify({ type: "stderr", data: "FAIL pkg/foo\n" })}\n\n`);
           res.write(`data: ${JSON.stringify({ type: "heartbeat" })}\n\n`);
@@ -205,8 +210,9 @@ test("end-to-end vm CLI commands against mock Compute Router API", async () => {
         return;
       }
       if (req.method === "DELETE" && url.pathname.startsWith(`/api/v5/compute/vms/${vmObj.id}/ports/`)) {
+        const portNum = url.pathname.split("/").pop();
         res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ closed: true }));
+        res.end(JSON.stringify({ closed: portNum !== "9999", port: Number(portNum) }));
         return;
       }
       if (req.method === "POST" && url.pathname === `/api/v5/compute/vms/${vmObj.id}/prune`) {
@@ -285,7 +291,10 @@ test("end-to-end vm CLI commands against mock Compute Router API", async () => {
     const push = await runCLI(["vm", "push", vmObj.id, repoDir, "--slug", "demo"], baseEnv);
     assert.equal(push.status, 0, push.stderr);
     assert.equal(push.stdout.trim(), "/work/ws/demo-20261212-180000-abcdef");
-    assert.ok(uploadedTarSize > 0);
+    assert.ok(uploadedTar && uploadedTar.length > 0);
+    const unpackedPush = gunzipSync(uploadedTar).toString("latin1");
+    assert.ok(unpackedPush.includes("main.go"));
+    assert.ok(!unpackedPush.includes("SECRET_KEY=never-send"));
 
     // 3. streaming run forwards stdout, stderr, and exits with exact remote code 42
     const run = await runCLI(["vm", "run", vmObj.id, "--cwd", "ws/demo", "--", "go", "test", "./..."], baseEnv);
@@ -340,6 +349,51 @@ test("end-to-end vm CLI commands against mock Compute Router API", async () => {
     } finally {
       await new Promise((resolve) => blocker.close(resolve));
     }
+
+    // 10. malformed --min-free-gib is rejected before hitting API; 0 still sets skipDiskGuard
+    const beforeBadPick = requests.length;
+    const badPick = await runCLI(["vm", "pick", "--min-free-gib", "0typo"], baseEnv);
+    assert.notEqual(badPick.status, 0);
+    assert.match(badPick.stderr, /--min-free-gib must be a non-negative number/);
+    assert.equal(requests.length, beforeBadPick);
+
+    const zeroPick = await runCLI(["vm", "pick", "--min-free-gib", "0"], baseEnv);
+    assert.equal(zeroPick.status, 0, zeroPick.stderr);
+    assert.equal(lastPickBody?.skipDiskGuard, true);
+
+    // 11. vm port close reports clearly when closed=false
+    const notOpenClose = await runCLI(["vm", "port", "close", vmObj.id, "9999"], baseEnv);
+    assert.equal(notOpenClose.status, 0, notOpenClose.stderr);
+    assert.match(notOpenClose.stdout, /was not open/);
+
+    // 12. stalled SSE stream times out instead of hanging forever
+    const stalled = await runCLI(
+      ["vm", "run", vmObj.id, "--timeout", "1", "--", "hang-stream"],
+      { ...baseEnv, DITTO_VM_EXEC_STREAM_GRACE_MS: "50" },
+    );
+    assert.notEqual(stalled.status, 0);
+    assert.match(stalled.stderr, /exec stream timed out/);
+
+    // 13. SIGINT during streamed exec maps cleanly to exit code 130
+    const interrupted = await new Promise((resolve, reject) => {
+      const child = spawn(
+        process.execPath,
+        [cliPath, "vm", "run", vmObj.id, "--timeout", "30", "--", "hang-stream"],
+        {
+          env: { ...process.env, DITTO_CLI_AUTO_UPDATE: "0", DITTO_CONFIG_DIR: "/tmp/heyditto-vm-tests", ...baseEnv },
+          stdio: ["ignore", "pipe", "pipe"],
+        },
+      );
+      const errChunks = [];
+      child.stderr.on("data", (c) => errChunks.push(c));
+      child.on("error", reject);
+      setTimeout(() => child.kill("SIGINT"), 150);
+      child.on("close", (status) => {
+        resolve({ status, stderr: Buffer.concat(errChunks).toString("utf8") });
+      });
+    });
+    assert.equal(interrupted.status, 130, interrupted.stderr);
+    assert.match(interrupted.stderr, /interrupted/);
   } finally {
     rmSync(repoDir, { recursive: true, force: true });
     await new Promise((resolve) => {
@@ -349,19 +403,29 @@ test("end-to-end vm CLI commands against mock Compute Router API", async () => {
   }
 });
 
-test("startLocalPortForward proxies loopback HTTP requests, strips hop-by-hop headers, and aborts upstream on disconnect", async () => {
+test("startLocalPortForward enforces capability token, loopback host/origin checks, strips hop-by-hop headers, and cleans up sockets", async () => {
   let seenAuth = "";
   let seenUrl = "";
   let seenCustomHop = undefined;
+  let seenFwdToken = undefined;
+  let upstreamHits = 0;
   let upstreamAborted = false;
   let resolveAborted;
   const abortedPromise = new Promise((r) => {
     resolveAborted = r;
   });
+  let upgradeClosedUpstream = false;
+  let resolveUpgradeClosed;
+  const upgradeClosedPromise = new Promise((r) => {
+    resolveUpgradeClosed = r;
+  });
+
   const apiServer = http.createServer((req, res) => {
+    upstreamHits++;
     seenAuth = req.headers.authorization ?? "";
     seenUrl = req.url ?? "";
     seenCustomHop = req.headers["x-hop-secret"];
+    seenFwdToken = req.headers["x-ditto-forward-token"];
     if (req.url?.includes("/slow")) {
       req.on("close", () => {
         if (!res.writableEnded) {
@@ -380,6 +444,19 @@ test("startLocalPortForward proxies loopback HTTP requests, strips hop-by-hop he
     });
     res.end("proxied-ok");
   });
+  const apiUpgradeSockets = new Set();
+  apiServer.on("upgrade", (req, socket) => {
+    upstreamHits++;
+    apiUpgradeSockets.add(socket);
+    socket.resume();
+    socket.on("end", () => socket.destroy());
+    socket.on("close", () => {
+      apiUpgradeSockets.delete(socket);
+      upgradeClosedUpstream = true;
+      resolveUpgradeClosed();
+    });
+    socket.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n");
+  });
   await new Promise((resolve) => apiServer.listen(0, "127.0.0.1", resolve));
   const apiPort = apiServer.address().port;
 
@@ -392,13 +469,44 @@ test("startLocalPortForward proxies loopback HTTP requests, strips hop-by-hop he
   });
 
   try {
-    // Use node:http (not fetch/undici, which drops Connection headers) so the
-    // proxy receives Connection: X-Hop-Secret and Keep-Alive on the wire.
+    // 1. Unauthenticated HTTP request is rejected (401) without reaching upstream.
+    const unauth = await fetch(`${fwd.url}/hello`);
+    assert.equal(unauth.status, 401);
+    assert.equal(upstreamHits, 0);
+
+    // 2. DNS-rebinding Host header is rejected (403) without reaching upstream.
+    const badHost = await new Promise((resolve, reject) => {
+      const req = http.request(
+        {
+          host: "127.0.0.1",
+          port: fwd.localPort,
+          path: "/hello",
+          headers: { Host: "evil.example:5173", "X-Ditto-Forward-Token": fwd.token },
+        },
+        (res) => {
+          res.resume();
+          res.on("end", () => resolve(res.statusCode));
+        },
+      );
+      req.on("error", reject);
+      req.end();
+    });
+    assert.equal(badHost, 403);
+    assert.equal(upstreamHits, 0);
+
+    // 3. Browser launch URL exchanges query token for SameSite=Strict HttpOnly cookie & redirects.
+    const boot = await fetch(fwd.authUrl, { redirect: "manual" });
+    assert.equal(boot.status, 302);
+    assert.match(boot.headers.get("set-cookie") ?? "", /_ditto_fwd_auth=.*HttpOnly; SameSite=Strict/);
+    assert.equal(boot.headers.get("location"), "/");
+
+    // 4. Authenticated HTTP request strips hop-by-hop headers & forward token before reaching upstream.
     const { status, body, headers } = await new Promise((resolve, reject) => {
       const req = http.request(
         `${fwd.url}/hello?x=1`,
         {
           headers: {
+            "X-Ditto-Forward-Token": fwd.token,
             Connection: "X-Hop-Secret",
             "X-Hop-Secret": "strip-me",
             "Keep-Alive": "timeout=5",
@@ -424,11 +532,57 @@ test("startLocalPortForward proxies loopback HTTP requests, strips hop-by-hop he
     assert.equal(seenAuth, "Bearer ditto_mcp_fwd_key");
     assert.equal(seenUrl, "/api/v5/compute/vms/vm-123/ports/5173/proxy/hello?x=1");
     assert.equal(seenCustomHop, undefined);
+    assert.equal(seenFwdToken, undefined);
     assert.equal(headers["x-up-hop"], undefined);
 
-    // Abort local client mid-response -> upstream request must be destroyed.
+    // 5. Cross-origin and unauthenticated WebSocket upgrades are rejected without reaching upstream.
+    const hitsBeforeWs = upstreamHits;
+    const sendRawUpgrade = (extraHeaders) =>
+      new Promise((resolve, reject) => {
+        const sock = net.connect({ host: "127.0.0.1", port: fwd.localPort }, () => {
+          sock.write(
+            `GET /ws HTTP/1.1\r\nHost: 127.0.0.1:${fwd.localPort}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n${extraHeaders}\r\n`,
+          );
+        });
+        let data = "";
+        sock.on("data", (c) => {
+          data += c.toString("utf8");
+          if (data.includes("\r\n\r\n")) {
+            resolve({ header: data.split("\r\n")[0], sock });
+          }
+        });
+        sock.on("error", reject);
+      });
+
+    const crossOriginWs = await sendRawUpgrade(`Origin: https://evil.example\r\nX-Ditto-Forward-Token: ${fwd.token}\r\n`);
+    assert.match(crossOriginWs.header, /403 Forbidden/);
+    crossOriginWs.sock.destroy();
+
+    const unauthWs = await sendRawUpgrade(`Origin: http://127.0.0.1:${fwd.localPort}\r\n`);
+    assert.match(unauthWs.header, /401 Unauthorized/);
+    unauthWs.sock.destroy();
+    assert.equal(upstreamHits, hitsBeforeWs);
+
+    // 6. Same-origin authenticated WebSocket upgrade succeeds and closing client destroys upstream socket.
+    const okWs = await sendRawUpgrade(
+      `Origin: http://127.0.0.1:${fwd.localPort}\r\nX-Ditto-Forward-Token: ${fwd.token}\r\n`,
+    );
+    assert.match(okWs.header, /101 Switching Protocols/);
+    okWs.sock.end();
+    await Promise.race([
+      upgradeClosedPromise,
+      new Promise((_, rej) => setTimeout(() => rej(new Error("upstream upgrade socket was not closed")), 2000)),
+    ]);
+    assert.equal(upgradeClosedUpstream, true);
+
+    // 7. Abort local HTTP client mid-response -> upstream request must be destroyed.
     const ac = new AbortController();
-    const slowPromise = fetch(`${fwd.url}/slow`, { signal: ac.signal }).catch(() => {});
+    const slowPromise = fetch(`${fwd.url}/slow`, {
+      signal: ac.signal,
+      headers: { "X-Ditto-Forward-Token": fwd.token },
+    })
+      .then((res) => res.text())
+      .catch(() => {});
     setTimeout(() => ac.abort(), 40);
     await slowPromise;
     await Promise.race([
@@ -437,6 +591,9 @@ test("startLocalPortForward proxies loopback HTTP requests, strips hop-by-hop he
     ]);
     assert.equal(upstreamAborted, true);
   } finally {
+    for (const sock of apiUpgradeSockets) {
+      sock.destroy();
+    }
     await fwd.close();
     await new Promise((resolve) => {
       apiServer.close(resolve);

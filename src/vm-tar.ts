@@ -1,5 +1,6 @@
 import { spawn, spawnSync } from "node:child_process";
 import { lstatSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 
 export interface GitFileListing {
@@ -23,13 +24,18 @@ export function listGitSyncFiles(dir: string, includeUntracked = false): GitFile
     throw new Error(`refused: ${absDir} is not inside a git work tree`);
   }
 
-  const cached = spawnSync("git", ["-C", absDir, "ls-files", "-z", "--cached"]);
+  const maxBuffer = 256 * 1024 * 1024;
+  const cached = spawnSync("git", ["-C", absDir, "ls-files", "-z", "--cached"], { maxBuffer });
   if (cached.status !== 0) {
-    throw new Error(`git ls-files --cached failed: ${cached.stderr?.toString("utf8").trim() || "unknown error"}`);
+    throw new Error(
+      `git ls-files --cached failed: ${cached.stderr?.toString("utf8").trim() || cached.error?.message || "unknown error"}`,
+    );
   }
-  const others = spawnSync("git", ["-C", absDir, "ls-files", "-z", "--others", "--exclude-standard"]);
+  const others = spawnSync("git", ["-C", absDir, "ls-files", "-z", "--others", "--exclude-standard"], { maxBuffer });
   if (others.status !== 0) {
-    throw new Error(`git ls-files --others failed: ${others.stderr?.toString("utf8").trim() || "unknown error"}`);
+    throw new Error(
+      `git ls-files --others failed: ${others.stderr?.toString("utf8").trim() || others.error?.message || "unknown error"}`,
+    );
   }
 
   const cachedFiles = splitNullStrings(cached.stdout);
@@ -90,14 +96,14 @@ let cachedTarFlags: string[] | undefined;
  */
 export function detectCleanTarFlags(): string[] {
   if (cachedTarFlags !== undefined) return cachedTarFlags;
-  const help = spawnSync("tar", ["--help"], { encoding: "utf8" });
-  const text = `${help.stdout ?? ""}\n${help.stderr ?? ""}`;
   const flags: string[] = [];
-  if (text.includes("--no-xattrs")) {
-    flags.push("--no-xattrs");
-  }
-  if (text.includes("--no-mac-metadata")) {
-    flags.push("--no-mac-metadata");
+  for (const candidate of ["--no-xattrs", "--no-mac-metadata"]) {
+    const probe = spawnSync("tar", [candidate, "-cf", os.devNull, "-T", os.devNull], {
+      stdio: "ignore",
+    });
+    if (probe.status === 0) {
+      flags.push(candidate);
+    }
   }
   cachedTarFlags = flags;
   return flags;
