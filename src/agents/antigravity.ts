@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { TOOL_DENY_HEADER } from "./claude-deny.js";
 import { type McpAttachment, sweepStaleSettings, withClaudeSettings } from "./claude-mcp.js";
+import { DRY_RUN_BRIDGE_URL } from "./antigravity-router-bridge.js";
 import { type HarnessPlan, type PlanInput, apiRootOf } from "./types.js";
 
 /**
@@ -234,10 +235,16 @@ function customGeminiModelEntry(model: string): Record<string, unknown> {
 }
 
 /**
- * Builds the `agy` invocation for Antigravity subscription or CLIProxy launches.
- * `mcpDir` is the private `--add-dir` directory created by `writeAntigravityMcpDir`.
+ * Builds the `agy` invocation for Ditto Router (default, any model), CLIProxy
+ * (`localInference`), or native Antigravity subscription (`mcpOnly`) launches.
+ * - `mcpDir`: private `--add-dir` directory from `writeAntigravityMcpDir`.
+ * - `routerBridge`: per-launch loopback Gemini-to-OpenAI bridge for Ditto Router.
  */
-export function planAntigravity(input: PlanInput, mcpDir?: string): HarnessPlan {
+export function planAntigravity(
+  input: PlanInput,
+  mcpDir?: string,
+  routerBridge?: { baseUrl: string; bridgeKey: string },
+): HarnessPlan {
   const args: string[] = [];
   if (mcpDir) args.push("--add-dir", mcpDir);
   if (input.resumeId) args.push("--resume", input.resumeId);
@@ -250,17 +257,28 @@ export function planAntigravity(input: PlanInput, mcpDir?: string): HarnessPlan 
   args.push(...input.passthrough);
 
   const unattended = input.prompt !== undefined || Boolean(input.unattended);
+  const useGeminiApi = !input.mcpOnly;
   const settings: Record<string, unknown> = {
     // Pin the auth mode for this session even if ~/.gemini/antigravity-cli/settings.json
     // saved a different modelProvider.
-    modelProvider: input.localInference ? "gemini" : "",
+    modelProvider: useGeminiApi ? "gemini" : "",
   };
-  if (input.localInference && input.model) {
+  if (useGeminiApi && input.model) {
     settings.customModelsConfig = customGeminiModelEntry(input.model);
   }
   if (input.mcp) {
     const permissions = antigravityMcpPermissions(input.mcp, unattended);
     if (Object.keys(permissions).length) settings.permissions = permissions;
+  }
+
+  if (input.mcpOnly) {
+    return {
+      command: "agy",
+      args: withClaudeSettings(args, settings, { cwd: input.cwd }),
+      envSet: {},
+      envUnset: [...NATIVE_ENV_UNSET],
+      installHint: "install Antigravity CLI: curl -fsSL https://antigravity.google/cli/install.sh | sh (then `agy login`)",
+    };
   }
 
   if (input.localInference) {
@@ -278,11 +296,18 @@ export function planAntigravity(input: PlanInput, mcpDir?: string): HarnessPlan 
     };
   }
 
+  // Ditto Router mode: point `agy` at the per-launch loopback bridge so any
+  // model supported by Ditto Router (Claude, GPT, Gemini, Grok, aliases, or
+  // the endpoint default) works over Gemini's wire protocol without exposing
+  // the real Ditto endpoint key in `GEMINI_API_KEY`.
   return {
     command: "agy",
     args: withClaudeSettings(args, settings, { cwd: input.cwd }),
-    envSet: {},
-    envUnset: [...NATIVE_ENV_UNSET],
-    installHint: "install Antigravity CLI: curl -fsSL https://antigravity.google/cli/install.sh | sh (then `agy login`)",
+    envSet: {
+      GOOGLE_GEMINI_BASE_URL: routerBridge?.baseUrl ?? DRY_RUN_BRIDGE_URL,
+      GEMINI_API_KEY: routerBridge?.bridgeKey ?? input.apiKey,
+    },
+    envUnset: ["AGY_ADC_AUTH"],
+    installHint: "install Antigravity CLI: curl -fsSL https://antigravity.google/cli/install.sh | sh",
   };
 }

@@ -21,7 +21,7 @@ import {
 import { claudeMcpAttachment, sweepStaleSettings } from "../dist/agents/claude-mcp.js";
 import { cliProxyModel, isAntigravityCliProxyModel } from "../dist/agents/cliproxy.js";
 import { collectInventory } from "../dist/agents/inventory.js";
-import { wantsMcp } from "../dist/agents/launch.js";
+import { resolveAntigravityLaunchDefaults, wantsMcp } from "../dist/agents/launch.js";
 import { childEnv } from "../dist/agents/types.js";
 import { registerHarnessCommands } from "../dist/commands.js";
 import { CLIENT_HEADER, clientHeaders } from "../dist/config.js";
@@ -118,9 +118,9 @@ test("writeAntigravityMcpDir: 0700 dir, 0600 .agents/mcp_config.json, explicit r
   }
 });
 
-test("planAntigravity: subscription flags, --add-dir, --settings merge, and env isolation", () => {
+test("planAntigravity: subscription (--mcp-only) flags, --add-dir, --settings merge, and env isolation", () => {
   const mcp = claudeMcpAttachment(catalog(true), "sess-1");
-  const plan = planAntigravity({ ...base, mcp, mcpApiKey: "mcp-secret", passthrough: ["--effort", "high"] }, "/tmp/ditto-antigravity-1");
+  const plan = planAntigravity({ ...base, mcpOnly: true, mcp, mcpApiKey: "mcp-secret", passthrough: ["--effort", "high"] }, "/tmp/ditto-antigravity-1");
   assert.equal(plan.command, "agy");
   assert.deepEqual(plan.args.slice(0, 4), ["--add-dir", "/tmp/ditto-antigravity-1", "--effort", "high"]);
   const settingsIdx = plan.args.indexOf("--settings");
@@ -137,19 +137,20 @@ test("planAntigravity: subscription flags, --add-dir, --settings merge, and env 
   assert.deepEqual(plan.envUnset, ["GEMINI_API_KEY", "GOOGLE_GEMINI_BASE_URL", "AGY_ADC_AUTH"]);
 
   // Permission modes, resume/continue, model, and prompt.
-  assert.deepEqual(planAntigravity({ ...base, yolo: true, resumeId: "conv-1", model: "gemini-4-neon-high" }).args.slice(0, 5), [
+  assert.deepEqual(planAntigravity({ ...base, mcpOnly: true, yolo: true, resumeId: "conv-1", model: "gemini-4-neon-high" }).args.slice(0, 5), [
     "--resume", "conv-1", "--model", "gemini-4-neon-high", "--dangerously-skip-permissions",
   ]);
-  assert.deepEqual(planAntigravity({ ...base, yellow: true, resumeLast: true }).args.slice(0, 3), [
+  assert.deepEqual(planAntigravity({ ...base, mcpOnly: true, yellow: true, resumeLast: true }).args.slice(0, 3), [
     "--continue", "--mode", "accept-edits",
   ]);
-  assert.deepEqual(planAntigravity({ ...base, plan: true, prompt: "hello" }).args.slice(0, 4), [
+  assert.deepEqual(planAntigravity({ ...base, mcpOnly: true, plan: true, prompt: "hello" }).args.slice(0, 4), [
     "--mode", "plan", "-p", "hello",
   ]);
 
   // Existing user --settings JSON is merged, with Ditto's modelProvider: "" winning.
   const merged = planAntigravity({
     ...base,
+    mcpOnly: true,
     mcp: claudeMcpAttachment(catalog(false), "sess-1"),
     passthrough: ["--settings", JSON.stringify({ modelProvider: "gemini", verbosity: "high", permissions: { allow: ["command(git status)"] } })],
   });
@@ -157,6 +158,31 @@ test("planAntigravity: subscription flags, --add-dir, --settings merge, and env 
   assert.equal(mergedSettings.modelProvider, "");
   assert.equal(mergedSettings.verbosity, "high");
   assert.deepEqual(mergedSettings.permissions.allow, ["command(git status)", "mcp(ditto/*)", "mcp(ditto-github/*)"]);
+});
+
+test("planAntigravity: Ditto Router mode (default) routes any model through loopback bridge without exposing real key", () => {
+  const mcp = claudeMcpAttachment(catalog(false), "sess-1");
+  const plan = planAntigravity(
+    { ...base, model: "anthropic/claude-opus-5.5", mcp, passthrough: [] },
+    "/tmp/ditto-antigravity-3",
+    { baseUrl: "http://127.0.0.1:43210", bridgeKey: "ephemeral-bridge-token" },
+  );
+  assert.equal(plan.command, "agy");
+  assert.ok(plan.args.includes("--model"));
+  assert.equal(plan.args[plan.args.indexOf("--model") + 1], "anthropic/claude-opus-5.5");
+  const settings = JSON.parse(plan.args[plan.args.indexOf("--settings") + 1]);
+  assert.equal(settings.modelProvider, "gemini");
+  assert.deepEqual(settings.customModelsConfig.customModels["anthropic/claude-opus-5.5"], {
+    modelName: "gemini-api://anthropic/claude-opus-5.5",
+    label: "anthropic/claude-opus-5.5",
+    toolFormatterType: "TOOL_FORMATTER_TYPE_NONE",
+  });
+  assert.deepEqual(plan.envSet, {
+    GOOGLE_GEMINI_BASE_URL: "http://127.0.0.1:43210",
+    GEMINI_API_KEY: "ephemeral-bridge-token",
+  });
+  assert.deepEqual(plan.envUnset, ["AGY_ADC_AUTH"]);
+  assert.ok(!JSON.stringify(plan).includes("inf-key"), "real Ditto endpoint key never reaches child env or args");
 });
 
 test("snapshotAntigravityConversations & findNewAntigravityConversation: exact single-new detection", () => {
@@ -202,10 +228,13 @@ test("antigravity routing, MCP default, inventory, and CLI command registration 
   assert.equal(wantsMcp({}, {}, "antigravity"), true);
   assert.equal(wantsMcp({ mcp: false }, {}, "antigravity"), false);
   assert.equal(launcherHarness("antigravity"), "antigravity");
-  assert.deepEqual(supportedRoutes("antigravity"), ["cliproxy", "native"]);
-  assert.equal(inferenceRoute("antigravity", {}), "native");
+  assert.deepEqual(supportedRoutes("antigravity"), ["router", "cliproxy", "native"]);
+  assert.equal(inferenceRoute("antigravity", {}), "router");
   assert.equal(inferenceRoute("antigravity", { mcpOnly: true }), "native");
   assert.equal(inferenceRoute("antigravity", { cliproxy: true }), "cliproxy");
+  assert.equal(resolveAntigravityLaunchDefaults({}, { antigravity_inference: "native" }).mcpOnly, true);
+  assert.equal(resolveAntigravityLaunchDefaults({ mcpOnly: false }, { antigravity_inference: "native" }).mcpOnly, false);
+  assert.equal(resolveAntigravityLaunchDefaults({ cliproxy: true }, { antigravity_inference: "native" }).mcpOnly, false);
 
   const invDown = await collectInventory({}, {
     env: { PATH: "/fake/bin" },
@@ -222,7 +251,7 @@ test("antigravity routing, MCP default, inventory, and CLI command registration 
   assert.equal(agyDown.installed, true);
   assert.equal(agyDown.version, "1.5.29");
   assert.equal(agyDown.signedIn, null);
-  assert.deepEqual(agyDown.inference, ["native"]);
+  assert.deepEqual(agyDown.inference, ["router", "native"]);
   assert.equal(agyDown.models.cliproxy, undefined);
   assert.equal(agyDown.startable, false);
 
@@ -237,19 +266,19 @@ test("antigravity routing, MCP default, inventory, and CLI command registration 
   });
   const agyUp = invUp.harnesses.find((h) => h.id === "antigravity");
   assert.ok(agyUp);
-  assert.deepEqual(agyUp.inference, ["cliproxy", "native"]);
+  assert.deepEqual(agyUp.inference, ["router", "cliproxy", "native"]);
   assert.deepEqual(agyUp.models.cliproxy, ["gemini-4-neon", "gemini-4-hydrogen-high"]);
   assert.equal(agyUp.startable, false);
 
-  // Remote session.start refuses antigravity (including cliproxy) even if an
-  // inventory entry were forged with startable: true, because antigravity is
-  // not in STARTABLE_HARNESSES.
+  // Remote session.start refuses antigravity (including router and cliproxy)
+  // even if an inventory entry were forged with startable: true, because
+  // antigravity is not in STARTABLE_HARNESSES.
   const forgedInv = {
     ...invUp,
     projects: [{ name: "app", path: "/tmp/app", git: true }],
     harnesses: invUp.harnesses.map((h) => (h.id === "antigravity" ? { ...h, startable: true } : h)),
   };
-  for (const inf of ["cliproxy", "native"]) {
+  for (const inf of ["router", "cliproxy", "native"]) {
     assert.throws(
       () => planSessionStart(
         { type: "session.start", requestId: "6f1c2e4a-1b2c-4d5e-8f90-1234567890ab", harness: "antigravity", project: "app", inference: inf },
@@ -268,6 +297,8 @@ test("antigravity routing, MCP default, inventory, and CLI command registration 
   const optFlags = cmd.options.map((o) => o.long);
   assert.ok(optFlags.includes("--cliproxy"));
   assert.ok(optFlags.includes("--no-cliproxy"));
+  assert.ok(optFlags.includes("--mcp-only"));
+  assert.ok(optFlags.includes("--no-mcp-only"));
 });
 
 test("cliProxyModel for antigravity prefers coding Gemini models and honors explicit --model", () => {
@@ -592,15 +623,15 @@ console.log(JSON.stringify({
     assert.equal(saved.model, "gemini-4-hydrogen-medium");
     assert.ok(!savedRaw.includes(LOCAL_KEY) && !savedRaw.includes(CLOUD_KEY));
 
-    // 3. --cliproxy --no-mcp works without attaching an MCP workspace; native --no-mcp still fails.
+    // 3. --cliproxy --no-mcp works without attaching an MCP workspace; --mcp-only --no-mcp fails.
     const noMcp = await runCli(["antigravity", "--cliproxy", "--no-mcp", "--endpoint", ALPHA.slug, "-p", "hi"]);
     assert.equal(noMcp.status, 0, noMcp.stderr);
     assert.equal(JSON.parse(noMcp.stdout).mcpAuth, null);
-    const nativeNoMcp = await runCli(["antigravity", "--no-mcp", "--endpoint", ALPHA.slug, "--dry-run"]);
+    const nativeNoMcp = await runCli(["antigravity", "--mcp-only", "--no-mcp", "--endpoint", ALPHA.slug, "--dry-run"]);
     assert.equal(nativeNoMcp.status, 1);
-    assert.match(nativeNoMcp.stderr, /--no-mcp would attach nothing/);
+    assert.match(nativeNoMcp.stderr, /--mcp-only requires Claude Code or Antigravity with MCP tools enabled/);
 
-    // 4. Resume retains CLIProxy; --no-cliproxy switches back to native (recording mcpOnly: true); native session + --cliproxy switches to CLIProxy.
+    // 4. Resume retains CLIProxy; --no-cliproxy switches to Router; --mcp-only switches to native (persisting mcpOnly: true); --no-mcp-only switches back to Router; --cliproxy switches back to CLIProxy.
     const convId = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
     const sessionsDir = path.join(fakeCfg, "sessions");
     writeFileSync(
@@ -624,7 +655,11 @@ console.log(JSON.stringify({
     assert.equal(resumedCp.status, 0, resumedCp.stderr);
     assert.equal(JSON.parse(resumedCp.stdout).inference, "cliproxy");
 
-    const switchedNative = await runCli(["antigravity", "--resume", "res-cp", "--no-cliproxy", "-p", "hi"]);
+    const switchedRouter = await runCli(["antigravity", "--resume", "res-cp", "--no-cliproxy", "--dry-run"]);
+    assert.equal(switchedRouter.status, 0, switchedRouter.stderr);
+    assert.equal(JSON.parse(switchedRouter.stdout).inference, "router");
+
+    const switchedNative = await runCli(["antigravity", "--resume", "res-cp", "--mcp-only", "-p", "hi"]);
     assert.equal(switchedNative.status, 0, switchedNative.stderr);
     const nativeSeen = JSON.parse(switchedNative.stdout);
     assert.equal(nativeSeen.base, undefined);
@@ -632,7 +667,15 @@ console.log(JSON.stringify({
     assert.equal(JSON.parse(nativeSeen.args[nativeSeen.args.indexOf("--settings") + 1]).modelProvider, "");
     const switchedRecord = JSON.parse(readFileSync(path.join(sessionsDir, "res-cp.json"), "utf8"));
     assert.equal(switchedRecord.cliproxy, undefined);
-    assert.equal(switchedRecord.mcpOnly, true, "switching from CLIProxy to native must persist mcpOnly: true");
+    assert.equal(switchedRecord.mcpOnly, true, "switching to --mcp-only must persist mcpOnly: true");
+
+    const nativeStaysNative = await runCli(["antigravity", "--resume", "res-cp", "--dry-run"]);
+    assert.equal(nativeStaysNative.status, 0, nativeStaysNative.stderr);
+    assert.equal(JSON.parse(nativeStaysNative.stdout).inference, "native");
+
+    const nativeToRouter = await runCli(["antigravity", "--resume", "res-cp", "--no-mcp-only", "--dry-run"]);
+    assert.equal(nativeToRouter.status, 0, nativeToRouter.stderr);
+    assert.equal(JSON.parse(nativeToRouter.stdout).inference, "router");
 
     const switchedBackCp = await runCli(["antigravity", "--resume", "res-cp", "--cliproxy", "--dry-run"]);
     assert.equal(switchedBackCp.status, 0, switchedBackCp.stderr);
@@ -664,6 +707,169 @@ console.log(JSON.stringify({
   } finally {
     proxyServer.closeAllConnections();
     proxyServer.close();
+    cloudServer.closeAllConnections();
+    cloudServer.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("heyditto antigravity Ditto Router end-to-end: any model, default slug, --no-mcp, bridge auth isolation, and cleanup", async () => {
+  const CLOUD_KEY = MINTED_PLAINTEXT;
+  const cloudCalls = [];
+
+  const cloudServer = http.createServer((req, res) => {
+    let body = "";
+    req.on("data", (c) => (body += c));
+    req.on("end", () => {
+      cloudCalls.push({ method: req.method, url: req.url, headers: req.headers, body });
+      const json = (status, payload) => {
+        res.setHeader("content-type", "application/json");
+        res.statusCode = status;
+        res.end(payload === undefined ? "" : JSON.stringify(payload));
+      };
+      if (req.url === "/api/v5/inference/endpoints" && req.method === "GET") {
+        return json(200, { baseUrl: `http://127.0.0.1:${cloudServer.address().port}/v1`, endpoints: [ALPHA], limit: 5, used: 1 });
+      }
+      if (listEndpointsStubHandler(req, json)) return;
+      if (req.url === `/api/v5/inference/endpoints/${ALPHA.id}/keys` && req.method === "POST") {
+        return json(201, {
+          id: "key-agy-router",
+          endpointId: ALPHA.id,
+          name: "cli:antigravity:test",
+          keyHint: "rt99",
+          key: CLOUD_KEY,
+          expiresAt: "2027-09-05T00:00:00Z",
+          spendLimitTokens: null,
+          spendPeriod: "never",
+        });
+      }
+      if (req.url === "/v1/mcp" && req.method === "GET") {
+        return json(200, catalog(false));
+      }
+      if (req.url === "/v1/chat/completions" && req.method === "POST") {
+        const reqJson = JSON.parse(body);
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: `MODEL=${reqJson.model}` }, finish_reason: "stop" }] })}\n\n`);
+        res.write(`data: ${JSON.stringify({ choices: [], usage: { prompt_tokens: 15, completion_tokens: 5, total_tokens: 20 } })}\n\n`);
+        res.write("data: [DONE]\n\n");
+        res.end();
+        return;
+      }
+      if (req.url === `/api/v5/inference/endpoints/${ALPHA.id}/keys/key-agy-router` && req.method === "DELETE") {
+        return json(204);
+      }
+      json(404, {});
+    });
+  });
+
+  await new Promise((resolve) => cloudServer.listen(0, "127.0.0.1", resolve));
+  const cloudUrl = `http://127.0.0.1:${cloudServer.address().port}`;
+
+  const root = mkdtempSync(path.join(os.tmpdir(), "agy-router-e2e-"));
+  const fakeBin = path.join(root, "bin");
+  const fakeTmp = path.join(root, "tmp");
+  const fakeCfg = path.join(root, "cfg");
+  const fakeHome = path.join(root, "home");
+  mkdirSync(fakeBin, { recursive: true });
+  mkdirSync(fakeTmp, { recursive: true });
+  mkdirSync(fakeCfg, { recursive: true });
+  mkdirSync(fakeHome, { recursive: true });
+
+  const fakeAgy = path.join(fakeBin, "agy");
+  writeFileSync(
+    fakeAgy,
+    `#!${process.execPath}
+if (process.argv.includes("--version")) {
+  console.log("antigravity 1.5.29");
+  process.exit(0);
+}
+const args = process.argv.slice(2);
+const model = args[args.indexOf("--model") + 1];
+const base = process.env.GOOGLE_GEMINI_BASE_URL;
+const key = process.env.GEMINI_API_KEY;
+(async () => {
+  const res = await fetch(\`\${base}/v1beta/models/\${model}:streamGenerateContent?alt=sse\`, {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-goog-api-key": key },
+    body: JSON.stringify({ contents: [{ role: "user", parts: [{ text: "hello" }] }] }),
+  });
+  const text = await res.text();
+  console.log(JSON.stringify({ status: res.status, model, base, key, hasAddDir: args.includes("--add-dir"), text }));
+})();
+`,
+    { mode: 0o755 },
+  );
+
+  const entry = path.resolve(import.meta.dirname, "..", "dist", "entry.js");
+  const runCli = (args) =>
+    new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, [entry, ...args], {
+        cwd: root,
+        env: {
+          ...process.env,
+          HOME: fakeHome,
+          PATH: `${fakeBin}${path.delimiter}${process.env.PATH ?? ""}`,
+          TMPDIR: fakeTmp,
+          DITTO_API_BASE: cloudUrl,
+          DITTO_API_KEY: "ditto_mcp_test",
+          DITTO_CONFIG_DIR: fakeCfg,
+          DITTO_CLI_AUTO_UPDATE: "0",
+          NO_COLOR: "1",
+        },
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      let stdout = "";
+      let stderr = "";
+      child.stdout.setEncoding("utf8");
+      child.stderr.setEncoding("utf8");
+      child.stdout.on("data", (d) => (stdout += d));
+      child.stderr.on("data", (d) => (stderr += d));
+      child.on("error", reject);
+      child.on("close", (status) => resolve({ status, stdout, stderr }));
+    });
+
+  try {
+    // 1. Dry-run defaults to Ditto Router with placeholder bridge URL and masked key.
+    const dry = await runCli(["antigravity", "--dry-run", "--endpoint", ALPHA.slug, "--model", "anthropic/claude-opus-5.5"]);
+    assert.equal(dry.status, 0, dry.stderr);
+    const dryPlan = JSON.parse(dry.stdout);
+    assert.equal(dryPlan.inference, "router");
+    assert.equal(dryPlan.env.GOOGLE_GEMINI_BASE_URL, "http://127.0.0.1:<router-bridge>");
+    assert.equal(dryPlan.env.GEMINI_API_KEY, "<key>");
+    assert.ok(!`${dry.stdout}${dry.stderr}`.includes(CLOUD_KEY));
+
+    // 2. Real launch with explicit non-Gemini model routes through loopback bridge to Ditto Router.
+    const explicit = await runCli(["antigravity", "--endpoint", ALPHA.slug, "--model", "anthropic/claude-opus-5.5", "-p", "hi"]);
+    assert.equal(explicit.status, 0, explicit.stderr);
+    const seen = JSON.parse(explicit.stdout);
+    assert.equal(seen.status, 200);
+    assert.equal(seen.model, "anthropic/claude-opus-5.5");
+    assert.ok(seen.base.startsWith("http://127.0.0.1:"));
+    assert.notEqual(seen.key, CLOUD_KEY, "bridgeKey isolates real Ditto endpoint key from child env");
+    assert.equal(seen.hasAddDir, true);
+    assert.match(seen.text, /MODEL=anthropic\/claude-opus-5\.5/);
+
+    const chatCall = cloudCalls.find((c) => c.url === "/v1/chat/completions");
+    assert.ok(chatCall);
+    assert.equal(chatCall.headers.authorization, `Bearer ${CLOUD_KEY}`);
+    assert.equal(chatCall.headers["x-ditto-harness"], "antigravity");
+    assert.equal(chatCall.headers["x-ditto-harness-version"], "1.5.29");
+    assert.equal(chatCall.headers["x-ditto-tool-surface"], "mcp");
+    assert.ok(cloudCalls.some((c) => c.method === "DELETE"));
+    assert.deepEqual(readdirSync(fakeTmp).filter((n) => n.startsWith("ditto-antigravity-")), []);
+
+    // 3. Default model (no --model) with --no-mcp sends endpoint slug and omits X-Ditto-Tool-Surface & --add-dir.
+    cloudCalls.length = 0;
+    const defNoMcp = await runCli(["antigravity", "--endpoint", ALPHA.slug, "--no-mcp", "-p", "hi"]);
+    assert.equal(defNoMcp.status, 0, defNoMcp.stderr);
+    const seenDef = JSON.parse(defNoMcp.stdout);
+    assert.equal(seenDef.status, 200);
+    assert.equal(seenDef.model, ALPHA.slug);
+    assert.equal(seenDef.hasAddDir, false);
+    assert.match(seenDef.text, new RegExp(`MODEL=${ALPHA.slug}`));
+    const defChatCall = cloudCalls.find((c) => c.url === "/v1/chat/completions");
+    assert.equal(defChatCall.headers["x-ditto-tool-surface"], undefined);
+  } finally {
     cloudServer.closeAllConnections();
     cloudServer.close();
     rmSync(root, { recursive: true, force: true });

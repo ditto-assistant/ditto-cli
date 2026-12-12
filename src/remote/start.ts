@@ -51,6 +51,7 @@ export function launcherHarness(id: HarnessName): Harness | undefined {
 export function supportedRoutes(id: HarnessName): InferenceRoute[] {
   switch (id) {
     case "claude-code":
+    case "antigravity":
       return ["router", "cliproxy", "native"];
     case "codex":
       return ["router", "cliproxy"];
@@ -59,8 +60,6 @@ export function supportedRoutes(id: HarnessName): InferenceRoute[] {
       return ["router"];
     case "cursor":
       return ["native"];
-    case "antigravity":
-      return ["cliproxy", "native"];
     default:
       return [];
   }
@@ -69,7 +68,6 @@ export function supportedRoutes(id: HarnessName): InferenceRoute[] {
 /** The route a launch with these options uses. */
 export function inferenceRoute(harness: Harness, options: { cliproxy?: boolean; mcpOnly?: boolean }): InferenceRoute {
   if (harness === "cursor" || options.mcpOnly) return "native";
-  if (harness === "antigravity") return options.cliproxy ? "cliproxy" : "native";
   return options.cliproxy ? "cliproxy" : "router";
 }
 

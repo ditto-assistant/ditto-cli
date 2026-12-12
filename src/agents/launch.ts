@@ -40,6 +40,7 @@ import {
   snapshotAntigravityConversations,
   writeAntigravityMcpDir,
 } from "./antigravity.js";
+import { type AntigravityRouterBridge, startAntigravityRouterBridge } from "./antigravity-router-bridge.js";
 import { planCodex } from "./codex.js";
 import { createCursorChat, planCursor, writeCursorPlugin } from "./cursor.js";
 import { findOpencodeSession, planOpencode } from "./opencode.js";
@@ -180,6 +181,12 @@ export function resolveClaudeLaunchDefaults(options: LaunchOptions, defaults: Re
   return { ...options, mcpOnly, remoteTransport };
 }
 
+/** Explicit flags (or resumed choices) win over repo/cloud Antigravity launch defaults. */
+export function resolveAntigravityLaunchDefaults(options: LaunchOptions, defaults: Record<string, unknown> = {}): LaunchOptions {
+  const mcpOnly = options.cliproxy ? false : options.mcpOnly ?? (defaults.antigravity_inference === "native");
+  return { ...options, mcpOnly };
+}
+
 const DRY_RUN_KEY = "ditto_inf_<minted-at-launch>";
 
 /** Harnesses that can attach an endpoint's tools as their own MCP servers. */
@@ -189,7 +196,7 @@ export const MCP_HARNESSES: readonly Harness[] = ["claude", "codex", "grok", "cu
  * Harnesses whose own service runs inference: Ditto supplies only the
  * endpoint's tools as MCP servers, so a launch without them is pointless.
  */
-const MCP_ONLY_HARNESSES: readonly Harness[] = ["cursor", "antigravity"];
+const MCP_ONLY_HARNESSES: readonly Harness[] = ["cursor"];
 
 /**
  * Harnesses without a hook bridge (remote/hooks.ts): Remote Control needs
@@ -292,12 +299,19 @@ function logResumeHint(harness: Harness, sessionId: string): void {
   writeNote(`${c("dim", "ditto:")} resume this session with:\n\n  ${c(["bold", "green"], `heyditto ${harness} --resume ${sessionId}`)}\n\n`);
 }
 
-function planFor(harness: Harness, input: PlanInput, grokHome?: string, cursorPlugin?: string, antigravityMcpDir?: string): HarnessPlan {
+function planFor(
+  harness: Harness,
+  input: PlanInput,
+  grokHome?: string,
+  cursorPlugin?: string,
+  antigravityMcpDir?: string,
+  antigravityBridge?: AntigravityRouterBridge,
+): HarnessPlan {
   if (harness === "claude") return planClaude(input);
   if (harness === "grok") return planGrok(input, grokHome ?? "");
   if (harness === "cursor") return planCursor(input, cursorPlugin);
   if (harness === "opencode") return planOpencode(input);
-  if (harness === "antigravity") return planAntigravity(input, antigravityMcpDir);
+  if (harness === "antigravity") return planAntigravity(input, antigravityMcpDir, antigravityBridge);
   return planCodex(input);
 }
 
@@ -661,9 +675,6 @@ export async function launchHarness(harness: Harness, rawArgs: string[], options
   if (options.cliproxy && harness !== "claude" && harness !== "codex" && harness !== "antigravity") {
     throw new Error("--cliproxy is supported for claude, codex and antigravity");
   }
-  if (harness === "antigravity" && !options.cliproxy && options.mcp === false) {
-    throw new Error(`${AGENT_LABELS[harness]} gets Ditto only as MCP tools; --no-mcp would attach nothing`);
-  }
   if (options.cliproxy && options.budget !== undefined) throw new Error("--budget cannot cap CLIProxy subscription inference; configure limits in your local proxy instead");
   // The flag is explicit, so it fails where it cannot apply; the environment
   // fallback is ambient (a T3 launcher, a shell profile) and simply does not
@@ -758,7 +769,8 @@ export async function launchHarness(harness: Harness, rawArgs: string[], options
   // beat the endpoint's saved options for this launch.
   endpoint = { ...endpoint, providerOptions: { ...endpoint.providerOptions, ...repoLaunchDefaults } };
   if (harness === "claude") options = resolveClaudeLaunchDefaults(options, endpoint.providerOptions);
-  const mcpOnlyHarness = harness === "cursor" || (harness === "antigravity" && !proxy);
+  if (harness === "antigravity") options = resolveAntigravityLaunchDefaults(options, endpoint.providerOptions);
+  const mcpOnlyHarness = MCP_ONLY_HARNESSES.includes(harness);
   if (!options.mcpOnly && !proxy && !mcpOnlyHarness) await assertEndpointActive(endpoint);
   if (options.mcpOnly && ((harness !== "claude" && harness !== "antigravity") || options.mcp === false)) {
     throw new Error("--mcp-only requires Claude Code or Antigravity with MCP tools enabled");
@@ -870,7 +882,7 @@ export async function launchHarness(harness: Harness, rawArgs: string[], options
   // Read once per launch and reused by every turn.
   const harnessVersion = await harnessVersionProbe;
 
-  if (mcpOnlyHarness && !mcp && key) {
+  if ((mcpOnlyHarness || (harness === "antigravity" && options.mcpOnly)) && !mcp && key) {
     if (!options.keepKey) await revokeKey(endpoint.id, key.id).catch(() => log(`could not revoke session key …${key.keyHint}; it expires in ${expiresIn}`));
     throw new Error(`${endpoint.slug} has no tools to attach, and ${AGENT_LABELS[harness]} gets nothing else from Ditto`);
   }
@@ -892,17 +904,29 @@ export async function launchHarness(harness: Harness, rawArgs: string[], options
     }
   }
 
-  // Antigravity CLI loads the attachment from a private `--add-dir` workspace (antigravity.ts).
-  // Any failure between writing the secret-bearing directory / minting the key
-  // and entering the launch `try/finally` (for example invalid `--settings`
-  // during planning or a `writeSession` failure) must clean up both.
+  // Antigravity CLI loads MCP tools from a private `--add-dir` workspace
+  // (antigravity.ts) and routes Ditto Router inference through a per-launch
+  // loopback bridge (antigravity-router-bridge.ts). Any failure between creating
+  // those resources / minting the key and entering the launch `try/finally` must
+  // clean up every resource and revoke the key.
   let antigravityMcpDir: string | undefined;
+  let antigravityBridge: AntigravityRouterBridge | undefined;
   let plan: HarnessPlan;
   let explicitLaunchTitle: string | undefined;
   let nextRecord: SessionRecord | undefined;
   try {
     if (harness === "antigravity" && mcp && key?.key) {
       antigravityMcpDir = writeAntigravityMcpDir(mcp, key.key, options.prompt !== undefined || Boolean(options.headless));
+    }
+    if (harness === "antigravity" && !options.dryRun && !proxy && !options.mcpOnly && key?.key) {
+      antigravityBridge = await startAntigravityRouterBridge({
+        baseUrl: catalog.baseUrl,
+        apiKey: key.key,
+        sessionId,
+        harnessVersion,
+        mcpAttached: Boolean(mcp),
+        defaultModel: endpoint.slug,
+      });
     }
 
     plan = planFor(harness, {
@@ -913,8 +937,9 @@ export async function launchHarness(harness: Harness, rawArgs: string[], options
       autoModeClassifierModel: classifier.model,
       sessionId,
       harnessVersion,
-      // OpenCode needs a model id to address; the endpoint slug routes to its default.
-      model: model ?? (harness === "opencode" ? endpoint.slug : undefined),
+      // OpenCode and Antigravity Router launches need a model id to address;
+      // the endpoint slug routes to the endpoint's configured default model.
+      model: model ?? (harness === "opencode" || (harness === "antigravity" && !proxy && !options.mcpOnly) ? endpoint.slug : undefined),
       resumeId,
       resumeLast,
       prompt: options.prompt,
@@ -929,7 +954,7 @@ export async function launchHarness(harness: Harness, rawArgs: string[], options
       remoteTransport: options.remoteTransport,
       cwd,
       env: process.env,
-    }, grokHome, cursorPlugin, antigravityMcpDir);
+    }, grokHome, cursorPlugin, antigravityMcpDir, antigravityBridge);
 
     // Cursor's -p rejects every MCP call it cannot ask about unless --force (planCursor).
     const cursorPRejectsMcp = harness === "cursor" && Boolean(mcp) && options.prompt !== undefined && !options.yolo;
@@ -1007,13 +1032,14 @@ export async function launchHarness(harness: Harness, rawArgs: string[], options
       createdAt: record?.createdAt ?? now,
       lastLaunchedAt: now,
       launches: (record?.launches ?? 0) + 1,
-      mcpOnly: harness === "antigravity" ? !proxy : options.mcpOnly,
+      mcpOnly: options.mcpOnly,
       cliproxy: proxy?.baseUrl,
       remoteTransport: options.remoteTransport,
       ...(explicitLaunchTitle ? { explicitLaunchTitle } : {}),
     };
     await writeSession(nextRecord);
   } catch (err) {
+    await antigravityBridge?.close();
     removeAntigravityMcpDir(antigravityMcpDir);
     if (key && !options.keepKey) {
       await revokeKey(endpoint.id, key.id).catch(() => log(`could not revoke session key …${key.keyHint}; it expires in ${expiresIn}`));
@@ -1084,6 +1110,7 @@ export async function launchHarness(harness: Harness, rawArgs: string[], options
       exitCode = await terminalFallback(plan, { cwd, sessionId, harnessSessionId, record: nextRecord, announce });
     }
   } finally {
+    await antigravityBridge?.close();
     removeAntigravityMcpDir(antigravityMcpDir);
     titleWatcher?.stop();
     process.stderr.write("\n");
