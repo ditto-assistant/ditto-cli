@@ -33,6 +33,13 @@ import { resolveClaudeResume, transcriptCwd } from "./claude-resume.js";
 import { type ClaudeTranscript, findTranscriptById, isUuid, listTranscriptsIn } from "./claude-transcripts.js";
 import { watchClaudeSessionTitle } from "./claude-title-sync.js";
 import { type ClaudeHookAttachment, claudeHookAttachment } from "./claude-hooks.js";
+import {
+  findNewAntigravityConversation,
+  planAntigravity,
+  removeAntigravityMcpDir,
+  snapshotAntigravityConversations,
+  writeAntigravityMcpDir,
+} from "./antigravity.js";
 import { planCodex } from "./codex.js";
 import { createCursorChat, planCursor, writeCursorPlugin } from "./cursor.js";
 import { findOpencodeSession, planOpencode } from "./opencode.js";
@@ -176,19 +183,22 @@ export function resolveClaudeLaunchDefaults(options: LaunchOptions, defaults: Re
 const DRY_RUN_KEY = "ditto_inf_<minted-at-launch>";
 
 /** Harnesses that can attach an endpoint's tools as their own MCP servers. */
-export const MCP_HARNESSES: readonly Harness[] = ["claude", "codex", "grok", "cursor", "opencode"];
+export const MCP_HARNESSES: readonly Harness[] = ["claude", "codex", "grok", "cursor", "opencode", "antigravity"];
 
 /**
  * Harnesses whose own service runs inference: Ditto supplies only the
  * endpoint's tools as MCP servers, so a launch without them is pointless.
  */
-const MCP_ONLY_HARNESSES: readonly Harness[] = ["cursor"];
+const MCP_ONLY_HARNESSES: readonly Harness[] = ["cursor", "antigravity"];
 
 /**
  * Harnesses without a hook bridge (remote/hooks.ts): Remote Control needs
- * their turn boundaries, and --headless and --yellow have no equivalent.
+ * their turn boundaries, and --headless has no equivalent.
  */
-const LOCAL_ONLY_HARNESSES: readonly Harness[] = ["cursor", "opencode"];
+const LOCAL_ONLY_HARNESSES: readonly Harness[] = ["cursor", "opencode", "antigravity"];
+
+/** Harnesses with no accept-edits permission mode (`--yellow`). */
+const NO_YELLOW_HARNESSES: readonly Harness[] = ["cursor", "opencode"];
 
 /**
  * `--mcp` / `--no-mcp`, else the endpoint's `<harness>_tool_surface`, else
@@ -260,7 +270,14 @@ function mcpBanner(mcp: ClaudeMcpAttachment | undefined, opts: { dryRun?: boolea
   return `mcp ${c("dim", `(${mcp.servers} servers, ${mcp.tools} tools; ${note})`)}`;
 }
 
-const AGENT_LABELS: Record<Harness, string> = { claude: "Claude Code", codex: "Codex", grok: "Grok", cursor: "Cursor CLI", opencode: "OpenCode" };
+const AGENT_LABELS: Record<Harness, string> = {
+  claude: "Claude Code",
+  codex: "Codex",
+  grok: "Grok",
+  cursor: "Cursor CLI",
+  opencode: "OpenCode",
+  antigravity: "Antigravity",
+};
 
 function log(line: string, options?: NoteOptions): void {
   writeNote(`${c("dim", "ditto:")} ${line}\n`, options);
@@ -275,11 +292,12 @@ function logResumeHint(harness: Harness, sessionId: string): void {
   writeNote(`${c("dim", "ditto:")} resume this session with:\n\n  ${c(["bold", "green"], `heyditto ${harness} --resume ${sessionId}`)}\n\n`);
 }
 
-function planFor(harness: Harness, input: PlanInput, grokHome?: string, cursorPlugin?: string): HarnessPlan {
+function planFor(harness: Harness, input: PlanInput, grokHome?: string, cursorPlugin?: string, antigravityMcpDir?: string): HarnessPlan {
   if (harness === "claude") return planClaude(input);
   if (harness === "grok") return planGrok(input, grokHome ?? "");
   if (harness === "cursor") return planCursor(input, cursorPlugin);
   if (harness === "opencode") return planOpencode(input);
+  if (harness === "antigravity") return planAntigravity(input, antigravityMcpDir);
   return planCodex(input);
 }
 
@@ -564,9 +582,11 @@ export async function launchHarness(harness: Harness, rawArgs: string[], options
   const expiresIn = parseExpiry(options.expires);
   if (options.plan && harness === "codex") throw new Error("--plan is not supported for codex");
   if (MCP_ONLY_HARNESSES.includes(harness) && options.mcp === false) throw new Error(`${AGENT_LABELS[harness]} gets Ditto only as MCP tools; --no-mcp would attach nothing`);
-  if (LOCAL_ONLY_HARNESSES.includes(harness)) {
-    if (options.headless) throw new Error(`--headless is not supported for ${AGENT_LABELS[harness]} yet`);
-    if (options.yellow) throw new Error(`--yellow is not supported for ${AGENT_LABELS[harness]}; use --yolo or its own prompts`);
+  if (LOCAL_ONLY_HARNESSES.includes(harness) && options.headless) {
+    throw new Error(`--headless is not supported for ${AGENT_LABELS[harness]} yet`);
+  }
+  if (NO_YELLOW_HARNESSES.includes(harness) && options.yellow) {
+    throw new Error(`--yellow is not supported for ${AGENT_LABELS[harness]}; use --yolo or its own prompts`);
   }
   if ([options.yolo, options.yellow, options.plan].filter(Boolean).length > 1) {
     throw new Error("choose only one of --yolo, --yellow, --plan");
@@ -638,7 +658,7 @@ export async function launchHarness(harness: Harness, rawArgs: string[], options
       throw new Error("--remote-start-id needs a remote-control-capable harness with remote control on (it links a cloud start request to this session)");
     }
   }
-  if (options.cliproxy && harness === "grok") throw new Error("--cliproxy is supported for claude and codex");
+  if (options.cliproxy && harness !== "claude" && harness !== "codex") throw new Error("--cliproxy is supported for claude and codex");
   if (options.cliproxy && options.budget !== undefined) throw new Error("--budget cannot cap CLIProxy subscription inference; configure limits in your local proxy instead");
   // The flag is explicit, so it fails where it cannot apply; the environment
   // fallback is ambient (a T3 launcher, a shell profile) and simply does not
@@ -672,7 +692,7 @@ export async function launchHarness(harness: Harness, rawArgs: string[], options
   // probe overlaps the key and MCP setup below instead of delaying the
   // launch. It never rejects: unreadable means the header is left out,
   // never guessed. grok has no version-specific prompts.
-  const harnessVersionProbe = harness === "grok" || MCP_ONLY_HARNESSES.includes(harness) ? Promise.resolve(undefined) : readHarnessVersion(harness);
+  const harnessVersionProbe = harness === "grok" || MCP_ONLY_HARNESSES.includes(harness) ? Promise.resolve(undefined) : readHarnessVersion(probe.command);
 
   let cwd = process.cwd();
   let worktreePath: string | undefined;
@@ -735,7 +755,9 @@ export async function launchHarness(harness: Harness, rawArgs: string[], options
   if (harness === "claude") options = resolveClaudeLaunchDefaults(options, endpoint.providerOptions);
   const mcpOnlyHarness = MCP_ONLY_HARNESSES.includes(harness);
   if (!options.mcpOnly && !proxy && !mcpOnlyHarness) await assertEndpointActive(endpoint);
-  if (options.mcpOnly && (harness !== "claude" || options.mcp === false)) throw new Error("--mcp-only requires Claude Code with MCP tools enabled");
+  if (options.mcpOnly && ((harness !== "claude" && harness !== "antigravity") || options.mcp === false)) {
+    throw new Error("--mcp-only requires Claude Code or Antigravity with MCP tools enabled");
+  }
   if (options.remoteTransport === "channels" && (!options.mcpOnly || options.headless || remoteMode(options) === "off" || options.prompt !== undefined)) throw new Error("MCP Channels requires an interactive `heyditto claude --mcp-only` session with remote control enabled");
 
   // A Claude session first seen here keeps its own id as the Ditto session id,
@@ -749,8 +771,12 @@ export async function launchHarness(harness: Harness, rawArgs: string[], options
   // OpenCode: the session it created is recorded when the launch ends. Without
   // an id, --continue would pick whichever conversation in the directory is
   // newest, so a resume by name refuses instead (-c is that choice made openly).
-  if ((harness === "cursor" || harness === "opencode") && record && !record.harnessSessionId) {
-    const hint = harness === "cursor" ? "cursor-agent --resume (a picker)" : "heyditto opencode -c (OpenCode's newest conversation here)";
+  if ((harness === "cursor" || harness === "opencode" || harness === "antigravity") && record && !record.harnessSessionId) {
+    const hint = harness === "cursor"
+      ? "cursor-agent --resume (a picker)"
+      : harness === "antigravity"
+        ? "heyditto antigravity -c (Antigravity's newest conversation here)"
+        : "heyditto opencode -c (OpenCode's newest conversation here)";
     throw new Error(`session ${record.id} has no ${AGENT_LABELS[harness]} conversation id to resume; start a new one, or reopen it with ${hint}`);
   }
   // When OpenCode's session is looked up after the launch: only one created since then.
@@ -861,6 +887,17 @@ export async function launchHarness(harness: Harness, rawArgs: string[], options
     }
   }
 
+  // Antigravity CLI loads the attachment from a private `--add-dir` workspace (antigravity.ts).
+  let antigravityMcpDir: string | undefined;
+  if (harness === "antigravity" && mcp && key?.key) {
+    try {
+      antigravityMcpDir = writeAntigravityMcpDir(mcp, key.key, options.prompt !== undefined || Boolean(options.headless));
+    } catch (err) {
+      if (!options.keepKey) await revokeKey(endpoint.id, key.id).catch(() => log(`could not revoke session key …${key.keyHint}; it expires in ${expiresIn}`));
+      throw err;
+    }
+  }
+
   const plan = planFor(harness, {
     baseUrl: proxy?.baseUrl ?? catalog.baseUrl,
     apiKey: proxy?.apiKey ?? key?.key ?? DRY_RUN_KEY,
@@ -885,7 +922,7 @@ export async function launchHarness(harness: Harness, rawArgs: string[], options
     remoteTransport: options.remoteTransport,
     cwd,
     env: process.env,
-  }, grokHome, cursorPlugin);
+  }, grokHome, cursorPlugin, antigravityMcpDir);
 
   // Cursor's -p rejects every MCP call it cannot ask about unless --force (planCursor).
   const cursorPRejectsMcp = harness === "cursor" && Boolean(mcp) && options.prompt !== undefined && !options.yolo;
@@ -957,7 +994,7 @@ export async function launchHarness(harness: Harness, rawArgs: string[], options
     createdAt: record?.createdAt ?? now,
     lastLaunchedAt: now,
     launches: (record?.launches ?? 0) + 1,
-    mcpOnly: options.mcpOnly,
+    mcpOnly: options.mcpOnly ?? (harness === "antigravity" ? true : undefined),
     cliproxy: proxy?.baseUrl,
     remoteTransport: options.remoteTransport,
     ...(explicitLaunchTitle ? { explicitLaunchTitle } : {}),
@@ -973,6 +1010,7 @@ export async function launchHarness(harness: Harness, rawArgs: string[], options
     title: explicitLaunchTitle || `${path.basename(cwd)} · ${sessionId.slice(0, 8)}`,
     ...(harness === "claude" && harnessSessionId && isUuid(harnessSessionId) ? { nativeSessionId: harnessSessionId } : {}),
   };
+  const antigravityBefore = harness === "antigravity" && !harnessSessionId && !resumeLast ? snapshotAntigravityConversations() : undefined;
   let exitCode: number | null = null;
   let titleWatcher: { stop(): void } | undefined;
   try {
@@ -1026,6 +1064,7 @@ export async function launchHarness(harness: Harness, rawArgs: string[], options
       exitCode = await terminalFallback(plan, { cwd, sessionId, harnessSessionId, record: nextRecord, announce });
     }
   } finally {
+    removeAntigravityMcpDir(antigravityMcpDir);
     titleWatcher?.stop();
     process.stderr.write("\n");
     if (key.expiresAt && Date.parse(key.expiresAt) <= Date.now()) {
@@ -1049,6 +1088,10 @@ export async function launchHarness(harness: Harness, rawArgs: string[], options
       harnessSessionId = findOpencodeSession(cwd, launchStartedAt);
       if (harnessSessionId) nextRecord.harnessSessionId = harnessSessionId;
     }
+    if (harness === "antigravity" && antigravityBefore && !harnessSessionId && !resumeLast && exitCode !== null) {
+      harnessSessionId = findNewAntigravityConversation(antigravityBefore);
+      if (harnessSessionId) nextRecord.harnessSessionId = harnessSessionId;
+    }
     // Headless runs (-p / codex exec) are scripted, and a launch whose spawn
     // failed has no conversation to reopen; neither wants the resume epilogue.
     if (options.prompt === undefined && exitCode !== null) {
@@ -1060,7 +1103,7 @@ export async function launchHarness(harness: Harness, rawArgs: string[], options
       if (empty) log(`nothing was sent, so there is no conversation to resume ${c("dim", "(heyditto claude --resume lists the ones there are)")}`);
       // A Cursor or OpenCode session without its own conversation id cannot be
       // resumed by name (the launch refuses it), so it gets no hint that would fail.
-      else if ((harness !== "cursor" && harness !== "opencode") || harnessSessionId) logResumeHint(harness, sessionId);
+      else if ((harness !== "cursor" && harness !== "opencode" && harness !== "antigravity") || harnessSessionId) logResumeHint(harness, sessionId);
     }
     await writeSession({ ...nextRecord, endedAt: new Date().toISOString(), exitCode });
   }
