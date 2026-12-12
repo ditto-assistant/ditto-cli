@@ -1559,8 +1559,13 @@ export function registerHarnessCommands(program: Command, addExamples: (c: Comma
       // the endpoint. `--` still forwards everything after it verbatim.
       .allowUnknownOption();
     if (harness === "antigravity") cmd.alias("agy");
-    if (harness === "claude" || harness === "codex") {
-      cmd.option("--cliproxy [url]", "use a local CLIProxy for inference (detect EasyCLIProxyAPI, or CLIPROXY_BASE_URL/CLIPROXY_API_KEY); Ditto supplies tools and remote control");
+    if (harness === "claude" || harness === "codex" || harness === "antigravity") {
+      cmd.option(
+        "--cliproxy [url]",
+        harness === "antigravity"
+          ? "use a local CLIProxy for inference (detect EasyCLIProxyAPI, or CLIPROXY_BASE_URL/CLIPROXY_API_KEY); Ditto supplies MCP tools"
+          : "use a local CLIProxy for inference (detect EasyCLIProxyAPI, or CLIPROXY_BASE_URL/CLIPROXY_API_KEY); Ditto supplies tools and remote control",
+      );
       cmd.option("--no-cliproxy", "use the normal inference mode, overriding a resumed CLIProxy session");
     }
     if (harness !== "codex") cmd.option("--plan", `start in plan mode (${harness === "cursor" ? "--plan" : harness === "opencode" ? "--agent plan" : harness === "antigravity" ? "--mode plan" : "--permission-mode plan"})`);

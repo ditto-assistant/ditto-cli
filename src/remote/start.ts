@@ -39,10 +39,14 @@ export function launcherHarness(id: HarnessName): Harness | undefined {
 }
 
 /**
- * Inference routes heyditto supports per harness, matching the launch
- * flags: Router is the default launch, `--cliproxy` exists for Claude and
- * Codex, and the harness's own sign-in is `--mcp-only` for Claude and the
- * only mode for Cursor (Cursor's service runs its inference).
+ * Inference routes `heyditto <harness>` supports locally, reported in
+ * `heyditto harnesses` / host inventory: Router is the default launch for
+ * routed harnesses, `--cliproxy` exists for Claude, Codex and Antigravity,
+ * and the harness's own sign-in is `--mcp-only` for Claude and Antigravity
+ * and the only mode for Cursor. Remote `session.start` eligibility is gated
+ * separately by `STARTABLE_HARNESSES` (so local-only harnesses like Cursor,
+ * OpenCode and Antigravity remain `startable: false` and are refused with
+ * `not_startable` by `planSessionStart`).
  */
 export function supportedRoutes(id: HarnessName): InferenceRoute[] {
   switch (id) {
@@ -54,8 +58,9 @@ export function supportedRoutes(id: HarnessName): InferenceRoute[] {
     case "opencode":
       return ["router"];
     case "cursor":
-    case "antigravity":
       return ["native"];
+    case "antigravity":
+      return ["cliproxy", "native"];
     default:
       return [];
   }
@@ -63,7 +68,8 @@ export function supportedRoutes(id: HarnessName): InferenceRoute[] {
 
 /** The route a launch with these options uses. */
 export function inferenceRoute(harness: Harness, options: { cliproxy?: boolean; mcpOnly?: boolean }): InferenceRoute {
-  if (harness === "cursor" || harness === "antigravity" || options.mcpOnly) return "native";
+  if (harness === "cursor" || options.mcpOnly) return "native";
+  if (harness === "antigravity") return options.cliproxy ? "cliproxy" : "native";
   return options.cliproxy ? "cliproxy" : "router";
 }
 
@@ -129,7 +135,9 @@ export function planSessionStart(frame: SessionStartFrame, inventory: HostInvent
   const launcher = launcherHarness(frame.harness);
   if (!entry) throw new SessionStartRefusal("unknown_harness", `unknown harness ${String(frame.harness)}`);
   if (!entry.installed) throw new SessionStartRefusal("not_installed", `${entry.name} is not installed on this machine`);
-  if (!launcher || !entry.startable) throw new SessionStartRefusal("not_startable", `${entry.name} cannot be started remotely yet`);
+  if (!launcher || !STARTABLE_HARNESSES.includes(frame.harness) || !entry.startable) {
+    throw new SessionStartRefusal("not_startable", `${entry.name} cannot be started remotely yet`);
+  }
   const project = resolveProject(String(frame.project ?? ""), inventory);
   if (!project) throw new SessionStartRefusal("unknown_project", `no project ${JSON.stringify(frame.project)} on this machine`);
 

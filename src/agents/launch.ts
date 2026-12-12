@@ -581,7 +581,7 @@ export async function launchHarness(harness: Harness, rawArgs: string[], options
   const budget = parseBudget(options.budget);
   const expiresIn = parseExpiry(options.expires);
   if (options.plan && harness === "codex") throw new Error("--plan is not supported for codex");
-  if (MCP_ONLY_HARNESSES.includes(harness) && options.mcp === false) throw new Error(`${AGENT_LABELS[harness]} gets Ditto only as MCP tools; --no-mcp would attach nothing`);
+  if (harness === "cursor" && options.mcp === false) throw new Error(`${AGENT_LABELS[harness]} gets Ditto only as MCP tools; --no-mcp would attach nothing`);
   if (LOCAL_ONLY_HARNESSES.includes(harness) && options.headless) {
     throw new Error(`--headless is not supported for ${AGENT_LABELS[harness]} yet`);
   }
@@ -658,7 +658,12 @@ export async function launchHarness(harness: Harness, rawArgs: string[], options
       throw new Error("--remote-start-id needs a remote-control-capable harness with remote control on (it links a cloud start request to this session)");
     }
   }
-  if (options.cliproxy && harness !== "claude" && harness !== "codex") throw new Error("--cliproxy is supported for claude and codex");
+  if (options.cliproxy && harness !== "claude" && harness !== "codex" && harness !== "antigravity") {
+    throw new Error("--cliproxy is supported for claude, codex and antigravity");
+  }
+  if (harness === "antigravity" && !options.cliproxy && options.mcp === false) {
+    throw new Error(`${AGENT_LABELS[harness]} gets Ditto only as MCP tools; --no-mcp would attach nothing`);
+  }
   if (options.cliproxy && options.budget !== undefined) throw new Error("--budget cannot cap CLIProxy subscription inference; configure limits in your local proxy instead");
   // The flag is explicit, so it fails where it cannot apply; the environment
   // fallback is ambient (a T3 launcher, a shell profile) and simply does not
@@ -753,7 +758,7 @@ export async function launchHarness(harness: Harness, rawArgs: string[], options
   // beat the endpoint's saved options for this launch.
   endpoint = { ...endpoint, providerOptions: { ...endpoint.providerOptions, ...repoLaunchDefaults } };
   if (harness === "claude") options = resolveClaudeLaunchDefaults(options, endpoint.providerOptions);
-  const mcpOnlyHarness = MCP_ONLY_HARNESSES.includes(harness);
+  const mcpOnlyHarness = harness === "cursor" || (harness === "antigravity" && !proxy);
   if (!options.mcpOnly && !proxy && !mcpOnlyHarness) await assertEndpointActive(endpoint);
   if (options.mcpOnly && ((harness !== "claude" && harness !== "antigravity") || options.mcp === false)) {
     throw new Error("--mcp-only requires Claude Code or Antigravity with MCP tools enabled");
@@ -790,7 +795,7 @@ export async function launchHarness(harness: Harness, rawArgs: string[], options
   // claude-* ids). Earlier releases pinned Codex sessions to the endpoint
   // slug; that pin is dropped on resume so they pass through too.
   const recordedModel = record?.model === endpoint.slug ? undefined : record?.model;
-  const model = proxy ? cliProxyModel(proxy, harness as "claude" | "codex", options.model ?? recordedModel) : options.model ?? recordedModel;
+  const model = proxy ? cliProxyModel(proxy, harness as "claude" | "codex" | "antigravity", options.model ?? recordedModel) : options.model ?? recordedModel;
   const classifier = proxy && harness === "claude" ? ambientOrExplicitClassifier(proxy, options.autoModeClassifier, model) : {};
   if (classifier.notice) log(c("yellow", classifier.notice));
   const now = new Date().toISOString();
@@ -944,7 +949,13 @@ export async function launchHarness(harness: Harness, rawArgs: string[], options
       .filter(Boolean)
       .join("  ");
     log(banner);
-    if (proxy) log("inference stays on CLIProxy; Ditto provides MCP tools/remote control, without Router inference optimizations or inference traces");
+    if (proxy) {
+      log(
+        LOCAL_ONLY_HARNESSES.includes(harness)
+          ? "inference stays on CLIProxy; Ditto provides MCP tools, without Router inference optimizations or inference traces"
+          : "inference stays on CLIProxy; Ditto provides MCP tools/remote control, without Router inference optimizations or inference traces",
+      );
+    }
     else if (mcpOnlyHarness) log(`inference stays on your ${AGENT_LABELS[harness]} account; Ditto provides the endpoint's tools, whose calls are traced at ${c(["underline", "cyan"], endpointURL(endpoint.id))}`);
     else log(`traces: ${c(["underline", "cyan"], endpointURL(endpoint.id))}`);
     if (cursorPRejectsMcp) log(c("yellow", "Cursor's -p rejects every MCP call it cannot ask about; pass --yolo (Cursor's --force, which also allows any command) to let it use Ditto's tools"));
@@ -996,7 +1007,7 @@ export async function launchHarness(harness: Harness, rawArgs: string[], options
       createdAt: record?.createdAt ?? now,
       lastLaunchedAt: now,
       launches: (record?.launches ?? 0) + 1,
-      mcpOnly: options.mcpOnly ?? (harness === "antigravity" ? true : undefined),
+      mcpOnly: harness === "antigravity" ? !proxy : options.mcpOnly,
       cliproxy: proxy?.baseUrl,
       remoteTransport: options.remoteTransport,
       ...(explicitLaunchTitle ? { explicitLaunchTitle } : {}),

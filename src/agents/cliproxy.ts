@@ -141,10 +141,23 @@ export function cliProxyClassifierModel(proxy: Pick<CliProxy, "models">, request
   return { model: id };
 }
 
-export function cliProxyModel(proxy: Pick<CliProxy, "models">, harness: "claude" | "codex", requested?: string): string {
+/** Gemini models in a CLIProxy catalog that are image/audio/embedding endpoints, not coding chat models. */
+const NON_CHAT_GEMINI = /(?:^|-)(?:image|imagen|nano-banana|embedding|tts)(?:$|-)/i;
+
+/** Whether a CLIProxy model id is a coding-capable Gemini model for Antigravity CLI. */
+export function isAntigravityCliProxyModel(id: string): boolean {
+  return /^gemini-/i.test(id) && !NON_CHAT_GEMINI.test(id);
+}
+
+export function cliProxyModel(proxy: Pick<CliProxy, "models">, harness: "claude" | "codex" | "antigravity", requested?: string): string {
   if (requested) {
     if (!proxy.models.includes(requested)) throw new Error("The requested model is not in CLIProxy's model catalog; select a model exposed by your local proxy");
     return requested;
+  }
+  if (harness === "antigravity") {
+    const model = proxy.models.find(isAntigravityCliProxyModel);
+    if (!model) throw new Error("CLIProxy has no default antigravity model; pass --model with an ID exposed by your local proxy");
+    return model;
   }
   const pattern = harness === "claude" ? /^claude-/ : /^(gpt-|o[1-9])/;
   const model = proxy.models.find((id) => pattern.test(id));

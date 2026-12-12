@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { TOOL_DENY_HEADER } from "./claude-deny.js";
 import { type McpAttachment, sweepStaleSettings, withClaudeSettings } from "./claude-mcp.js";
-import type { HarnessPlan, PlanInput } from "./types.js";
+import { type HarnessPlan, type PlanInput, apiRootOf } from "./types.js";
 
 /**
  * Antigravity CLI (`agy`) through Ditto.
@@ -14,11 +14,14 @@ import type { HarnessPlan, PlanInput } from "./types.js";
  * `--add-dir`. Each launch therefore writes a private `0700` temp workspace
  * containing a `0600` `.agents/mcp_config.json` with the short-lived session
  * key (revoked on exit), and removes the directory as soon as `agy` exits.
+ * Making that temp directory an `--add-dir` workspace means the agent's file
+ * tools can also read it, which is deliberate: the key is session-scoped and
+ * revoked on exit, matching how Claude Code exposes the same key via env.
  * Nothing is written to `~/.gemini` or the user's repository.
  *
- * Per-session settings (such as `modelProvider` and MCP permission rules) go
- * through `--settings` (merged with any user `--settings` flag) so the user's
- * `~/.gemini/antigravity-cli/settings.json` stays untouched.
+ * Per-session settings (such as `modelProvider`, `customModelsConfig`, and MCP
+ * permission rules) go through `--settings` (merged with any user `--settings`
+ * flag) so the user's `~/.gemini/antigravity-cli/settings.json` stays untouched.
  */
 
 const MCP_DIR_PREFIX = "ditto-antigravity-";
@@ -208,7 +211,30 @@ export function findNewAntigravityConversation(
 }
 
 /**
- * Builds the `agy` invocation for Antigravity subscription launches.
+ * Builds the `customModelsConfig` entry that lets `agy --model <id>` route any
+ * model ID exposed by a Gemini-API-compatible endpoint (such as CLIProxy),
+ * including effort-suffixed or non-built-in IDs. `agy` strips `gemini-api://`
+ * and sends the remainder verbatim as `<id>` in
+ * `POST /v1beta/models/<id>:streamGenerateContent?alt=sse` against
+ * `GOOGLE_GEMINI_BASE_URL`.
+ */
+function customGeminiModelEntry(model: string): Record<string, unknown> {
+  const customModels: Record<string, unknown> = {};
+  Object.defineProperty(customModels, model, {
+    value: {
+      modelName: `gemini-api://${model}`,
+      label: model,
+      toolFormatterType: "TOOL_FORMATTER_TYPE_NONE",
+    },
+    enumerable: true,
+    configurable: true,
+    writable: true,
+  });
+  return { customModels };
+}
+
+/**
+ * Builds the `agy` invocation for Antigravity subscription or CLIProxy launches.
  * `mcpDir` is the private `--add-dir` directory created by `writeAntigravityMcpDir`.
  */
 export function planAntigravity(input: PlanInput, mcpDir?: string): HarnessPlan {
@@ -225,13 +251,31 @@ export function planAntigravity(input: PlanInput, mcpDir?: string): HarnessPlan 
 
   const unattended = input.prompt !== undefined || Boolean(input.unattended);
   const settings: Record<string, unknown> = {
-    // Force subscription auth for this session even if ~/.gemini/antigravity-cli/settings.json
-    // saved modelProvider: "gemini".
-    modelProvider: "",
+    // Pin the auth mode for this session even if ~/.gemini/antigravity-cli/settings.json
+    // saved a different modelProvider.
+    modelProvider: input.localInference ? "gemini" : "",
   };
+  if (input.localInference && input.model) {
+    settings.customModelsConfig = customGeminiModelEntry(input.model);
+  }
   if (input.mcp) {
     const permissions = antigravityMcpPermissions(input.mcp, unattended);
     if (Object.keys(permissions).length) settings.permissions = permissions;
+  }
+
+  if (input.localInference) {
+    // CLIProxy speaks Gemini's `/v1beta/models/...` at the root (no `/v1`).
+    // Never forward the cloud MCP key here; `input.apiKey` is the local proxy key.
+    return {
+      command: "agy",
+      args: withClaudeSettings(args, settings, { cwd: input.cwd }),
+      envSet: {
+        GOOGLE_GEMINI_BASE_URL: apiRootOf(input.baseUrl),
+        GEMINI_API_KEY: input.apiKey,
+      },
+      envUnset: ["AGY_ADC_AUTH"],
+      installHint: "install Antigravity CLI: curl -fsSL https://antigravity.google/cli/install.sh | sh",
+    };
   }
 
   return {
