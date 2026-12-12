@@ -104,6 +104,7 @@ heyditto receipts [--leg ditto|byok|covered --app <app_id> --days <n>]
 ```bash
 heyditto claude [options] [-- <claude args>]   # routes Claude Code through a Ditto Router endpoint
 heyditto codex  [options] [-- <codex args>]    # routes Codex through a Ditto Router endpoint
+heyditto antigravity [options] [-- <agy args>] # launches Antigravity CLI (agy) on your subscription with Ditto MCP tools (alias: agy)
 heyditto codex-app [--endpoint <slug> --model <id> --unset]
 heyditto profile ...                           # named endpoint profiles
 heyditto session new|list|use|current|end      # explicit MCP session bookkeeping

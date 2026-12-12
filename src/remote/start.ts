@@ -20,7 +20,7 @@ import type {
 export const STARTABLE_HARNESSES: readonly HarnessName[] = ["claude-code", "codex", "grok"];
 
 /** Inventory ids in display order. */
-export const INVENTORY_HARNESSES: readonly HarnessName[] = ["claude-code", "codex", "grok", "cursor", "opencode", "pi"];
+export const INVENTORY_HARNESSES: readonly HarnessName[] = ["claude-code", "codex", "grok", "cursor", "opencode", "antigravity", "pi"];
 
 /** The heyditto subcommand for a protocol harness id (pi has none yet). */
 export function launcherHarness(id: HarnessName): Harness | undefined {
@@ -31,6 +31,7 @@ export function launcherHarness(id: HarnessName): Harness | undefined {
     case "grok":
     case "cursor":
     case "opencode":
+    case "antigravity":
       return id;
     default:
       return undefined;
@@ -53,6 +54,7 @@ export function supportedRoutes(id: HarnessName): InferenceRoute[] {
     case "opencode":
       return ["router"];
     case "cursor":
+    case "antigravity":
       return ["native"];
     default:
       return [];
@@ -61,7 +63,7 @@ export function supportedRoutes(id: HarnessName): InferenceRoute[] {
 
 /** The route a launch with these options uses. */
 export function inferenceRoute(harness: Harness, options: { cliproxy?: boolean; mcpOnly?: boolean }): InferenceRoute {
-  if (harness === "cursor" || options.mcpOnly) return "native";
+  if (harness === "cursor" || harness === "antigravity" || options.mcpOnly) return "native";
   return options.cliproxy ? "cliproxy" : "router";
 }
 

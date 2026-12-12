@@ -25,6 +25,7 @@ const LABELS: Record<HarnessName, string> = {
   grok: "Grok",
   cursor: "Cursor",
   opencode: "OpenCode",
+  antigravity: "Antigravity",
   pi: "Pi",
 };
 
@@ -34,6 +35,7 @@ const BINARIES: Record<HarnessName, string> = {
   grok: "grok",
   cursor: "cursor-agent",
   opencode: "opencode",
+  antigravity: "agy",
   pi: "pi",
 };
 
