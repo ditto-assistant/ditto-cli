@@ -25,7 +25,7 @@ import { wantsMcp } from "../dist/agents/launch.js";
 import { childEnv } from "../dist/agents/types.js";
 import { registerHarnessCommands } from "../dist/commands.js";
 import { CLIENT_HEADER, clientHeaders } from "../dist/config.js";
-import { inferenceRoute, launcherHarness, supportedRoutes } from "../dist/remote/start.js";
+import { inferenceRoute, launcherHarness, planSessionStart, supportedRoutes } from "../dist/remote/start.js";
 
 const CLIENT = clientHeaders()[CLIENT_HEADER];
 
@@ -239,6 +239,26 @@ test("antigravity routing, MCP default, inventory, and CLI command registration 
   assert.ok(agyUp);
   assert.deepEqual(agyUp.inference, ["cliproxy", "native"]);
   assert.deepEqual(agyUp.models.cliproxy, ["gemini-4-neon", "gemini-4-hydrogen-high"]);
+  assert.equal(agyUp.startable, false);
+
+  // Remote session.start refuses antigravity (including cliproxy) even if an
+  // inventory entry were forged with startable: true, because antigravity is
+  // not in STARTABLE_HARNESSES.
+  const forgedInv = {
+    ...invUp,
+    projects: [{ name: "app", path: "/tmp/app", git: true }],
+    harnesses: invUp.harnesses.map((h) => (h.id === "antigravity" ? { ...h, startable: true } : h)),
+  };
+  for (const inf of ["cliproxy", "native"]) {
+    assert.throws(
+      () => planSessionStart(
+        { type: "session.start", requestId: "6f1c2e4a-1b2c-4d5e-8f90-1234567890ab", harness: "antigravity", project: "app", inference: inf },
+        forgedInv,
+        "0d9e8f7a-6b5c-4d3e-9f2a-abcdefabcdef",
+      ),
+      (err) => err.code === "not_startable",
+    );
+  }
 
   const program = new Command();
   registerHarnessCommands(program, (c) => c);
