@@ -123,13 +123,22 @@ function safeDecodeQueryComponent(raw: string): string {
 function parseRawTarget(rawUrl: string): { queryToken: string; cleanedUrl: string; malformed: boolean } {
   let target = rawUrl || "/";
   if (!target.startsWith("/")) {
-    // Absolute-form HTTP/1.1 request target: parse carefully without letting
-    // malformed syntax crash the forwarder.
+    // Absolute-form HTTP/1.1 request target: validate syntax with URL(), then
+    // slice the raw path+query directly so dot-segments are not normalized.
     try {
-      const parsed = new URL(target);
-      target = `${parsed.pathname}${parsed.search}`;
+      new URL(target);
     } catch {
       return { queryToken: "", cleanedUrl: "/", malformed: true };
+    }
+    const schemeEnd = target.indexOf("://");
+    const pathStart = schemeEnd === -1 ? -1 : target.indexOf("/", schemeEnd + 3);
+    const queryStart = schemeEnd === -1 ? -1 : target.indexOf("?", schemeEnd + 3);
+    if (pathStart !== -1 && (queryStart === -1 || pathStart < queryStart)) {
+      target = target.slice(pathStart);
+    } else if (queryStart !== -1) {
+      target = `/${target.slice(queryStart)}`;
+    } else {
+      target = "/";
     }
   }
   const qIdx = target.indexOf("?");
@@ -161,8 +170,8 @@ function parseRawTarget(rawUrl: string): { queryToken: string; cleanedUrl: strin
 }
 
 function safeRedirectLocation(cleanedUrl: string): string {
-  // Prevent protocol-relative redirects like "//evil.example/".
-  if (!cleanedUrl.startsWith("/") || cleanedUrl.startsWith("//")) {
+  // Prevent protocol-relative or backslash-prefixed open redirects (e.g. "//evil" or "/\evil").
+  if (!cleanedUrl.startsWith("/") || cleanedUrl.startsWith("//") || cleanedUrl.includes("\\")) {
     return "/";
   }
   return cleanedUrl;
@@ -171,6 +180,7 @@ function safeRedirectLocation(cleanedUrl: string): string {
 function extractRequestToken(
   req: http.IncomingMessage,
   cookieName: string,
+  expectedToken: string,
 ): { token: string; fromQuery: boolean; cleanedUrl: string; malformed: boolean } {
   const { queryToken, cleanedUrl, malformed } = parseRawTarget(req.url ?? "/");
   if (malformed) {
@@ -182,9 +192,10 @@ function extractRequestToken(
   if (headerToken) {
     return { token: headerToken, fromQuery: false, cleanedUrl, malformed: false };
   }
-  // Prefer an explicit query bootstrap token over any existing cookie so
-  // relaunching the forwarder refreshes a stale browser cookie instead of 401.
-  if (queryToken) {
+  // Prefer a valid query bootstrap token over any existing cookie so relaunching
+  // refreshes a stale cookie, while still falling back to a valid cookie if the
+  // user opens an old bookmarked authUrl.
+  if (queryToken && constantTimeEquals(queryToken, expectedToken)) {
     return { token: queryToken, fromQuery: true, cleanedUrl, malformed: false };
   }
   const cookies = parseCookies(req.headers.cookie);
@@ -196,6 +207,9 @@ function extractRequestToken(
       /* keep raw */
     }
     return { token: decoded, fromQuery: false, cleanedUrl, malformed: false };
+  }
+  if (queryToken) {
+    return { token: queryToken, fromQuery: true, cleanedUrl, malformed: false };
   }
   return { token: "", fromQuery: false, cleanedUrl, malformed: false };
 }
@@ -239,7 +253,7 @@ export async function startLocalPortForward(opts: LocalPortForwardOptions): Prom
       return;
     }
     const cookieName = forwardCookieName(boundPort);
-    const { token, fromQuery, cleanedUrl, malformed } = extractRequestToken(req, cookieName);
+    const { token, fromQuery, cleanedUrl, malformed } = extractRequestToken(req, cookieName, launchToken);
     if (malformed) {
       res.writeHead(400, { "Content-Type": "text/plain; charset=utf-8" });
       res.end("malformed request target\n");
@@ -313,7 +327,7 @@ export async function startLocalPortForward(opts: LocalPortForwardOptions): Prom
       return;
     }
     const cookieName = forwardCookieName(boundPort);
-    const { token, cleanedUrl, malformed } = extractRequestToken(req, cookieName);
+    const { token, cleanedUrl, malformed } = extractRequestToken(req, cookieName, launchToken);
     if (malformed) {
       clientSocket.write("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
       clientSocket.destroy();

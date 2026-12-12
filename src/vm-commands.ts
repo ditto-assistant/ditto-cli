@@ -311,7 +311,13 @@ export async function streamVMExec(
 
   const ac = new AbortController();
   let timedOutLocally = false;
-  let completedResult: ExecVMResponse | undefined;
+  let stdout = "";
+  let stderr = "";
+  let exitCode: number | undefined;
+  let durationMs = 0;
+  let timedOut = false;
+  const currentCompletedResult = (): ExecVMResponse | undefined =>
+    exitCode === undefined ? undefined : { stdout, stderr, exitCode, durationMs, timedOut };
   let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
   let onCallerAbort: (() => void) | undefined;
   if (options.signal) {
@@ -383,11 +389,6 @@ export async function streamVMExec(
     reader = response.body.getReader();
     const decoder = new TextDecoder();
     let buffer = "";
-    let stdout = "";
-    let stderr = "";
-    let exitCode: number | undefined;
-    let durationMs = 0;
-    let timedOut = false;
 
     const processLine = (line: string) => {
       const trimmed = line.trim();
@@ -417,7 +418,6 @@ export async function streamVMExec(
           exitCode = typeof ev.exitCode === "number" ? ev.exitCode : 1;
           durationMs = ev.durationMs ?? 0;
           timedOut = Boolean(ev.timedOut);
-          completedResult = { stdout, stderr, exitCode, durationMs, timedOut };
           break;
         case "error":
           if (ev.message && options.streamToTerminal) {
@@ -443,8 +443,11 @@ export async function streamVMExec(
     }
     if (buffer.trim()) processLine(buffer);
 
+    const completed = currentCompletedResult();
+    if (completed) {
+      return completed;
+    }
     if (timedOutLocally) {
-      if (completedResult) return completedResult;
       throw new Error(`exec stream timed out after ${Math.ceil(deadlineMs / 1000)}s waiting for command completion`);
     }
     if (options.signal?.aborted) {
@@ -452,23 +455,13 @@ export async function streamVMExec(
       abortErr.name = "AbortError";
       throw abortErr;
     }
-    if (completedResult) {
-      return completedResult;
-    }
-    if (exitCode === undefined) {
-      throw new Error("exec stream ended without an exit event (connection closed before the command finished)");
-    }
-
-    return {
-      stdout,
-      stderr,
-      exitCode,
-      durationMs,
-      timedOut,
-    };
+    throw new Error("exec stream ended without an exit event (connection closed before the command finished)");
   } catch (error) {
+    const completed = currentCompletedResult();
+    if (completed && (timedOutLocally || options.signal?.aborted)) {
+      return completed;
+    }
     if (timedOutLocally) {
-      if (completedResult) return completedResult;
       throw new Error(`exec stream timed out after ${Math.ceil(deadlineMs / 1000)}s waiting for command completion`);
     }
     throw error;
