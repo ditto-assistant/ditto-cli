@@ -346,15 +346,39 @@ test("startLocalPortForward proxies loopback HTTP requests, strips hop-by-hop he
   });
 
   try {
-    const rsp = await fetch(`${fwd.url}/hello?x=1`, {
-      headers: { Connection: "X-Hop-Secret", "X-Hop-Secret": "strip-me" },
+    // Use node:http (not fetch/undici, which drops Connection headers) so the
+    // proxy receives Connection: X-Hop-Secret and Keep-Alive on the wire.
+    const { status, body, headers } = await new Promise((resolve, reject) => {
+      const req = http.request(
+        `${fwd.url}/hello?x=1`,
+        {
+          headers: {
+            Connection: "X-Hop-Secret",
+            "X-Hop-Secret": "strip-me",
+            "Keep-Alive": "timeout=5",
+          },
+        },
+        (res) => {
+          const chunks = [];
+          res.on("data", (c) => chunks.push(c));
+          res.on("end", () =>
+            resolve({
+              status: res.statusCode,
+              body: Buffer.concat(chunks).toString("utf8"),
+              headers: res.headers,
+            }),
+          );
+        },
+      );
+      req.on("error", reject);
+      req.end();
     });
-    assert.equal(rsp.status, 200);
-    assert.equal(await rsp.text(), "proxied-ok");
+    assert.equal(status, 200);
+    assert.equal(body, "proxied-ok");
     assert.equal(seenAuth, "Bearer ditto_mcp_fwd_key");
     assert.equal(seenUrl, "/api/v5/compute/vms/vm-123/ports/5173/proxy/hello?x=1");
     assert.equal(seenCustomHop, undefined);
-    assert.equal(rsp.headers.get("x-up-hop"), null);
+    assert.equal(headers["x-up-hop"], undefined);
 
     // Abort local client mid-response -> upstream request must be destroyed.
     const ac = new AbortController();
