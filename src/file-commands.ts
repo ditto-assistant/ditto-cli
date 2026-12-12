@@ -62,7 +62,9 @@ function selector(id: string, options: Options) {
 }
 
 async function request<T>(call: McpCall, name: string, args: Record<string, unknown>): Promise<T> {
-  const result = await call(name, args);
+  // An unscoped read can fan out to several linked accounts. Keep cursors,
+  // revision-pinned reads and the eventual copy in the connection's account.
+  const result = await call(name, { ...args, account: "primary" });
   if (result.isError) throw new Error(terminalSafe(result.text) || `${name} failed`);
   try {
     const value = JSON.parse(result.text);
@@ -81,7 +83,7 @@ async function readDocument(withMcp: WithMcp, file: ReturnType<typeof selector>,
     let size: number | undefined;
     const parts: string[] = [];
     for (;;) {
-      if (parts.length >= 256) throw new Error("Full export exceeds 256 requests. Resume with --offset and --base-revision.");
+      if (parts.length >= 512) throw new Error("Full export exceeds 512 requests. Resume with --offset and --base-revision.");
       const page = await request<Slice>(call, "read_space_file", { ...file, offset, limit, base_revision: revision });
       revision ??= page.revision;
       size ??= page.size_bytes;
@@ -97,8 +99,8 @@ async function readDocument(withMcp: WithMcp, file: ReturnType<typeof selector>,
         throw new Error("Invalid file byte range. Refusing an incomplete export.");
       }
       if (!options.all) return page;
-      if (size > 8 * 1024 * 1024) {
-        throw new Error("Full export exceeds 8 MiB. Use --offset and --base-revision to read in chunks.");
+      if (size > 25 * 1024 * 1024) {
+        throw new Error("Full export exceeds 25 MiB. Use --offset and --base-revision to read in chunks.");
       }
       parts.push(page.content);
       if (page.next_offset === undefined) return { ...page, content: parts.join("") };
@@ -150,7 +152,7 @@ export function registerFileCommands(
       .option("--base-revision <n>", "require this revision (required to resume)")
       .option("--offset <bytes>", "resume from next_offset")
       .option("--limit <bytes>", "read 4–65536 bytes (default 16384)")
-      .addOption(new Option("--all", "read one complete revision up to 8 MiB").conflicts(["offset", "limit"])))
+      .addOption(new Option("--all", "read one complete revision up to 25 MiB").conflicts(["offset", "limit"])))
       .action(async (id: string, o: Options) => {
         const file = selector(id, o);
         const result = await readDocument(withMcp, file, o);

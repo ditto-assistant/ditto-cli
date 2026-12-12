@@ -85,7 +85,7 @@ heyditto graphs list | available | create <name> | add <@user> | remove <@user> 
 
 ### Space files (`files`)
 
-Use `heyditto knowledge-graphs` to find your Space aliases. With your Ditto account login, browse files across agents, read Markdown, HTML or CSV, and copy a specific revision to another Space. A copy has its own ID. The original and its share link stay in place. Members of the destination Space can access the copy.
+Use `heyditto knowledge-graphs` to find your Space aliases. With your Ditto account login, browse files across agents, read Markdown, HTML or CSV, and copy a specific revision to another Space. Listing, reading and copying stay in the signed-in primary account, even when other accounts are linked. A copy has its own ID. The original and its share link stay in place. Members of the destination Space can access the copy.
 
 ```bash
 heyditto files list --space main --query map --output json
@@ -95,7 +95,7 @@ heyditto files save drafts/plan.md --space acme/research --from plan.md
 heyditto files update "$id" --space main --from map.html --base-revision 3
 ```
 
-All commands support `--output json`. List returns up to 25 files by default. Pass `next_cursor` to `--cursor` with the same Space and query to continue. A read returns up to 16 KiB by default. Use `--offset` with the returned `next_offset` and `--base-revision` with the returned `revision` to resume. For a complete export, `--all` buffers up to 8 MiB across at most 256 requests, checking the revision before printing. Redirect text output to preserve exact UTF-8 bytes. Terminal output filters control characters.
+All commands support `--output json`. List returns up to 25 files by default. Pass `next_cursor` to `--cursor` with the same Space and query to continue. A read returns up to 16 KiB by default. Use `--offset` with the returned `next_offset` and `--base-revision` with the returned `revision` to resume. For a complete export, `--all` buffers up to 25 MiB across at most 512 requests, checking the revision before printing. Redirect text output to preserve exact UTF-8 bytes. Terminal output filters control characters.
 
 Save and update use Ditto’s connected tools for Markdown and HTML. Pass `--from -` to read standard input or `--endpoint <name>` to use a specific Router endpoint. Existing approval rules apply. Save creates a new file even if a path already exists. Update requires the revision you reviewed. If another editor changed it, read the new revision before retrying.
 

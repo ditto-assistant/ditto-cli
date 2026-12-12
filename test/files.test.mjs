@@ -42,6 +42,8 @@ test("files commands use the account MCP server for reads and copies, and Ditto 
     if (args.space === "denied") return send({ isError: true, content: [{ type: "text", text: "Access denied" }] });
     if (name === "list_space_files") return reply({ items: [file], next_cursor: "cursor2" });
     if (name === "read_space_file") {
+      if (args.space === "huge") return reply({ ...file, size_bytes: 25 * 1024 * 1024 + 1, content: "a界", next_offset: 4 });
+      if (args.offset && args.space === "drift") return reply({ ...file, content: "a", size_bytes: 5 });
       if (args.offset) return reply({ ...file, content: "🚀", revision: args.space === "conflict" ? 4 : 3 });
       return reply({ ...file, content: "a界", next_offset: args.space === "broken" ? 3 : 4 });
     }
@@ -66,7 +68,7 @@ test("files commands use the account MCP server for reads and copies, and Ditto 
   const list = await run(["list", "--space", "acme/docs", "-q", "map", "--limit", "5", "--cursor", "cursor1"]);
   assert.equal(list.code, 0, list.err);
   assert.deepEqual(calls.at(-1), { url: "/mcp", name: "list_space_files",
-    args: { space: "acme/docs", query: "map", limit: 5, cursor: "cursor1" } });
+    args: { account: "primary", space: "acme/docs", query: "map", limit: 5, cursor: "cursor1" } });
   assert.match(list.out, /map\.html/);
   assert.doesNotMatch(list.out, /\x1b|Team\n/);
   assert.match(list.err, /cursor2/);
@@ -76,19 +78,19 @@ test("files commands use the account MCP server for reads and copies, and Ditto 
   const full = await run(["read", "doc", "--all", "--space", "acme/docs", "--agent", "main"]);
   assert.deepEqual(full, { code: 0, out: "a界🚀", err: "" });
   assert.deepEqual(calls.at(-1), { url: "/mcp", name: "read_space_file",
-    args: { artifact_id: "doc", space: "acme/docs", agent_id: "main", offset: 4, base_revision: 3, limit: 65536 } });
-  for (const space of ["conflict", "broken", "denied"]) {
+    args: { account: "primary", artifact_id: "doc", space: "acme/docs", agent_id: "main", offset: 4, base_revision: 3, limit: 65536 } });
+  for (const space of ["conflict", "broken", "denied", "drift", "huge"]) {
     const res = await run(["read", "doc", "--all", "--space", space]);
     assert.equal(res.code, 1, space);
     assert.equal(res.out, "");
-    assert.match(res.err, /revision changed|Invalid file byte range|Access denied/);
+    assert.match(res.err, /revision changed|Invalid file byte range|Access denied|exceeds 25 MiB/);
   }
 
   const copy = await run(["copy", "doc", "--space", "main", "--to", "acme", "--path", "team/map.html", "--base-revision", "3", "--output", "json"]);
   assert.equal(copy.code, 0, copy.err);
   assert.equal(JSON.parse(copy.out).id, "new");
   assert.deepEqual(calls.at(-1), { url: "/mcp", name: "copy_space_file",
-    args: { artifact_id: "doc", space: "main", destination_space: "acme", path: "team/map.html", base_revision: 3 } });
+    args: { account: "primary", artifact_id: "doc", space: "main", destination_space: "acme", path: "team/map.html", base_revision: 3 } });
 
   const save = await run(["save", "map.html", "--space", "acme", "--from", "-"], "<div>🌎</div>\n");
   assert.equal(save.code, 0, save.err);
