@@ -402,3 +402,50 @@ Read [AGENTS.md](AGENTS.md) and [CLAUDE.md](CLAUDE.md) before opening a PR. Non-
 ## License
 
 [MIT](LICENSE)
+
+### Funding a scheduled coding job
+
+A script can pass a typed `workflowBilling` reference to
+`tools.execute_budgeted_agent_job`. The runner accepts one pi job per workflow
+per UTC week, starting Monday. It reserves the full compute window before
+limiting inference. A failed dispatch can consume the week's reservation.
+Other tools and agentic steps have independent budgets.
+
+In the repository's `.ditto/config.toml`, choose credits with
+`[workflow.billing]`, `mode = "ditto_credits"` and `weekly_limit_cents = 500`.
+For BYOK, reference an existing vault key by provider and label.
+
+```toml
+[vault.ci]
+provider = "openrouter"
+key_name = "release"
+# org_id = "..." # organization UUID for an admin in a space it owns
+
+[workflow.billing]
+mode = "byok"
+vault = "ci"
+weekly_limit_cents = 500
+```
+
+Opt in from a workflow TOML file.
+
+```toml
+name = "Maintenance"
+[billing]
+from = "config"
+
+[[steps]]
+key = "repair"
+name = "Run a repair"
+kind = "script"
+allowed_tools = ["execute_budgeted_agent_job"]
+script = 'return tools.execute_budgeted_agent_job({prompt:"Run the project checks.", model:"openai/gpt-5", billing:workflowBilling});'
+```
+
+For per-workflow settings, put the mode, limit and optional vault alias
+directly under `[billing]` in place of `from`. A BYOK job takes a provider-native
+model ID. Omit `org_id` to use your own key and omit `key_name` for the
+unlabeled key. Store only references in Git. Repository billing is independent
+of machine-local overrides. Running unattended requires preauthorizing the
+budgeted tool explicitly. If the service lacks that tool, apply the server
+update before scheduling paid work.

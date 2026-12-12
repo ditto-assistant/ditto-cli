@@ -142,7 +142,12 @@ export interface WorkflowEdgeDecl {
  * A `.ditto/workflows/<slug>.toml`: a Ditto workflow applied by `heyditto repo
  * apply` through the `apply_workflow` MCP tool. Not part of the config digest.
  */
+export type WorkflowBilling =
+  | { mode: "ditto_credits"; weekly_limit_cents: number }
+  | { mode: "byok"; weekly_limit_cents: number; provider: string; key_name?: string; org_id?: string };
+
 export interface WorkflowDecl {
+  billing?: { from: "config" } | { mode: "ditto_credits" | "byok"; weekly_limit_cents: number; vault?: string };
   /** Default true; false = skipped by apply. */
   managed?: boolean;
   name: string;

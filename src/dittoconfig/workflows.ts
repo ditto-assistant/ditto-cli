@@ -14,6 +14,7 @@ import path from "node:path";
 import { parse as parseToml } from "smol-toml";
 import { DittoConfigError, checkSecretLiterals } from "./load.js";
 import { resolveDittoFile } from "./paths.js";
+import { billingConfig } from "./workflow-billing.js";
 import { compileTsStepScript } from "./workflow-script.js";
 import {
   DITTO_DIR, type Source, WORKFLOWS_DIR, type WorkflowConditionDecl, type WorkflowDecl, type WorkflowEdgeDecl, type WorkflowStepDecl,
@@ -28,7 +29,7 @@ const OPS_WITHOUT_VALUE = new Set(["exists", "not_exists", "truthy", "falsy"]);
 const MAX_STEPS = 20;
 const MAX_GOAL_BYTES = 32 * 1024;
 
-const WORKFLOW_KEYS = new Set(["managed", "name", "slug", "description", "space", "enabled", "schedule", "steps", "edges"]);
+const WORKFLOW_KEYS = new Set(["managed", "name", "slug", "description", "space", "enabled", "schedule", "steps", "edges", "billing"]);
 const SCHEDULE_KEYS = new Set(["cron", "timezone", "manual", "event"]);
 const STEP_KEYS = new Set([
   "key", "name", "kind", "goal", "goal_file", "script", "script_file", "model", "allowed_tools", "auto_approve_tools",
@@ -181,6 +182,10 @@ export async function parseWorkflowFile(file: string, dittoDir: string | undefin
       if (v !== undefined && (typeof v !== "number" || !Number.isInteger(v) || v < 0)) fail(`${sf}.${k}`, "must be a non-negative integer");
     }
   }
+  if (decl.billing !== undefined) {
+    if (!decl.steps.some(s => s.kind === "script" && s.allowed_tools?.includes("execute_budgeted_agent_job"))) fail("billing", "requires a script allowing execute_budgeted_agent_job");
+    await resolveBilling(decl, file, dittoDir);
+  }
   if (decl.edges !== undefined) checkEdges(decl, fail);
   if (decl.name) checkSecretText(file, "name", decl.name);
   if (decl.description) checkSecretText(file, "description", decl.description);
@@ -294,7 +299,7 @@ function checkDecisionGuard(step: WorkflowStepDecl, g: WorkflowConditionDecl, at
   if (field.type === "boolean" && !["true", "false"].includes(want.toLowerCase())) fail(`${at}.value`, `${g.key} is true/false; compare it with true or false`);
 }
 
-function checkSecretText(file: string, field: string, text: string): void {
+export function checkSecretText(file: string, field: string, text: string): void {
   if (SECRET_VALUE_RE.test(text)) {
     throw new DittoConfigError("contains what looks like a credential; keep secrets in Ditto Secrets or a connected app, never in a checked-in workflow", file, field);
   }
@@ -356,14 +361,29 @@ export function enclosingDittoDir(file: string): string | undefined {
   }
 }
 
+async function resolveBilling(decl: WorkflowDecl, file: string, dittoDir: string | undefined) {
+  if (decl.billing === undefined) return undefined;
+  let config: Table = {};
+  if ("from" in Object(decl.billing) || "vault" in Object(decl.billing)) {
+    const raw = await readDittoText(file, dittoDir, "billing", "config.toml", "billing needs a repository config.toml");
+    try { config = parseToml(raw) as Table; }
+    catch { throw new DittoConfigError("invalid repository config.toml", file, "billing"); }
+  }
+  return billingConfig(config, file, checkSecretText)(decl.billing);
+}
+
 /** The `apply_workflow` arguments for a declaration (contract: snake_case; goal_file read into goal). */
 export async function workflowApplyArgs(decl: WorkflowDecl, file: string, dittoDir: string | undefined, dryRun: boolean): Promise<Record<string, unknown>> {
+  const billing = await resolveBilling(decl, file, dittoDir);
   const steps: Record<string, unknown>[] = [];
   for (const s of decl.steps) {
     const kind = s.kind ?? "agentic";
     const step: Record<string, unknown> = { key: s.key, name: s.name, kind };
     if (kind === "script") step.script = s.script ?? (await readScriptFile(file, dittoDir, `steps[${s.key}]`, s.script_file as string));
     else step.goal = s.goal ?? (await readGoalFile(file, dittoDir, `steps[${s.key}]`, s.goal_file as string));
+    if (billing && kind === "script" && s.allowed_tools?.includes("execute_budgeted_agent_job")) {
+      step.script = `const workflowBilling = Object.freeze(${JSON.stringify(billing)});\n${step.script}`;
+    }
     if (s.model !== undefined) step.model = s.model;
     // A decision's only tool list is "none", which is what sending none means.
     if (s.allowed_tools !== undefined && kind !== "decision") step.allowed_tools = [...s.allowed_tools];
