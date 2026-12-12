@@ -53,6 +53,8 @@ function makeTempGitRepo() {
   writeFileSync(path.join(dir, ".env"), "SECRET_KEY=never-send\n");
   writeFileSync(path.join(dir, "main.go"), "package main\nfunc main() {}\n");
   writeFileSync(path.join(dir, "notes.txt"), "untracked-note\n");
+  mkdirSync(path.join(dir, "newdir"));
+  writeFileSync(path.join(dir, "newdir", "nested.ts"), "export const x = 1;\n");
   mkdirSync(path.join(dir, "nested-repo"));
   spawnSync("git", ["-C", path.join(dir, "nested-repo"), "init", "-q"]);
   writeFileSync(path.join(dir, "nested-repo", "inner.txt"), "do-not-send\n");
@@ -86,11 +88,11 @@ test("listGitSyncFiles and buildCleanTarGz respect git index, exclude .env & nes
   try {
     const defaultList = listGitSyncFiles(repoDir, false);
     assert.deepEqual([...defaultList.files].sort(), [".gitignore", "main.go"]);
-    assert.deepEqual(defaultList.untrackedFiles, ["notes.txt"]);
+    assert.deepEqual([...defaultList.untrackedFiles].sort(), ["newdir/nested.ts", "notes.txt"]);
     assert.ok(defaultList.nestedRepos.some((r) => r.startsWith("nested-repo")));
 
     const withUntracked = listGitSyncFiles(repoDir, true);
-    assert.deepEqual([...withUntracked.files].sort(), [".gitignore", "main.go", "notes.txt"]);
+    assert.deepEqual([...withUntracked.files].sort(), [".gitignore", "main.go", "newdir/nested.ts", "notes.txt"]);
     assert.ok(!withUntracked.files.includes(".env"));
     assert.ok(!withUntracked.files.some((f) => f.includes("nested-repo")));
 
@@ -301,13 +303,35 @@ test("end-to-end vm CLI commands against mock Compute Router API", async () => {
   }
 });
 
-test("startLocalPortForward proxies loopback HTTP requests with Ditto bearer auth", async () => {
+test("startLocalPortForward proxies loopback HTTP requests, strips hop-by-hop headers, and aborts upstream on disconnect", async () => {
   let seenAuth = "";
   let seenUrl = "";
+  let seenCustomHop = undefined;
+  let upstreamAborted = false;
+  let resolveAborted;
+  const abortedPromise = new Promise((r) => {
+    resolveAborted = r;
+  });
   const apiServer = http.createServer((req, res) => {
     seenAuth = req.headers.authorization ?? "";
     seenUrl = req.url ?? "";
-    res.writeHead(200, { "Content-Type": "text/plain" });
+    seenCustomHop = req.headers["x-hop-secret"];
+    if (req.url?.includes("/slow")) {
+      req.on("close", () => {
+        if (!res.writableEnded) {
+          upstreamAborted = true;
+          resolveAborted();
+        }
+      });
+      res.writeHead(200, { "Content-Type": "text/plain" });
+      res.write("chunk1");
+      return;
+    }
+    res.writeHead(200, {
+      "Content-Type": "text/plain",
+      Connection: "close, X-Up-Hop",
+      "X-Up-Hop": "should-strip",
+    });
     res.end("proxied-ok");
   });
   await new Promise((resolve) => apiServer.listen(0, "127.0.0.1", resolve));
@@ -322,11 +346,26 @@ test("startLocalPortForward proxies loopback HTTP requests with Ditto bearer aut
   });
 
   try {
-    const rsp = await fetch(`${fwd.url}/hello?x=1`);
+    const rsp = await fetch(`${fwd.url}/hello?x=1`, {
+      headers: { Connection: "X-Hop-Secret", "X-Hop-Secret": "strip-me" },
+    });
     assert.equal(rsp.status, 200);
     assert.equal(await rsp.text(), "proxied-ok");
     assert.equal(seenAuth, "Bearer ditto_mcp_fwd_key");
     assert.equal(seenUrl, "/api/v5/compute/vms/vm-123/ports/5173/proxy/hello?x=1");
+    assert.equal(seenCustomHop, undefined);
+    assert.equal(rsp.headers.get("x-up-hop"), null);
+
+    // Abort local client mid-response -> upstream request must be destroyed.
+    const ac = new AbortController();
+    const slowPromise = fetch(`${fwd.url}/slow`, { signal: ac.signal }).catch(() => {});
+    setTimeout(() => ac.abort(), 40);
+    await slowPromise;
+    await Promise.race([
+      abortedPromise,
+      new Promise((_, rej) => setTimeout(() => rej(new Error("upstream was not aborted")), 2000)),
+    ]);
+    assert.equal(upstreamAborted, true);
   } finally {
     await fwd.close();
     await new Promise((resolve) => {

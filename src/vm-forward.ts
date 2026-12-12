@@ -23,6 +23,36 @@ function buildProxyPath(vmId: string, remotePort: number, reqUrl: string): strin
   return `/api/v5/compute/vms/${encodeURIComponent(vmId)}/ports/${remotePort}/proxy${cleanUrl}`;
 }
 
+const HOP_BY_HOP_HEADERS = new Set([
+  "connection",
+  "keep-alive",
+  "proxy-authenticate",
+  "proxy-authorization",
+  "te",
+  "trailer",
+  "transfer-encoding",
+  "upgrade",
+]);
+
+function stripHopByHopHeaders(src: http.IncomingHttpHeaders): http.OutgoingHttpHeaders {
+  const drop = new Set(HOP_BY_HOP_HEADERS);
+  const conn = src.connection;
+  const connValues = Array.isArray(conn) ? conn : typeof conn === "string" ? [conn] : [];
+  for (const val of connValues) {
+    for (const token of val.split(",")) {
+      const name = token.trim().toLowerCase();
+      if (name) drop.add(name);
+    }
+  }
+  const out: http.OutgoingHttpHeaders = {};
+  for (const [k, v] of Object.entries(src)) {
+    if (v === undefined) continue;
+    if (drop.has(k.toLowerCase())) continue;
+    out[k] = v;
+  }
+  return out;
+}
+
 /**
  * Starts a loopback-only (`127.0.0.1`) HTTP + WebSocket forwarder into a
  * Compute Router VM's authenticated proxy endpoint. Provider port tokens stay
@@ -41,7 +71,7 @@ export async function startLocalPortForward(opts: LocalPortForwardOptions): Prom
 
   const server = http.createServer((req, res) => {
     const proxyPath = buildProxyPath(opts.vmId, opts.remotePort, req.url ?? "/");
-    const headers: http.OutgoingHttpHeaders = { ...req.headers };
+    const headers = stripHopByHopHeaders(req.headers);
     delete headers.host;
     delete headers.authorization;
     Object.assign(headers, baseHeaders, { host: targetOrigin.host });
@@ -56,15 +86,26 @@ export async function startLocalPortForward(opts: LocalPortForwardOptions): Prom
         headers,
       },
       (upRes) => {
-        res.writeHead(upRes.statusCode ?? 502, upRes.headers);
+        const resHeaders = stripHopByHopHeaders(upRes.headers);
+        res.writeHead(upRes.statusCode ?? 502, resHeaders);
+        upRes.on("error", () => {
+          res.destroy();
+        });
         upRes.pipe(res);
       },
     );
     upstream.on("error", (err) => {
-      if (!res.headersSent) {
-        res.writeHead(502, { "Content-Type": "text/plain; charset=utf-8" });
+      if (res.headersSent) {
+        res.destroy(err);
+        return;
       }
+      res.writeHead(502, { "Content-Type": "text/plain; charset=utf-8" });
       res.end(`forward proxy error: ${err.message}\n`);
+    });
+    res.on("close", () => {
+      if (!res.writableEnded) {
+        upstream.destroy();
+      }
     });
     req.pipe(upstream);
   });
