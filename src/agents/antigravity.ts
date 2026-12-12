@@ -163,14 +163,21 @@ export function antigravityConversationsDir(home: string = os.homedir()): string
 /**
  * Snapshots existing conversation UUIDs before launching `agy`, so the launch
  * can identify the exact conversation it created once `agy` exits.
+ * Returns an empty set when the directory does not exist yet (`ENOENT`), and
+ * `undefined` on any other read failure so callers skip resume-ID detection
+ * rather than treating a failed read as an empty baseline.
  */
-export function snapshotAntigravityConversations(home: string = os.homedir()): Set<string> {
+export function snapshotAntigravityConversations(
+  home: string = os.homedir(),
+  readDir: (dir: string) => string[] = readdirSync,
+): Set<string> | undefined {
   const ids = new Set<string>();
   let entries: string[];
   try {
-    entries = readdirSync(antigravityConversationsDir(home));
-  } catch {
-    return ids;
+    entries = readDir(antigravityConversationsDir(home));
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return ids;
+    return undefined;
   }
   for (const name of entries) {
     const match = UUID_DB.exec(name);
@@ -181,12 +188,20 @@ export function snapshotAntigravityConversations(home: string = os.homedir()): S
 
 /**
  * Returns the single new conversation UUID created since `before`, or
- * `undefined` when none or more than one appeared (for example, a parallel
- * `agy` session) so `--resume` never attaches someone else's conversation.
+ * `undefined` when the baseline or current scan is unavailable, or when none
+ * or more than one appeared (for example, a parallel `agy` session) so
+ * `--resume` never attaches someone else's conversation.
  */
-export function findNewAntigravityConversation(before: Set<string>, home: string = os.homedir()): string | undefined {
+export function findNewAntigravityConversation(
+  before: Set<string> | undefined,
+  home: string = os.homedir(),
+  readDir: (dir: string) => string[] = readdirSync,
+): string | undefined {
+  if (!before) return undefined;
+  const after = snapshotAntigravityConversations(home, readDir);
+  if (!after) return undefined;
   const created: string[] = [];
-  for (const id of snapshotAntigravityConversations(home)) {
+  for (const id of after) {
     if (!before.has(id)) created.push(id);
   }
   return created.length === 1 ? created[0] : undefined;

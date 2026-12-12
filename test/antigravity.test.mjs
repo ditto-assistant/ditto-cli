@@ -170,6 +170,7 @@ test("snapshotAntigravityConversations & findNewAntigravityConversation: exact s
     writeFileSync(path.join(dir, `${created}.db-wal`), "");
 
     const before = snapshotAntigravityConversations(home);
+    assert.ok(before);
     assert.deepEqual([...before], [existing]);
     assert.equal(findNewAntigravityConversation(before, home), undefined);
 
@@ -178,6 +179,18 @@ test("snapshotAntigravityConversations & findNewAntigravityConversation: exact s
 
     writeFileSync(path.join(dir, `${parallel}.db`), "");
     assert.equal(findNewAntigravityConversation(before, home), undefined, "parallel run: ambiguous");
+
+    // Transient non-ENOENT read error before launch must yield undefined so a
+    // pre-existing conversation is never misattributed as newly created.
+    const failedBefore = snapshotAntigravityConversations(home, () => {
+      throw Object.assign(new Error("permission denied"), { code: "EACCES" });
+    });
+    assert.equal(failedBefore, undefined);
+    assert.equal(findNewAntigravityConversation(failedBefore, home, () => [`${existing}.db`]), undefined);
+
+    // ENOENT (first-ever run before conversations dir exists) is still an empty baseline.
+    const emptyBaseline = snapshotAntigravityConversations(path.join(home, "missing"));
+    assert.deepEqual([...emptyBaseline], []);
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
