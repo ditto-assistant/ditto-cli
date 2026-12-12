@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { Command } from "commander";
+import { ALPHA, listEndpointsStubHandler, MINTED_PLAINTEXT } from "./helpers/stub-api.mjs";
 
 import {
   antigravityConversationsDir,
@@ -207,4 +210,95 @@ test("antigravity routing, MCP default, inventory, and CLI command registration 
   const cmd = program.commands.find((c) => c.name() === "antigravity");
   assert.ok(cmd);
   assert.deepEqual(cmd.aliases(), ["agy"]);
+});
+
+test("launchHarness cleans up Antigravity MCP workspace and revokes key when planning throws", async () => {
+  const calls = [];
+  const server = http.createServer((req, res) => {
+    let body = "";
+    req.on("data", (c) => (body += c));
+    req.on("end", () => {
+      calls.push({ method: req.method, url: req.url });
+      res.setHeader("content-type", "application/json");
+      const json = (status, payload) => {
+        res.statusCode = status;
+        res.end(payload === undefined ? "" : JSON.stringify(payload));
+      };
+      if (req.url === "/api/v5/inference/endpoints" && req.method === "GET") {
+        return json(200, { baseUrl: `http://127.0.0.1:${server.address().port}/v1`, endpoints: [ALPHA], limit: 5, used: 1 });
+      }
+      if (listEndpointsStubHandler(req, json)) return;
+      if (req.url === `/api/v5/inference/endpoints/${ALPHA.id}/keys` && req.method === "POST") {
+        return json(201, {
+          id: "key-agy-fail",
+          endpointId: ALPHA.id,
+          name: "cli:antigravity:test",
+          keyHint: "zz99",
+          key: MINTED_PLAINTEXT,
+          expiresAt: "2027-09-05T00:00:00Z",
+          spendLimitTokens: null,
+          spendPeriod: "never",
+        });
+      }
+      if (req.url === "/v1/mcp" && req.method === "GET") {
+        return json(200, catalog(false));
+      }
+      if (req.url === `/api/v5/inference/endpoints/${ALPHA.id}/keys/key-agy-fail` && req.method === "DELETE") {
+        return json(204);
+      }
+      json(404, {});
+    });
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const root = mkdtempSync(path.join(os.tmpdir(), "agy-launch-fail-"));
+  const fakeBin = path.join(root, "bin");
+  const fakeTmp = path.join(root, "tmp");
+  const fakeCfg = path.join(root, "cfg");
+  mkdirSync(fakeBin, { recursive: true });
+  mkdirSync(fakeTmp, { recursive: true });
+  mkdirSync(fakeCfg, { recursive: true });
+  const fakeAgy = path.join(fakeBin, "agy");
+  writeFileSync(fakeAgy, "#!/bin/sh\nexit 0\n");
+  chmodSync(fakeAgy, 0o755);
+
+  try {
+    const entry = path.resolve(import.meta.dirname, "..", "dist", "entry.js");
+    const res = await new Promise((resolve, reject) => {
+      const child = spawn(
+        process.execPath,
+        [entry, "antigravity", "--endpoint", ALPHA.slug, "--", "--settings", "{not-valid-json"],
+        {
+          cwd: root,
+          env: {
+            ...process.env,
+            PATH: `${fakeBin}${path.delimiter}${process.env.PATH ?? ""}`,
+            TMPDIR: fakeTmp,
+            DITTO_API_BASE: `http://127.0.0.1:${server.address().port}`,
+            DITTO_API_KEY: "ditto_mcp_test",
+            DITTO_CONFIG_DIR: fakeCfg,
+            DITTO_CLI_AUTO_UPDATE: "0",
+          },
+        },
+      );
+      let stderr = "";
+      child.stderr.setEncoding("utf8");
+      child.stderr.on("data", (d) => (stderr += d));
+      child.on("error", reject);
+      child.on("close", (status) => resolve({ status, stderr }));
+    });
+    assert.notEqual(res.status, 0);
+    assert.match(res.stderr, /--settings .*cannot be merged/);
+    assert.equal(calls.filter((c) => c.method === "POST" && c.url.endsWith("/keys")).length, 1, "minted session key");
+    assert.equal(calls.filter((c) => c.method === "DELETE" && c.url.endsWith("/keys/key-agy-fail")).length, 1, "revoked minted key on plan failure");
+    assert.deepEqual(
+      readdirSync(fakeTmp).filter((name) => name.startsWith("ditto-antigravity-")),
+      [],
+      "removed private MCP workspace on plan failure",
+    );
+  } finally {
+    server.closeAllConnections();
+    server.close();
+    rmSync(root, { recursive: true, force: true });
+  }
 });

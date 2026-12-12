@@ -888,118 +888,127 @@ export async function launchHarness(harness: Harness, rawArgs: string[], options
   }
 
   // Antigravity CLI loads the attachment from a private `--add-dir` workspace (antigravity.ts).
+  // Any failure between writing the secret-bearing directory / minting the key
+  // and entering the launch `try/finally` (for example invalid `--settings`
+  // during planning or a `writeSession` failure) must clean up both.
   let antigravityMcpDir: string | undefined;
-  if (harness === "antigravity" && mcp && key?.key) {
-    try {
+  let plan: HarnessPlan;
+  let explicitLaunchTitle: string | undefined;
+  let nextRecord: SessionRecord | undefined;
+  try {
+    if (harness === "antigravity" && mcp && key?.key) {
       antigravityMcpDir = writeAntigravityMcpDir(mcp, key.key, options.prompt !== undefined || Boolean(options.headless));
-    } catch (err) {
-      if (!options.keepKey) await revokeKey(endpoint.id, key.id).catch(() => log(`could not revoke session key …${key.keyHint}; it expires in ${expiresIn}`));
-      throw err;
     }
+
+    plan = planFor(harness, {
+      baseUrl: proxy?.baseUrl ?? catalog.baseUrl,
+      apiKey: proxy?.apiKey ?? key?.key ?? DRY_RUN_KEY,
+      mcpApiKey: key?.key ?? DRY_RUN_KEY,
+      localInference: Boolean(proxy),
+      autoModeClassifierModel: classifier.model,
+      sessionId,
+      harnessVersion,
+      // OpenCode needs a model id to address; the endpoint slug routes to its default.
+      model: model ?? (harness === "opencode" ? endpoint.slug : undefined),
+      resumeId,
+      resumeLast,
+      prompt: options.prompt,
+      yolo: options.yolo,
+      yellow: options.yellow,
+      plan: options.plan,
+      passthrough,
+      toolDeny: harness === "claude" ? claudeDittoDenyRules(cwd, process.env) : undefined,
+      mcp,
+      hooks: hooks?.attachment,
+      mcpOnly: options.mcpOnly,
+      remoteTransport: options.remoteTransport,
+      cwd,
+      env: process.env,
+    }, grokHome, cursorPlugin, antigravityMcpDir);
+
+    // Cursor's -p rejects every MCP call it cannot ask about unless --force (planCursor).
+    const cursorPRejectsMcp = harness === "cursor" && Boolean(mcp) && options.prompt !== undefined && !options.yolo;
+    const field = (name: string, value: string): string => `${c("dim", `${name}=`)}${value}`;
+    const banner = [
+      field("endpoint", c(["bold", "cyan"], endpoint.slug)),
+      field("inference", proxy ? `CLIProxy (${proxy.baseUrl})` : options.mcpOnly || mcpOnlyHarness ? `native ${AGENT_LABELS[harness]} account (MCP only)` : "Ditto Router"),
+      field("model", model ?? c("dim", options.mcpOnly || mcpOnlyHarness ? `(native ${AGENT_LABELS[harness]} default)` : "(harness default → endpoint routes)")),
+      classifier.model ? field("auto-mode classifier", classifier.model) : undefined,
+      field("key", key ? `…${key.keyHint || maskKey(key.key ?? "")}` : "(dry run)"),
+      field("expires", `${expiresIn}${options.keepKey ? "" : c("dim", " (revoked on exit)")}`),
+      budget !== undefined ? field("budget", `${budget.toLocaleString()} tokens`) : undefined,
+      field("session", c("bold", sessionId)),
+      wantMcp ? field("tools", mcpBanner(mcp, { dryRun: options.dryRun, noTools, chosen, agent: AGENT_LABELS[harness], unattended: options.prompt !== undefined || options.headless, rejectsAll: cursorPRejectsMcp })) : undefined,
+      hooks?.banner ? field("hooks", hooks.banner) : undefined,
+    ]
+      .filter(Boolean)
+      .join("  ");
+    log(banner);
+    if (proxy) log("inference stays on CLIProxy; Ditto provides MCP tools/remote control, without Router inference optimizations or inference traces");
+    else if (mcpOnlyHarness) log(`inference stays on your ${AGENT_LABELS[harness]} account; Ditto provides the endpoint's tools, whose calls are traced at ${c(["underline", "cyan"], endpointURL(endpoint.id))}`);
+    else log(`traces: ${c(["underline", "cyan"], endpointURL(endpoint.id))}`);
+    if (cursorPRejectsMcp) log(c("yellow", "Cursor's -p rejects every MCP call it cannot ask about; pass --yolo (Cursor's --force, which also allows any command) to let it use Ditto's tools"));
+
+    if (options.dryRun) {
+      const env = Object.fromEntries(
+        Object.entries(plan.envSet).map(([k, v]) => [k, v === DRY_RUN_KEY || v === proxy?.apiKey ? "<key>" : v]),
+      );
+      process.stdout.write(
+        `${JSON.stringify(
+          {
+            harness,
+            command: plan.command,
+            args: plan.args,
+            env,
+            unsetEnv: plan.envUnset,
+            cwd,
+            endpoint: { id: endpoint.id, slug: endpoint.slug, model: endpoint.model },
+            sessionId,
+            // A dry run reads no catalog, so the plan above is the router's; say
+            // which surface a real launch would ask for, separately.
+            toolSurface: mcp ? "mcp" : proxy || mcpOnlyHarness ? "none" : "router",
+            toolSurfaceRequested: wantMcp ? "mcp" : proxy ? "none" : "router",
+            inference: proxy ? "cliproxy" : options.mcpOnly || mcpOnlyHarness ? "native" : "router",
+            remoteTransport: options.remoteTransport ?? "cli",
+            hooks: hooks?.attachment?.summary ?? [],
+            key: { name: keyName, expiresIn, spendLimitTokens: budget ?? null },
+          },
+          null,
+          2,
+        )}\n`,
+      );
+      return;
+    }
+    if (!key) throw new Error("internal: key was not minted");
+
+    explicitLaunchTitle = options.name?.trim() || record?.explicitLaunchTitle;
+    nextRecord = {
+      id: sessionId,
+      harness,
+      endpointId: endpoint.id,
+      endpointSlug: endpoint.slug,
+      keyId: key.id,
+      keyHint: key.keyHint,
+      harnessSessionId,
+      cwd: record?.cwd ?? (transcript ? cwd : process.cwd()),
+      worktree: worktreePath,
+      model,
+      createdAt: record?.createdAt ?? now,
+      lastLaunchedAt: now,
+      launches: (record?.launches ?? 0) + 1,
+      mcpOnly: options.mcpOnly ?? (harness === "antigravity" ? true : undefined),
+      cliproxy: proxy?.baseUrl,
+      remoteTransport: options.remoteTransport,
+      ...(explicitLaunchTitle ? { explicitLaunchTitle } : {}),
+    };
+    await writeSession(nextRecord);
+  } catch (err) {
+    removeAntigravityMcpDir(antigravityMcpDir);
+    if (key && !options.keepKey) {
+      await revokeKey(endpoint.id, key.id).catch(() => log(`could not revoke session key …${key.keyHint}; it expires in ${expiresIn}`));
+    }
+    throw err;
   }
-
-  const plan = planFor(harness, {
-    baseUrl: proxy?.baseUrl ?? catalog.baseUrl,
-    apiKey: proxy?.apiKey ?? key?.key ?? DRY_RUN_KEY,
-    mcpApiKey: key?.key ?? DRY_RUN_KEY,
-    localInference: Boolean(proxy),
-    autoModeClassifierModel: classifier.model,
-    sessionId,
-    harnessVersion,
-    // OpenCode needs a model id to address; the endpoint slug routes to its default.
-    model: model ?? (harness === "opencode" ? endpoint.slug : undefined),
-    resumeId,
-    resumeLast,
-    prompt: options.prompt,
-    yolo: options.yolo,
-    yellow: options.yellow,
-    plan: options.plan,
-    passthrough,
-    toolDeny: harness === "claude" ? claudeDittoDenyRules(cwd, process.env) : undefined,
-    mcp,
-    hooks: hooks?.attachment,
-    mcpOnly: options.mcpOnly,
-    remoteTransport: options.remoteTransport,
-    cwd,
-    env: process.env,
-  }, grokHome, cursorPlugin, antigravityMcpDir);
-
-  // Cursor's -p rejects every MCP call it cannot ask about unless --force (planCursor).
-  const cursorPRejectsMcp = harness === "cursor" && Boolean(mcp) && options.prompt !== undefined && !options.yolo;
-  const field = (name: string, value: string): string => `${c("dim", `${name}=`)}${value}`;
-  const banner = [
-    field("endpoint", c(["bold", "cyan"], endpoint.slug)),
-    field("inference", proxy ? `CLIProxy (${proxy.baseUrl})` : options.mcpOnly || mcpOnlyHarness ? `native ${AGENT_LABELS[harness]} account (MCP only)` : "Ditto Router"),
-    field("model", model ?? c("dim", options.mcpOnly || mcpOnlyHarness ? `(native ${AGENT_LABELS[harness]} default)` : "(harness default → endpoint routes)")),
-    classifier.model ? field("auto-mode classifier", classifier.model) : undefined,
-    field("key", key ? `…${key.keyHint || maskKey(key.key ?? "")}` : "(dry run)"),
-    field("expires", `${expiresIn}${options.keepKey ? "" : c("dim", " (revoked on exit)")}`),
-    budget !== undefined ? field("budget", `${budget.toLocaleString()} tokens`) : undefined,
-    field("session", c("bold", sessionId)),
-    wantMcp ? field("tools", mcpBanner(mcp, { dryRun: options.dryRun, noTools, chosen, agent: AGENT_LABELS[harness], unattended: options.prompt !== undefined || options.headless, rejectsAll: cursorPRejectsMcp })) : undefined,
-    hooks?.banner ? field("hooks", hooks.banner) : undefined,
-  ]
-    .filter(Boolean)
-    .join("  ");
-  log(banner);
-  if (proxy) log("inference stays on CLIProxy; Ditto provides MCP tools/remote control, without Router inference optimizations or inference traces");
-  else if (mcpOnlyHarness) log(`inference stays on your ${AGENT_LABELS[harness]} account; Ditto provides the endpoint's tools, whose calls are traced at ${c(["underline", "cyan"], endpointURL(endpoint.id))}`);
-  else log(`traces: ${c(["underline", "cyan"], endpointURL(endpoint.id))}`);
-  if (cursorPRejectsMcp) log(c("yellow", "Cursor's -p rejects every MCP call it cannot ask about; pass --yolo (Cursor's --force, which also allows any command) to let it use Ditto's tools"));
-
-  if (options.dryRun) {
-    const env = Object.fromEntries(
-      Object.entries(plan.envSet).map(([k, v]) => [k, v === DRY_RUN_KEY || v === proxy?.apiKey ? "<key>" : v]),
-    );
-    process.stdout.write(
-      `${JSON.stringify(
-        {
-          harness,
-          command: plan.command,
-          args: plan.args,
-          env,
-          unsetEnv: plan.envUnset,
-          cwd,
-          endpoint: { id: endpoint.id, slug: endpoint.slug, model: endpoint.model },
-          sessionId,
-          // A dry run reads no catalog, so the plan above is the router's; say
-          // which surface a real launch would ask for, separately.
-          toolSurface: mcp ? "mcp" : proxy || mcpOnlyHarness ? "none" : "router",
-          toolSurfaceRequested: wantMcp ? "mcp" : proxy ? "none" : "router",
-          inference: proxy ? "cliproxy" : options.mcpOnly || mcpOnlyHarness ? "native" : "router",
-          remoteTransport: options.remoteTransport ?? "cli",
-          hooks: hooks?.attachment?.summary ?? [],
-          key: { name: keyName, expiresIn, spendLimitTokens: budget ?? null },
-        },
-        null,
-        2,
-      )}\n`,
-    );
-    return;
-  }
-  if (!key) throw new Error("internal: key was not minted");
-
-  const explicitLaunchTitle = options.name?.trim() || record?.explicitLaunchTitle;
-  const nextRecord: SessionRecord = {
-    id: sessionId,
-    harness,
-    endpointId: endpoint.id,
-    endpointSlug: endpoint.slug,
-    keyId: key.id,
-    keyHint: key.keyHint,
-    harnessSessionId,
-    cwd: record?.cwd ?? (transcript ? cwd : process.cwd()),
-    worktree: worktreePath,
-    model,
-    createdAt: record?.createdAt ?? now,
-    lastLaunchedAt: now,
-    launches: (record?.launches ?? 0) + 1,
-    mcpOnly: options.mcpOnly ?? (harness === "antigravity" ? true : undefined),
-    cliproxy: proxy?.baseUrl,
-    remoteTransport: options.remoteTransport,
-    ...(explicitLaunchTitle ? { explicitLaunchTitle } : {}),
-  };
-  await writeSession(nextRecord);
 
   // Remote Control needs the harness's turn-boundary hooks, which only the
   // agents with a hook bridge (remote/hooks.ts) report.
