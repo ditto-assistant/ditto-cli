@@ -189,7 +189,21 @@ test("end-to-end vm CLI commands against mock Compute Router API", async () => {
             return;
           }
           if (body.command?.[0] === "hang-stream") {
-            // Keep open silently until client timeout cancels the stream.
+            // Keep open silently until client timeout or SIGINT cancels the stream.
+            return;
+          }
+          if (body.command?.[0] === "exit-then-hang") {
+            res.write(`data: ${JSON.stringify({ type: "stdout", data: "completed-before-eof\n" })}\n\n`);
+            res.write(`data: ${JSON.stringify({ type: "exit", exitCode: 7, durationMs: 55 })}\n\n`);
+            // Intentionally keep connection open after exit event.
+            return;
+          }
+          if (body.command?.[0] === "slow-unbounded") {
+            setTimeout(() => {
+              res.write(`data: ${JSON.stringify({ type: "stdout", data: "unbounded-ok\n" })}\n\n`);
+              res.write(`data: ${JSON.stringify({ type: "exit", exitCode: 0, durationMs: 120 })}\n\n`);
+              res.end();
+            }, 120);
             return;
           }
           res.write(`data: ${JSON.stringify({ type: "stdout", data: "running tests...\n" })}\n\n`);
@@ -374,7 +388,10 @@ test("end-to-end vm CLI commands against mock Compute Router API", async () => {
     assert.notEqual(stalled.status, 0);
     assert.match(stalled.stderr, /exec stream timed out/);
 
-    // 13. SIGINT during streamed exec maps cleanly to exit code 130
+    // 13. SIGINT during streamed exec waits for the /exec request and maps to exit code 130
+    const beforeSigIntExecs = requests.filter(
+      (r) => r.method === "POST" && r.path === `/api/v5/compute/vms/${vmObj.id}/exec`,
+    ).length;
     const interrupted = await new Promise((resolve, reject) => {
       const child = spawn(
         process.execPath,
@@ -387,13 +404,38 @@ test("end-to-end vm CLI commands against mock Compute Router API", async () => {
       const errChunks = [];
       child.stderr.on("data", (c) => errChunks.push(c));
       child.on("error", reject);
-      setTimeout(() => child.kill("SIGINT"), 150);
+      const poll = setInterval(() => {
+        const seen = requests.filter(
+          (r) => r.method === "POST" && r.path === `/api/v5/compute/vms/${vmObj.id}/exec`,
+        ).length;
+        if (seen > beforeSigIntExecs) {
+          clearInterval(poll);
+          child.kill("SIGINT");
+        }
+      }, 10);
       child.on("close", (status) => {
+        clearInterval(poll);
         resolve({ status, stderr: Buffer.concat(errChunks).toString("utf8") });
       });
     });
     assert.equal(interrupted.status, 130, interrupted.stderr);
     assert.match(interrupted.stderr, /interrupted/);
+
+    // 14. SSE exit event received before stream closes returns completed result when deadline fires
+    const exitBeforeHang = await runCLI(
+      ["vm", "run", vmObj.id, "--timeout", "1", "--", "exit-then-hang"],
+      { ...baseEnv, DITTO_VM_EXEC_STREAM_GRACE_MS: "50" },
+    );
+    assert.equal(exitBeforeHang.status, 7, exitBeforeHang.stderr);
+    assert.equal(exitBeforeHang.stdout, "completed-before-eof\n");
+
+    // 15. --timeout 0 leaves the client stream deadline unbounded
+    const unbounded = await runCLI(
+      ["vm", "run", vmObj.id, "--timeout", "0", "--", "slow-unbounded"],
+      { ...baseEnv, DITTO_VM_EXEC_STREAM_GRACE_MS: "10" },
+    );
+    assert.equal(unbounded.status, 0, unbounded.stderr);
+    assert.equal(unbounded.stdout, "unbounded-ok\n");
   } finally {
     rmSync(repoDir, { recursive: true, force: true });
     await new Promise((resolve) => {
@@ -447,9 +489,13 @@ test("startLocalPortForward enforces capability token, loopback host/origin chec
   const apiUpgradeSockets = new Set();
   apiServer.on("upgrade", (req, socket) => {
     upstreamHits++;
+    seenUrl = req.url ?? "";
     apiUpgradeSockets.add(socket);
     socket.resume();
-    socket.on("end", () => socket.destroy());
+    socket.on("end", () => {
+      socket.write("half-close-reply");
+      socket.end();
+    });
     socket.on("close", () => {
       apiUpgradeSockets.delete(socket);
       upgradeClosedUpstream = true;
@@ -494,11 +540,74 @@ test("startLocalPortForward enforces capability token, loopback host/origin chec
     assert.equal(badHost, 403);
     assert.equal(upstreamHits, 0);
 
-    // 3. Browser launch URL exchanges query token for SameSite=Strict HttpOnly cookie & redirects.
-    const boot = await fetch(fwd.authUrl, { redirect: "manual" });
+    // 3. Browser launch URL exchanges query token for port-scoped SameSite=Strict HttpOnly cookie,
+    // even when a stale cookie is already present, and preserves special chars (& and #) in tokens.
+    const cookieName = `_ditto_fwd_auth_${fwd.localPort}`;
+    const boot = await fetch(fwd.authUrl, {
+      redirect: "manual",
+      headers: { Cookie: `${cookieName}=stale-old-token` },
+    });
     assert.equal(boot.status, 302);
-    assert.match(boot.headers.get("set-cookie") ?? "", /_ditto_fwd_auth=.*HttpOnly; SameSite=Strict/);
+    const setCookie = boot.headers.get("set-cookie") ?? "";
+    assert.match(setCookie, new RegExp(`${cookieName}=.*HttpOnly; SameSite=Strict`));
     assert.equal(boot.headers.get("location"), "/");
+
+    // 3b. Malformed absolute-form request target returns 400 without crashing the forwarder.
+    const malformedResp = await new Promise((resolve, reject) => {
+      const sock = net.connect({ host: "127.0.0.1", port: fwd.localPort }, () => {
+        sock.write(`GET http://[ HTTP/1.1\r\nHost: 127.0.0.1:${fwd.localPort}\r\nConnection: close\r\n\r\n`);
+      });
+      let data = "";
+      sock.on("data", (c) => {
+        data += c.toString("utf8");
+      });
+      sock.on("end", () => resolve(data.split("\r\n")[0]));
+      sock.on("error", reject);
+    });
+    assert.match(malformedResp, /400 Bad Request/);
+
+    // 3c. Concurrent forward on a second port with special chars (& and #) in token does not collide cookies.
+    const fwd2 = await startLocalPortForward({
+      apiBaseUrl: `http://127.0.0.1:${apiPort}`,
+      apiKey: "ditto_mcp_fwd_key",
+      vmId: "vm-123",
+      remotePort: 5174,
+      localPort: 0,
+      token: "tok&with#special=chars",
+    });
+    try {
+      const boot2 = await fetch(fwd2.authUrl, { redirect: "manual" });
+      assert.equal(boot2.status, 302);
+      const cookie1Pair = setCookie.split(";")[0];
+      const cookie2Pair = (boot2.headers.get("set-cookie") ?? "").split(";")[0];
+      const combinedCookies = `${cookie1Pair}; ${cookie2Pair}`;
+      const r1 = await fetch(`${fwd.url}/hello`, { headers: { Cookie: combinedCookies } });
+      const r2 = await fetch(`${fwd2.url}/hello`, { headers: { Cookie: combinedCookies } });
+      assert.equal(r1.status, 200);
+      assert.equal(r2.status, 200);
+    } finally {
+      await fwd2.close();
+    }
+
+    // 3d. Raw dot-segment paths are preserved verbatim without URL normalization.
+    const dotStatus = await new Promise((resolve, reject) => {
+      const req = http.request(
+        {
+          host: "127.0.0.1",
+          port: fwd.localPort,
+          path: "/api/../v1/raw?keep=1&_ditto_fwd_token=" + encodeURIComponent(fwd.token),
+          headers: { "X-Ditto-Forward-Token": fwd.token },
+        },
+        (res) => {
+          res.resume();
+          res.on("end", () => resolve(res.statusCode));
+        },
+      );
+      req.on("error", reject);
+      req.end();
+    });
+    assert.equal(dotStatus, 200);
+    assert.equal(seenUrl, "/api/v5/compute/vms/vm-123/ports/5173/proxy/api/../v1/raw?keep=1");
 
     // 4. Authenticated HTTP request strips hop-by-hop headers & forward token before reaching upstream.
     const { status, body, headers } = await new Promise((resolve, reject) => {
@@ -563,12 +672,24 @@ test("startLocalPortForward enforces capability token, loopback host/origin chec
     unauthWs.sock.destroy();
     assert.equal(upstreamHits, hitsBeforeWs);
 
-    // 6. Same-origin authenticated WebSocket upgrade succeeds and closing client destroys upstream socket.
+    // 6. Same-origin authenticated WebSocket upgrade preserves TCP half-close data delivery and closes upstream.
     const okWs = await sendRawUpgrade(
       `Origin: http://127.0.0.1:${fwd.localPort}\r\nX-Ditto-Forward-Token: ${fwd.token}\r\n`,
     );
     assert.match(okWs.header, /101 Switching Protocols/);
+    const halfCloseData = new Promise((resolve) => {
+      let buf = "";
+      okWs.sock.on("data", (c) => {
+        buf += c.toString("utf8");
+      });
+      okWs.sock.on("end", () => resolve(buf));
+    });
     okWs.sock.end();
+    const replyAfterHalfClose = await Promise.race([
+      halfCloseData,
+      new Promise((_, rej) => setTimeout(() => rej(new Error("missing half-close reply")), 2000)),
+    ]);
+    assert.equal(replyAfterHalfClose, "half-close-reply");
     await Promise.race([
       upgradeClosedPromise,
       new Promise((_, rej) => setTimeout(() => rej(new Error("upstream upgrade socket was not closed")), 2000)),

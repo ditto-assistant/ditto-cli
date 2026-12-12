@@ -7,7 +7,11 @@ import { clientHeaders, packageName, packageVersion } from "./config.js";
 
 export const FORWARD_TOKEN_HEADER = "x-ditto-forward-token";
 export const FORWARD_TOKEN_QUERY = "_ditto_fwd_token";
-const FORWARD_COOKIE_NAME = "_ditto_fwd_auth";
+const FORWARD_COOKIE_PREFIX = "_ditto_fwd_auth";
+
+function forwardCookieName(boundPort: number): string {
+  return `${FORWARD_COOKIE_PREFIX}_${boundPort}`;
+}
 
 export interface LocalPortForwardOptions {
   apiBaseUrl: string;
@@ -104,34 +108,96 @@ function stripForwardCookie(cookieHeader: string | undefined): string | undefine
   const kept = cookieHeader
     .split(";")
     .map((p) => p.trim())
-    .filter((p) => p.length > 0 && !p.startsWith(`${FORWARD_COOKIE_NAME}=`));
+    .filter((p) => p.length > 0 && !p.startsWith(`${FORWARD_COOKIE_PREFIX}_`) && !p.startsWith(`${FORWARD_COOKIE_PREFIX}=`));
   return kept.length > 0 ? kept.join("; ") : undefined;
+}
+
+function safeDecodeQueryComponent(raw: string): string {
+  try {
+    return decodeURIComponent(raw.replace(/\+/g, " "));
+  } catch {
+    return raw;
+  }
+}
+
+function parseRawTarget(rawUrl: string): { queryToken: string; cleanedUrl: string; malformed: boolean } {
+  let target = rawUrl || "/";
+  if (!target.startsWith("/")) {
+    // Absolute-form HTTP/1.1 request target: parse carefully without letting
+    // malformed syntax crash the forwarder.
+    try {
+      const parsed = new URL(target);
+      target = `${parsed.pathname}${parsed.search}`;
+    } catch {
+      return { queryToken: "", cleanedUrl: "/", malformed: true };
+    }
+  }
+  const qIdx = target.indexOf("?");
+  if (qIdx === -1) {
+    return { queryToken: "", cleanedUrl: target, malformed: false };
+  }
+  const rawPath = target.slice(0, qIdx);
+  const rawQuery = target.slice(qIdx + 1);
+  let queryToken = "";
+  const kept: string[] = [];
+  for (const part of rawQuery.split("&")) {
+    if (part.length === 0) {
+      kept.push(part);
+      continue;
+    }
+    const eq = part.indexOf("=");
+    const rawKey = eq === -1 ? part : part.slice(0, eq);
+    const decodedKey = safeDecodeQueryComponent(rawKey);
+    if (decodedKey === FORWARD_TOKEN_QUERY) {
+      if (!queryToken && eq !== -1) {
+        queryToken = safeDecodeQueryComponent(part.slice(eq + 1));
+      }
+      continue;
+    }
+    kept.push(part);
+  }
+  const cleanedUrl = kept.length > 0 ? `${rawPath}?${kept.join("&")}` : rawPath;
+  return { queryToken, cleanedUrl, malformed: false };
+}
+
+function safeRedirectLocation(cleanedUrl: string): string {
+  // Prevent protocol-relative redirects like "//evil.example/".
+  if (!cleanedUrl.startsWith("/") || cleanedUrl.startsWith("//")) {
+    return "/";
+  }
+  return cleanedUrl;
 }
 
 function extractRequestToken(
   req: http.IncomingMessage,
-): { token: string; fromQuery: boolean; cleanedUrl: string } {
-  const rawUrl = req.url ?? "/";
-  const parsed = new URL(rawUrl, "http://127.0.0.1");
-  const queryToken = parsed.searchParams.get(FORWARD_TOKEN_QUERY) ?? "";
-  if (queryToken) {
-    parsed.searchParams.delete(FORWARD_TOKEN_QUERY);
+  cookieName: string,
+): { token: string; fromQuery: boolean; cleanedUrl: string; malformed: boolean } {
+  const { queryToken, cleanedUrl, malformed } = parseRawTarget(req.url ?? "/");
+  if (malformed) {
+    return { token: "", fromQuery: false, cleanedUrl: "/", malformed: true };
   }
-  const cleanedUrl = `${parsed.pathname}${parsed.search}`;
 
   const headerRaw = req.headers[FORWARD_TOKEN_HEADER];
   const headerToken = Array.isArray(headerRaw) ? headerRaw[0] ?? "" : headerRaw ?? "";
   if (headerToken) {
-    return { token: headerToken, fromQuery: false, cleanedUrl };
+    return { token: headerToken, fromQuery: false, cleanedUrl, malformed: false };
+  }
+  // Prefer an explicit query bootstrap token over any existing cookie so
+  // relaunching the forwarder refreshes a stale browser cookie instead of 401.
+  if (queryToken) {
+    return { token: queryToken, fromQuery: true, cleanedUrl, malformed: false };
   }
   const cookies = parseCookies(req.headers.cookie);
-  if (cookies[FORWARD_COOKIE_NAME]) {
-    return { token: cookies[FORWARD_COOKIE_NAME], fromQuery: false, cleanedUrl };
+  if (cookies[cookieName]) {
+    let decoded = cookies[cookieName];
+    try {
+      decoded = decodeURIComponent(decoded);
+    } catch {
+      /* keep raw */
+    }
+    return { token: decoded, fromQuery: false, cleanedUrl, malformed: false };
   }
-  if (queryToken) {
-    return { token: queryToken, fromQuery: true, cleanedUrl };
-  }
-  return { token: "", fromQuery: false, cleanedUrl };
+  return { token: "", fromQuery: false, cleanedUrl, malformed: false };
 }
 
 function buildProxyPath(vmId: string, remotePort: number, reqUrl: string): string {
@@ -172,18 +238,24 @@ export async function startLocalPortForward(opts: LocalPortForwardOptions): Prom
       res.end("forbidden host or origin\n");
       return;
     }
-    const { token, fromQuery, cleanedUrl } = extractRequestToken(req);
+    const cookieName = forwardCookieName(boundPort);
+    const { token, fromQuery, cleanedUrl, malformed } = extractRequestToken(req, cookieName);
+    if (malformed) {
+      res.writeHead(400, { "Content-Type": "text/plain; charset=utf-8" });
+      res.end("malformed request target\n");
+      return;
+    }
     if (!token || !constantTimeEquals(token, launchToken)) {
       res.writeHead(401, { "Content-Type": "text/plain; charset=utf-8" });
       res.end(`unauthorized: provide ${FORWARD_TOKEN_HEADER} header or open the launch URL with ?${FORWARD_TOKEN_QUERY}=...\n`);
       return;
     }
-    // Bootstrap browser sessions via HttpOnly SameSite=Strict cookie and redirect
-    // to the clean URL so the token is not leaked in Referer headers or history.
+    // Bootstrap browser sessions via HttpOnly SameSite=Strict cookie scoped to
+    // this listener's port-specific cookie name and redirect to the clean URL.
     if (fromQuery && (req.method === "GET" || req.method === "HEAD")) {
       res.writeHead(302, {
-        Location: cleanedUrl,
-        "Set-Cookie": `${FORWARD_COOKIE_NAME}=${launchToken}; HttpOnly; SameSite=Strict; Path=/`,
+        Location: safeRedirectLocation(cleanedUrl),
+        "Set-Cookie": `${cookieName}=${encodeURIComponent(launchToken)}; HttpOnly; SameSite=Strict; Path=/`,
         "Cache-Control": "no-store",
       });
       res.end();
@@ -240,7 +312,13 @@ export async function startLocalPortForward(opts: LocalPortForwardOptions): Prom
       clientSocket.destroy();
       return;
     }
-    const { token, cleanedUrl } = extractRequestToken(req);
+    const cookieName = forwardCookieName(boundPort);
+    const { token, cleanedUrl, malformed } = extractRequestToken(req, cookieName);
+    if (malformed) {
+      clientSocket.write("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
+      clientSocket.destroy();
+      return;
+    }
     if (!token || !constantTimeEquals(token, launchToken)) {
       clientSocket.write("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n");
       clientSocket.destroy();
@@ -303,8 +381,12 @@ export async function startLocalPortForward(opts: LocalPortForwardOptions): Prom
     });
     upstreamSocket.on("error", destroyBoth);
     clientSocket.on("error", destroyBoth);
-    upstreamSocket.on("end", destroyBoth);
-    clientSocket.on("end", destroyBoth);
+    upstreamSocket.on("end", () => {
+      if (!clientSocket.writableEnded) clientSocket.end();
+    });
+    clientSocket.on("end", () => {
+      if (!upstreamSocket.writableEnded) upstreamSocket.end();
+    });
     upstreamSocket.on("close", destroyBoth);
     clientSocket.on("close", destroyBoth);
   });
@@ -323,7 +405,7 @@ export async function startLocalPortForward(opts: LocalPortForwardOptions): Prom
   return {
     localPort: boundPort,
     url: baseUrl,
-    authUrl: `${baseUrl}/?${FORWARD_TOKEN_QUERY}=${launchToken}`,
+    authUrl: `${baseUrl}/?${FORWARD_TOKEN_QUERY}=${encodeURIComponent(launchToken)}`,
     token: launchToken,
     close: () =>
       new Promise<void>((resolve) => {

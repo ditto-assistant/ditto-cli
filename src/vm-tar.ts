@@ -96,8 +96,16 @@ let cachedTarFlags: string[] | undefined;
  */
 export function detectCleanTarFlags(): string[] {
   if (cachedTarFlags !== undefined) return cachedTarFlags;
+  const help = spawnSync("tar", ["--help"], { encoding: "utf8" });
+  const helpText = `${help.stdout ?? ""}\n${help.stderr ?? ""}`;
   const flags: string[] = [];
   for (const candidate of ["--no-xattrs", "--no-mac-metadata"]) {
+    // GNU tar advertises --no-xattrs in --help (and rejects empty-archive probes),
+    // while macOS bsdtar omits these flags from --help but accepts the probe.
+    if (helpText.includes(candidate)) {
+      flags.push(candidate);
+      continue;
+    }
     const probe = spawnSync("tar", [candidate, "-cf", os.devNull, "-T", os.devNull], {
       stdio: "ignore",
     });
