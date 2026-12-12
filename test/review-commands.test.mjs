@@ -91,6 +91,37 @@ function startStub({ statuses = ["completed"], refusal, detailDelay = 0, skipEch
       if (req.url === `${FINDING_BASE}/feedback?company=${COMPANY.id}` && req.method === "POST") {
         return json(200, { runId: FRUN.id, findingId: FINDING_OPEN.id, attempt: 1, feedback: { mine: JSON.parse(body).verdict, counts: {} } });
       }
+      if (req.url?.startsWith("/api/v5/review/pr-gate?") && req.method === "GET") {
+        const u = new URL(req.url, "http://127.0.0.1");
+        const prNum = Number(u.searchParams.get("pr"));
+        const status = prNum === 101 ? "READY" : prNum === 102 ? "WAITING" : "BLOCKED";
+        return json(200, {
+          repository: u.searchParams.get("repository"),
+          pr: prNum,
+          status,
+          headSha: "a".repeat(40),
+          baseRef: "main",
+          state: "OPEN",
+          draft: false,
+          mergeable: "MERGEABLE",
+          autoMerge: false,
+          merge: { methods: ["squash"], deleteBranchOnMerge: true },
+          review: {
+            exactHeadApproved: status === "READY",
+            changesRequested: status === "BLOCKED",
+            inProgress: status === "WAITING",
+            latestState: status === "READY" ? "APPROVED" : status === "BLOCKED" ? "CHANGES_REQUESTED" : "",
+            latestCommit: "a".repeat(40),
+            runId: "55555555-5555-5555-5555-555555555555",
+            runStatus: status === "WAITING" ? "running" : "completed",
+          },
+          checks: { required: ["ci/test"], passed: 1, pending: [], failed: [], missing: [], allRuns: 2, nonTerminal: 0, failedAny: [] },
+          threads: { unresolved: status === "BLOCKED" ? 1 : 0, total: 1, complete: true },
+          branchRules: { requiredApprovals: 1, requireCodeOwnerReview: false, requireThreadResolution: true },
+          blocking: status === "BLOCKED" ? ["1 unresolved review thread(s)"] : [],
+          waiting: status === "WAITING" ? ["ditto-code review in progress (running) for aaaaaaa"] : [],
+        });
+      }
       json(404, { message: "no route" });
     });
   });
@@ -563,5 +594,45 @@ test("null and omitted policy echoes fail clearly, including clears", async () =
         assert.doesNotMatch(out.stderr, /Cannot read properties/);
       }
     } finally { stub.close(); }
+  }
+});
+
+test("review set --efficient toggles efficientMode", async () => {
+  const stub = await startStub();
+  try {
+    const off = await run(stub.base, ["review", "set", REPO.fullName, "--org", "omni-aura", "--efficient", "off"]);
+    assert.equal(off.status, 0, off.stderr);
+    assert.equal(stub.calls.filter((c) => c.method === "PUT").at(-1).body.efficientMode, false);
+    assert.match(off.stdout, /efficient\s+off → off/);
+
+    const on = await run(stub.base, ["review", "set", REPO.fullName, "--org", "omni-aura", "--efficient", "on"]);
+    assert.equal(on.status, 0, on.stderr);
+    assert.equal(stub.calls.filter((c) => c.method === "PUT").at(-1).body.efficientMode, true);
+    assert.match(on.stdout, /final-only PR updates/);
+  } finally {
+    stub.close();
+  }
+});
+
+test("review gate reports READY/WAITING/BLOCKED with matching exit codes and json output", async () => {
+  const stub = await startStub();
+  try {
+    const ready = await run(stub.base, ["review", "gate", "101", "--repository", REPO.fullName, "--org", "omni-aura"]);
+    assert.equal(ready.status, 0, ready.stderr);
+    assert.match(ready.stdout, /^STATUS: READY\s+head=a{40}/m);
+    assert.match(ready.stdout, /exactHeadApproved=true/);
+
+    const waiting = await run(stub.base, ["review", "gate", "102", "--repository", REPO.fullName, "--org", "omni-aura"]);
+    assert.equal(waiting.status, 2, waiting.stderr);
+    assert.match(waiting.stdout, /^STATUS: WAITING/m);
+    assert.match(waiting.stdout, /WAITING: ditto-code review in progress/);
+
+    const blocked = await run(stub.base, ["review", "gate", "103", "--repository", REPO.fullName, "--org", "omni-aura", "--output", "json"]);
+    assert.equal(blocked.status, 1, blocked.stderr);
+    const parsed = JSON.parse(blocked.stdout);
+    assert.equal(parsed.status, "BLOCKED");
+    assert.equal(parsed.threads.unresolved, 1);
+  } finally {
+    stub.close();
   }
 });
