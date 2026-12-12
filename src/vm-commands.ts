@@ -340,14 +340,14 @@ export async function streamVMExec(
     switch (ev.type) {
       case "stdout":
         if (ev.data) {
-          stdout += ev.data;
           if (options.streamToTerminal) process.stdout.write(ev.data);
+          else stdout += ev.data;
         }
         break;
       case "stderr":
         if (ev.data) {
-          stderr += ev.data;
           if (options.streamToTerminal) process.stderr.write(ev.data);
+          else stderr += ev.data;
         }
         break;
       case "exit":
@@ -379,10 +379,14 @@ export async function streamVMExec(
   }
   if (buffer.trim()) processLine(buffer);
 
+  if (exitCode === undefined) {
+    throw new Error("exec stream ended without an exit event (connection closed before the command finished)");
+  }
+
   return {
     stdout,
     stderr,
-    exitCode: exitCode ?? 1,
+    exitCode,
     durationMs,
     timedOut,
   };
@@ -917,7 +921,14 @@ export function registerVMCommands(
       .action(async (id: string, options: { hours?: string; ttl?: string; output?: string; json?: boolean }) => {
         const ttlSeconds = options.ttl
           ? parseDurationSeconds(options.ttl, "--ttl")
-          : Math.round(Number.parseFloat(options.hours ?? "4") * 3600);
+          : (() => {
+              const raw = (options.hours ?? "4").trim();
+              const hours = raw === "" ? Number.NaN : Number(raw);
+              if (!Number.isFinite(hours) || hours <= 0) {
+                throw new Error(`--hours must be a positive number (got ${JSON.stringify(options.hours)})`);
+              }
+              return Math.round(hours * 3600);
+            })();
         const data = await apiFetch<{ vm: ComputeVM }>(`/api/v5/compute/vms/${encodeURIComponent(id)}/extend`, {
           method: "POST",
           body: { ttlSeconds },
@@ -1305,13 +1316,21 @@ export function registerVMCommands(
           body: { port: remotePort, ttlSeconds },
         });
         const apiKey = await requireAPIKey();
-        const handle = await startLocalPortForward({
-          apiBaseUrl: apiBase(),
-          apiKey,
-          vmId: id,
-          remotePort,
-          localPort,
-        });
+        let handle: Awaited<ReturnType<typeof startLocalPortForward>>;
+        try {
+          handle = await startLocalPortForward({
+            apiBaseUrl: apiBase(),
+            apiKey,
+            vmId: id,
+            remotePort,
+            localPort,
+          });
+        } catch (error) {
+          await apiFetch(`/api/v5/compute/vms/${encodeURIComponent(id)}/ports/${remotePort}`, {
+            method: "DELETE",
+          }).catch(() => undefined);
+          throw error;
+        }
         process.stdout.write(`Forwarding ${handle.url} -> vm ${id}:${remotePort} (Ctrl+C to stop)\n`);
         await new Promise<void>((resolve) => {
           const stop = () => {

@@ -182,6 +182,11 @@ test("end-to-end vm CLI commands against mock Compute Router API", async () => {
         if (body.stream) {
           res.writeHead(200, { "Content-Type": "text/event-stream" });
           res.write(`data: ${JSON.stringify({ type: "started", execId: "ex1" })}\n\n`);
+          if (body.command?.[0] === "drop-stream") {
+            res.write(`data: ${JSON.stringify({ type: "stdout", data: "partial\n" })}\n\n`);
+            res.end();
+            return;
+          }
           res.write(`data: ${JSON.stringify({ type: "stdout", data: "running tests...\n" })}\n\n`);
           res.write(`data: ${JSON.stringify({ type: "stderr", data: "FAIL pkg/foo\n" })}\n\n`);
           res.write(`data: ${JSON.stringify({ type: "heartbeat" })}\n\n`);
@@ -191,6 +196,17 @@ test("end-to-end vm CLI commands against mock Compute Router API", async () => {
         }
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ stdout: "ok\n", stderr: "", exitCode: 0, durationMs: 12 }));
+        return;
+      }
+      if (req.method === "POST" && url.pathname === `/api/v5/compute/vms/${vmObj.id}/ports`) {
+        const body = JSON.parse(buf.toString("utf8"));
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ port: { port: body.port, proxyPath: `/api/v5/compute/vms/${vmObj.id}/ports/${body.port}/proxy` } }));
+        return;
+      }
+      if (req.method === "DELETE" && url.pathname.startsWith(`/api/v5/compute/vms/${vmObj.id}/ports/`)) {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ closed: true }));
         return;
       }
       if (req.method === "POST" && url.pathname === `/api/v5/compute/vms/${vmObj.id}/prune`) {
@@ -294,6 +310,36 @@ test("end-to-end vm CLI commands against mock Compute Router API", async () => {
     const parsedUsage = JSON.parse(usage.stdout);
     assert.equal(parsedUsage.totalActiveSeconds, 3600);
     assert.equal(parsedUsage.estimatedCostMicroUsd, 72000);
+
+    // 7. malformed --hours is rejected client-side without calling API
+    const beforeMalformed = requests.length;
+    const badExtend = await runCLI(["vm", "extend", vmObj.id, "--hours", "2oops"], baseEnv);
+    assert.notEqual(badExtend.status, 0);
+    assert.match(badExtend.stderr, /--hours must be a positive number/);
+    assert.equal(requests.length, beforeMalformed);
+
+    // 8. SSE EOF without an exit event surfaces a transport error
+    const dropped = await runCLI(["vm", "run", vmObj.id, "--", "drop-stream"], baseEnv);
+    assert.notEqual(dropped.status, 0);
+    assert.match(dropped.stderr, /exec stream ended without an exit event/);
+
+    // 9. forward deletes the remote port if binding the local port fails
+    const blocker = http.createServer();
+    await new Promise((resolve) => blocker.listen(0, "127.0.0.1", resolve));
+    const busyPort = blocker.address().port;
+    try {
+      const fwdFail = await runCLI(
+        ["vm", "forward", vmObj.id, "--remote", "5173", "--local", String(busyPort)],
+        baseEnv,
+      );
+      assert.notEqual(fwdFail.status, 0);
+      assert.ok(
+        requests.some((r) => r.method === "DELETE" && r.path === `/api/v5/compute/vms/${vmObj.id}/ports/5173`),
+        "expected remote port cleanup DELETE on local bind failure",
+      );
+    } finally {
+      await new Promise((resolve) => blocker.close(resolve));
+    }
   } finally {
     rmSync(repoDir, { recursive: true, force: true });
     await new Promise((resolve) => {
