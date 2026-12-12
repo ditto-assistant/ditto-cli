@@ -120,7 +120,13 @@ export function writeAntigravityMcpDir(
   if (!exitHookRegistered) {
     exitHookRegistered = true;
     process.once("exit", () => {
-      for (const dir of mcpDirs) rmSync(dir, { recursive: true, force: true });
+      for (const dir of mcpDirs) {
+        try {
+          rmSync(dir, { recursive: true, force: true });
+        } catch {
+          // Best effort on exit; sweepStaleSettings cleans any remaining dir later.
+        }
+      }
       mcpDirs.clear();
     });
   }
@@ -131,11 +137,22 @@ export function writeAntigravityMcpDir(
   return root;
 }
 
-/** Removes a temp MCP directory created by `writeAntigravityMcpDir`. */
-export function removeAntigravityMcpDir(dir: string | undefined): void {
+/**
+ * Removes a temp MCP directory created by `writeAntigravityMcpDir`.
+ * Never throws so callers can finish cleanup (such as revoking the session
+ * key); a directory that could not be removed stays registered for exit retry.
+ */
+export function removeAntigravityMcpDir(
+  dir: string | undefined,
+  rmImpl: (target: string) => void = (target) => rmSync(target, { recursive: true, force: true }),
+): void {
   if (!dir) return;
-  mcpDirs.delete(dir);
-  rmSync(dir, { recursive: true, force: true });
+  try {
+    rmImpl(dir);
+    mcpDirs.delete(dir);
+  } catch {
+    // Keep registered for process-exit cleanup retry; never block key revocation.
+  }
 }
 
 /** Directory where Antigravity CLI stores saved conversation databases. */

@@ -93,6 +93,9 @@ test("writeAntigravityMcpDir: 0700 dir, 0600 .agents/mcp_config.json, explicit r
     assert.equal(statSync(cfgPath).mode & 0o777, 0o600);
     assert.equal(JSON.parse(readFileSync(cfgPath, "utf8")).mcpServers.ditto.headers.Authorization, "Bearer mcp-secret");
 
+    assert.doesNotThrow(() => removeAntigravityMcpDir(dir, () => { throw new Error("EBUSY"); }), "removal errors must not abort key revocation");
+    assert.equal(existsSync(dir), true, "failed removal leaves directory intact for retry");
+
     removeAntigravityMcpDir(dir);
     assert.equal(existsSync(dir), false);
 
