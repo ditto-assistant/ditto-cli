@@ -166,6 +166,29 @@ test("geminiRequestToOpenAI translates systemInstruction, multi-turn agy role:mo
   assert.deepEqual(orphan.messages, [
     { role: "user", content: "[tool read_file result]: {\"output\":\"stale\"}" },
   ]);
+
+  // Stale functionResponse with a previously seen call ID after an intervening user message must NOT become a non-adjacent role: "tool".
+  const stale = geminiRequestToOpenAI(
+    "alpha",
+    {
+      contents: [
+        { role: "model", parts: [{ functionCall: { id: "call_old", name: "read_file", args: { Path: "a.txt" } } }] },
+        { role: "user", parts: [{ text: "never mind" }] },
+        { role: "model", parts: [{ functionResponse: { id: "call_old", name: "read_file", response: { output: "late" } } }] },
+      ],
+    },
+    false,
+  );
+  assert.deepEqual(stale.messages, [
+    {
+      role: "assistant",
+      content: null,
+      tool_calls: [{ id: "call_old", type: "function", function: { name: "read_file", arguments: "{\"Path\":\"a.txt\"}" } }],
+    },
+    { role: "user", content: "never mind" },
+    { role: "user", content: "[tool read_file result]: {\"output\":\"late\"}" },
+  ]);
+  assert.equal(stale.messages.some((m) => m.role === "tool"), false);
 });
 
 test("OpenAIToGeminiStreamTranslator streams thoughts, text, fragmented parallel tool calls, and trailing usage", () => {
@@ -554,6 +577,37 @@ test("startAntigravityRouterBridge reports mid-stream read errors, handles messa
     assert.match(t5, /"text":"partial"/);
     assert.match(t5, /Ditto Router stream ended unexpectedly/);
     assert.doesNotMatch(t5, /finishReason/);
+  } finally {
+    await bridge.close();
+  }
+});
+
+test("startAntigravityRouterBridge bounds stalled upstream requests with a deadline timeout", async () => {
+  const hangingFetch = (_url, init) =>
+    new Promise((_resolve, reject) => {
+      init?.signal?.addEventListener("abort", () => {
+        reject(init.signal.reason ?? new Error("aborted"));
+      });
+    });
+
+  const bridge = await startAntigravityRouterBridge({
+    baseUrl: "http://127.0.0.1:9/v1",
+    apiKey: "ditto-key",
+    sessionId: "sess-timeout",
+    timeoutMs: 40,
+    fetchImpl: hangingFetch,
+  });
+
+  try {
+    const res = await fetch(`${bridge.baseUrl}/v1beta/models/alpha:streamGenerateContent?alt=sse`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-goog-api-key": bridge.bridgeKey },
+      body: JSON.stringify({ contents: [{ role: "user", parts: [{ text: "hi" }] }] }),
+    });
+    assert.equal(res.status, 504);
+    assert.deepEqual(await res.json(), {
+      error: { code: 504, message: "Ditto Router request timed out", status: "UNAVAILABLE" },
+    });
   } finally {
     await bridge.close();
   }

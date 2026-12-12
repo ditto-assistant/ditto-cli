@@ -22,6 +22,7 @@ import { SESSION_HEADER } from "./types.js";
  */
 
 const MAX_REQUEST_BYTES = 64 * 1024 * 1024;
+const UPSTREAM_TIMEOUT_MS = 30 * 60_000;
 const GEMINI_MODEL_PATH = /^\/v1(?:beta)?\/models\/(.+):(streamGenerateContent|generateContent)$/;
 
 export const DRY_RUN_BRIDGE_URL = "http://127.0.0.1:<router-bridge>";
@@ -39,6 +40,8 @@ export interface AntigravityBridgeConfig {
   mcpAttached?: boolean;
   /** Fallback model id (endpoint slug) when a request omits one. */
   defaultModel?: string;
+  /** Upstream request deadline in ms (default 30 minutes). */
+  timeoutMs?: number;
   /** Injectable fetch for tests. */
   fetchImpl?: typeof fetch;
 }
@@ -223,12 +226,16 @@ export function geminiRequestToOpenAI(
     if (sysText) messages.push({ role: "system", content: sysText });
   }
 
-  // Track emitted tool call IDs so functionResponses pair with their
-  // originating tool_call_id, and orphaned responses (e.g. after client-side
-  // compaction drops a call) fall back to user text instead of producing an
-  // invalid `role: "tool"` message that Chat Completions rejects with 400.
-  const emittedToolCallIds = new Set<string>();
-  const pendingIdsByName = new Map<string, string[]>();
+  // Track ONLY the immediately-adjacent assistant turn's unconsumed tool calls.
+  // Any intervening non-tool message clears this state so stale or orphaned
+  // functionResponses degrade to user text instead of emitting non-adjacent
+  // `role: "tool"` messages that Chat Completions rejects with HTTP 400.
+  let activeToolIds = new Set<string>();
+  let activeByName = new Map<string, string[]>();
+  const clearActiveTools = () => {
+    activeToolIds = new Set<string>();
+    activeByName = new Map<string, string[]>();
+  };
   let syntheticSeq = 1;
 
   for (const content of req.contents ?? []) {
@@ -236,8 +243,7 @@ export function geminiRequestToOpenAI(
     if (!parts.length) continue;
     const role = content.role === "model" || content.role === "assistant" ? "assistant" : "user";
 
-    const toolMessages: OpenAIMessage[] = [];
-    const orphanedToolTexts: string[] = [];
+    const rawResponses: Array<NonNullable<GeminiPart["functionResponse"]>> = [];
     const textParts: string[] = [];
     const userBlocks: Array<Record<string, unknown>> = [];
     let hasMedia = false;
@@ -247,39 +253,13 @@ export function geminiRequestToOpenAI(
       // `agy` sends `functionResponse` parts inside `role: "model"` turns, so
       // extract tool results regardless of `content.role`.
       if (part.functionResponse) {
-        const name = part.functionResponse.name ?? "tool";
-        const queue = pendingIdsByName.get(name);
-        const explicitId = part.functionResponse.id;
-        let matchedId: string | undefined;
-        if (explicitId && emittedToolCallIds.has(explicitId)) {
-          matchedId = explicitId;
-          if (queue) {
-            const idx = queue.indexOf(explicitId);
-            if (idx !== -1) queue.splice(idx, 1);
-          }
-        } else if (!explicitId && queue?.length) {
-          matchedId = queue.shift();
-        }
-        const serialized = serializeFunctionResponse(part.functionResponse);
-        if (matchedId) {
-          toolMessages.push({
-            role: "tool",
-            tool_call_id: matchedId,
-            content: serialized,
-          });
-        } else {
-          orphanedToolTexts.push(`[tool ${name} result]: ${serialized}`);
-        }
+        rawResponses.push(part.functionResponse);
         continue;
       }
 
       if (part.functionCall) {
         const name = part.functionCall.name ?? "tool";
         const id = part.functionCall.id || `call_${syntheticSeq++}`;
-        emittedToolCallIds.add(id);
-        const queue = pendingIdsByName.get(name) ?? [];
-        queue.push(id);
-        pendingIdsByName.set(name, queue);
         let argsStr = "{}";
         try {
           argsStr = JSON.stringify(part.functionCall.args ?? {});
@@ -315,6 +295,39 @@ export function geminiRequestToOpenAI(
       }
     }
 
+    const matchResponses = (): { toolMessages: OpenAIMessage[]; orphanedToolTexts: string[] } => {
+      const toolMessages: OpenAIMessage[] = [];
+      const orphanedToolTexts: string[] = [];
+      for (const fr of rawResponses) {
+        const name = fr.name ?? "tool";
+        const queue = activeByName.get(name);
+        const explicitId = fr.id;
+        let matchedId: string | undefined;
+        if (explicitId && activeToolIds.has(explicitId)) {
+          matchedId = explicitId;
+          activeToolIds.delete(explicitId);
+          if (queue) {
+            const idx = queue.indexOf(explicitId);
+            if (idx !== -1) queue.splice(idx, 1);
+          }
+        } else if (!explicitId && queue?.length) {
+          matchedId = queue.shift();
+          if (matchedId) activeToolIds.delete(matchedId);
+        }
+        const serialized = serializeFunctionResponse(fr);
+        if (matchedId) {
+          toolMessages.push({
+            role: "tool",
+            tool_call_id: matchedId,
+            content: serialized,
+          });
+        } else {
+          orphanedToolTexts.push(`[tool ${name} result]: ${serialized}`);
+        }
+      }
+      return { toolMessages, orphanedToolTexts };
+    };
+
     if (role === "assistant") {
       const joined = textParts.join("");
       if (joined || toolCalls.length) {
@@ -323,16 +336,26 @@ export function geminiRequestToOpenAI(
           content: joined || (toolCalls.length ? null : ""),
           ...(toolCalls.length ? { tool_calls: toolCalls } : {}),
         });
+        clearActiveTools();
+        for (const tc of toolCalls) {
+          activeToolIds.add(tc.id);
+          const q = activeByName.get(tc.function.name) ?? [];
+          q.push(tc.id);
+          activeByName.set(tc.function.name, q);
+        }
       }
       // Tool responses (when `agy` places them in a `role: "model"` entry) come
       // after any assistant message in the same entry.
+      const { toolMessages, orphanedToolTexts } = matchResponses();
       messages.push(...toolMessages);
       if (orphanedToolTexts.length) {
         messages.push({ role: "user", content: orphanedToolTexts.join("\n") });
+        clearActiveTools();
       }
     } else {
       // Tool responses must immediately follow the preceding assistant tool_calls
       // before any new user text message.
+      const { toolMessages, orphanedToolTexts } = matchResponses();
       messages.push(...toolMessages);
       if (hasMedia && userBlocks.length) {
         const blocks = [
@@ -340,8 +363,10 @@ export function geminiRequestToOpenAI(
           ...userBlocks,
         ];
         messages.push({ role: "user", content: blocks });
+        clearActiveTools();
       } else if (orphanedToolTexts.length || textParts.length) {
         messages.push({ role: "user", content: [...orphanedToolTexts, ...textParts].join("\n") });
+        clearActiveTools();
       }
     }
   }
@@ -781,6 +806,7 @@ export async function startAntigravityRouterBridge(config: AntigravityBridgeConf
 
     const openAIBody = geminiRequestToOpenAI(model, parsedBody, isStream);
     const controller = new AbortController();
+    const timeoutSignal = AbortSignal.timeout(config.timeoutMs ?? UPSTREAM_TIMEOUT_MS);
     activeControllers.add(controller);
     const onClose = () => {
       if (!res.writableEnded) controller.abort();
@@ -796,7 +822,7 @@ export async function startAntigravityRouterBridge(config: AntigravityBridgeConf
           Accept: isStream ? "text/event-stream" : "application/json",
         },
         body: JSON.stringify(openAIBody),
-        signal: controller.signal,
+        signal: AbortSignal.any([controller.signal, timeoutSignal]),
       });
 
       if (!upstream.ok) {
@@ -934,11 +960,17 @@ export async function startAntigravityRouterBridge(config: AntigravityBridgeConf
         if (!res.writableEnded) res.end();
         return;
       }
-      const message = err instanceof Error ? err.message : "Ditto Router bridge error";
+      const timedOut = timeoutSignal.aborted;
+      const status = timedOut ? 504 : 502;
+      const message = timedOut
+        ? "Ditto Router request timed out"
+        : err instanceof Error
+          ? err.message
+          : "Ditto Router bridge error";
       if (!res.headersSent) {
-        writeGeminiError(res, 502, message);
+        writeGeminiError(res, status, message);
       } else {
-        if (wantSse) writeSseError(res, 502, message);
+        if (wantSse) writeSseError(res, status, message);
         if (!res.writableEnded) res.end();
       }
     } finally {
