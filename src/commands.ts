@@ -1575,6 +1575,7 @@ export function registerHarnessCommands(program: Command, addExamples: (c: Comma
     cmd.option("--no-mcp", "keep the endpoint's tools on the router for this session (Code Mode / injected tools)");
     if (harness === "antigravity") {
       cmd.option("--mcp-only", "use your native Antigravity subscription for inference; Ditto supplies selected MCP tools");
+      cmd.option("--no-mcp-only", "use Ditto Router inference for this launch, overriding a resumed or saved native-account default");
     }
     if (harness === "claude") {
       cmd.option("--no-hooks", "leave out the Claude Code hooks this repository's .ditto profile declares (claude_hooks)");
