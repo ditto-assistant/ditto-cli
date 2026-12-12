@@ -330,6 +330,14 @@ export function geminiRequestToOpenAI(
 
     if (role === "assistant") {
       const joined = textParts.join("");
+      // Match tool responses to the preceding turn before emitting new
+      // assistant text/calls or resetting active tool call state.
+      const { toolMessages, orphanedToolTexts } = matchResponses();
+      messages.push(...toolMessages);
+      if (orphanedToolTexts.length) {
+        messages.push({ role: "user", content: orphanedToolTexts.join("\n") });
+        clearActiveTools();
+      }
       if (joined || toolCalls.length) {
         messages.push({
           role: "assistant",
@@ -343,14 +351,6 @@ export function geminiRequestToOpenAI(
           q.push(tc.id);
           activeByName.set(tc.function.name, q);
         }
-      }
-      // Tool responses (when `agy` places them in a `role: "model"` entry) come
-      // after any assistant message in the same entry.
-      const { toolMessages, orphanedToolTexts } = matchResponses();
-      messages.push(...toolMessages);
-      if (orphanedToolTexts.length) {
-        messages.push({ role: "user", content: orphanedToolTexts.join("\n") });
-        clearActiveTools();
       }
     } else {
       // Tool responses must immediately follow the preceding assistant tool_calls
@@ -650,8 +650,9 @@ function geminiErrorStatus(httpStatus: number): string {
     case 429:
       return "RESOURCE_EXHAUSTED";
     case 503:
-    case 504:
       return "UNAVAILABLE";
+    case 504:
+      return "DEADLINE_EXCEEDED";
     default:
       return "INTERNAL";
   }

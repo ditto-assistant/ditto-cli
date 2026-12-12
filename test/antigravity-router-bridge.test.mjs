@@ -189,6 +189,40 @@ test("geminiRequestToOpenAI translates systemInstruction, multi-turn agy role:mo
     { role: "user", content: "[tool read_file result]: {\"output\":\"late\"}" },
   ]);
   assert.equal(stale.messages.some((m) => m.role === "tool"), false);
+
+  // Mixed role: "model" entry with response to prior call plus new assistant text/call must emit tool response before new assistant message.
+  const mixed = geminiRequestToOpenAI(
+    "alpha",
+    {
+      contents: [
+        { role: "model", parts: [{ functionCall: { id: "call_prev", name: "read_file", args: { Path: "a.txt" } } }] },
+        {
+          role: "model",
+          parts: [
+            { functionResponse: { id: "call_prev", name: "read_file", response: { output: "ok" } } },
+            { text: "Next step:" },
+            { functionCall: { id: "call_next", name: "ping", args: {} } },
+          ],
+        },
+        { role: "model", parts: [{ functionResponse: { id: "call_next", name: "ping", response: { pong: true } } }] },
+      ],
+    },
+    false,
+  );
+  assert.deepEqual(mixed.messages, [
+    {
+      role: "assistant",
+      content: null,
+      tool_calls: [{ id: "call_prev", type: "function", function: { name: "read_file", arguments: "{\"Path\":\"a.txt\"}" } }],
+    },
+    { role: "tool", tool_call_id: "call_prev", content: "{\"output\":\"ok\"}" },
+    {
+      role: "assistant",
+      content: "Next step:",
+      tool_calls: [{ id: "call_next", type: "function", function: { name: "ping", arguments: "{}" } }],
+    },
+    { role: "tool", tool_call_id: "call_next", content: "{\"pong\":true}" },
+  ]);
 });
 
 test("OpenAIToGeminiStreamTranslator streams thoughts, text, fragmented parallel tool calls, and trailing usage", () => {
@@ -606,7 +640,7 @@ test("startAntigravityRouterBridge bounds stalled upstream requests with a deadl
     });
     assert.equal(res.status, 504);
     assert.deepEqual(await res.json(), {
-      error: { code: 504, message: "Ditto Router request timed out", status: "UNAVAILABLE" },
+      error: { code: 504, message: "Ditto Router request timed out", status: "DEADLINE_EXCEEDED" },
     });
   } finally {
     await bridge.close();
