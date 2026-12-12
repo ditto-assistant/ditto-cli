@@ -39,6 +39,7 @@ import { registerOrgCommands } from "./org-commands.js";
 import { registerReviewCommands } from "./review-commands.js";
 import { registerCodeCommands } from "./code-commands.js";
 import { registerComputerCommands } from "./computer-commands.js";
+import { registerVMCommands } from "./vm-commands.js";
 import { registerTeleportCommands } from "./teleport/commands.js";
 import { registerForkCommand } from "./remote/fork-command.js";
 import { registerCodexAppCommand } from "./agents/codexapp.js";
@@ -1522,6 +1523,7 @@ your own workspace or an app workspace.`,
     (name, args, output) => callAndPrint(name, args, parseOutputFormat(output), true));
   registerReviewCommands(program, addExamples, outputOption, orgOption);
   registerComputerCommands(program, addExamples, outputOption);
+  registerVMCommands(program, addExamples, outputOption, orgOption);
   registerSelfUpdateCommands(program, outputOption);
   registerHostCommands(program, addExamples);
   registerConversationCommands(program, addExamples);

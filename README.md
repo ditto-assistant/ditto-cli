@@ -331,6 +331,21 @@ heyditto review set owner/repo --mode autofix --org acme   # Ditto may push fix 
 `review set` changes only the flags you pass; every other setting is kept as saved. Only
 organization owners and admins can change settings.
 
+### Compute Router VMs (`vm` / `sandbox`)
+
+Run Boat-style remote build/dev VMs backed by Ditto's Compute Router (Cathedral SN94, Boat, E2B, Hippius):
+
+```bash
+id=$(heyditto vm pick --size large --org acme)                    # reuse least-loaded, prune, resume, or spawn
+ws=$(heyditto vm push "$id" ./backend --slug my-task)             # clean git-index tar.gz sync (no macOS xattr noise)
+heyditto vm run "$id" --cwd "ws/$(basename "$ws")" -- go test ./...   # live SSE streaming + exact remote exit code
+heyditto vm cleanup "$id" "$ws"                                   # exact workspace + pg-<slug> container removal
+heyditto vm prune "$id" --apply                                   # safe stale workspace/volume/Go-cache disk hygiene
+heyditto vm idle-stop --minutes 30 --apply --org acme             # prune & snapshot-stop idle builders
+heyditto vm forward "$id" --remote 5173 --local 5173              # loopback HTTP/WS proxy (no provider tokens exposed)
+heyditto vm new|list|info|stop|resume|extend|snapshot|rm|port|history|usage ...
+```
+
 ### Ditto Code, Tools, Apps, Teleport, Storage & Feedback
 
 ```bash
