@@ -2,6 +2,7 @@
 import { constants } from "node:fs";
 import { open } from "node:fs/promises";
 import os from "node:os";
+import { setTimeout as sleep } from "node:timers/promises";
 import path from "node:path";
 import { configDir } from "../config.js";
 import { cliProxyBaseUrl } from "../agents/cliproxy.js";
@@ -95,12 +96,31 @@ async function quotaPercent(baseUrl: string): Promise<number> {
   }
 }
 
+// Load average counts jobs waiting for I/O and is always zero on Windows.
+// Sample idle ticks over a short interval on the host instead.
+function cpuTicks() {
+  return os.cpus().reduce((total, { times }) => ({
+    idle: total.idle + times.idle,
+    ticks: total.ticks + times.idle + times.user + times.sys + times.nice + times.irq,
+  }), { idle: 0, ticks: 0 });
+}
+
+async function cpuHeadroom(): Promise<number> {
+  const before = cpuTicks();
+  await sleep(200);
+  const after = cpuTicks();
+  const ticks = after.ticks - before.ticks;
+  const idle = after.idle - before.idle;
+  return ticks > 0 && idle <= ticks ? Math.floor(100 * idle / ticks) : 0;
+}
+
 export async function offerFleet(inventory: HostInventory, grant: FleetGrant, baseUrl: string, readQuota = quotaPercent): Promise<FleetOffer | undefined> {
   const project = inventory.projects.find(p => p.git && p.path === grant.projectPath);
   const codex = inventory.harnesses.find(h => h.id === "codex" && h.startable && h.inference.includes("cliproxy"));
   if (!project || !codex?.models.cliproxy?.length || !inventory.router.available || !inventory.router.endpoint) return;
-  const quotaRemainingPercent = await readQuota(baseUrl).catch(() => 0);
-  const cpuFreePercent = Math.floor(100 * (1 - os.loadavg()[0] / os.availableParallelism()));
+  const [quotaRemainingPercent, cpuFreePercent] = await Promise.all([
+    readQuota(baseUrl).catch(() => 0), cpuHeadroom().catch(() => 0),
+  ]);
   const memoryFreeMiB = Math.floor(os.freemem() / 1024 ** 2);
   if (quotaRemainingPercent < 1 || cpuFreePercent < 1 || memoryFreeMiB < 512) return;
   return {
