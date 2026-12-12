@@ -40,9 +40,9 @@ export function launcherHarness(id: HarnessName): Harness | undefined {
 
 /**
  * Inference routes heyditto supports per harness, matching the launch
- * flags: Router is the default launch, `--cliproxy` exists for Claude and
- * Codex, and the harness's own sign-in is `--mcp-only` for Claude and the
- * only mode for Cursor (Cursor's service runs its inference).
+ * flags: Router is the default launch for routed harnesses, `--cliproxy`
+ * exists for Claude, Codex and Antigravity, and the harness's own sign-in is
+ * `--mcp-only` for Claude and Antigravity and the only mode for Cursor.
  */
 export function supportedRoutes(id: HarnessName): InferenceRoute[] {
   switch (id) {
@@ -54,8 +54,9 @@ export function supportedRoutes(id: HarnessName): InferenceRoute[] {
     case "opencode":
       return ["router"];
     case "cursor":
-    case "antigravity":
       return ["native"];
+    case "antigravity":
+      return ["cliproxy", "native"];
     default:
       return [];
   }
@@ -63,7 +64,8 @@ export function supportedRoutes(id: HarnessName): InferenceRoute[] {
 
 /** The route a launch with these options uses. */
 export function inferenceRoute(harness: Harness, options: { cliproxy?: boolean; mcpOnly?: boolean }): InferenceRoute {
-  if (harness === "cursor" || harness === "antigravity" || options.mcpOnly) return "native";
+  if (harness === "cursor" || options.mcpOnly) return "native";
+  if (harness === "antigravity") return options.cliproxy ? "cliproxy" : "native";
   return options.cliproxy ? "cliproxy" : "router";
 }
 

@@ -16,7 +16,7 @@ import { packageVersion, resolveApiKey } from "../config.js";
 import { selectedProfile } from "../profiles.js";
 import type { HarnessInventory, HarnessName, HostInventory, InferenceRoute } from "../remote/protocol.js";
 import { INVENTORY_HARNESSES, STARTABLE_HARNESSES, supportedRoutes } from "../remote/start.js";
-import { resolveCliProxy } from "./cliproxy.js";
+import { isAntigravityCliProxyModel, resolveCliProxy } from "./cliproxy.js";
 import { readHarnessVersion } from "./harness-headers.js";
 
 const LABELS: Record<HarnessName, string> = {
@@ -40,9 +40,10 @@ const BINARIES: Record<HarnessName, string> = {
 };
 
 /** Which CLIProxy model ids each harness can use (matches the launch planners). */
-const CLIPROXY_MODELS: Partial<Record<HarnessName, RegExp>> = {
-  "claude-code": /^claude-/i,
-  codex: /^(?:gpt-|o\d|codex)/i,
+const CLIPROXY_MODELS: Partial<Record<HarnessName, (id: string) => boolean>> = {
+  "claude-code": (id) => /^claude-/i.test(id),
+  codex: (id) => /^(?:gpt-|o\d|codex)/i.test(id),
+  antigravity: isAntigravityCliProxyModel,
 };
 
 /** Model aliases the harness itself accepts on its own sign-in. */
@@ -191,8 +192,8 @@ export async function collectInventory(options: InventoryOptions = {}, deps: Inv
         route === "cliproxy" ? proxy.ok : route === "native" ? signedIn !== false : true,
       );
       const models: Partial<Record<InferenceRoute, string[]>> = {};
-      const pattern = CLIPROXY_MODELS[id];
-      if (proxy.ok && pattern && routes.includes("cliproxy")) models.cliproxy = proxy.models.filter((m) => pattern.test(m)).slice(0, 100);
+      const matcher = CLIPROXY_MODELS[id];
+      if (proxy.ok && matcher && routes.includes("cliproxy")) models.cliproxy = proxy.models.filter(matcher).slice(0, 100);
       if (NATIVE_MODELS[id] && routes.includes("native")) models.native = NATIVE_MODELS[id];
       const startable = installed && STARTABLE_HARNESSES.includes(id) && routes.length > 0;
       return {
