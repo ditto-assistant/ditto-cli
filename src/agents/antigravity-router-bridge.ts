@@ -357,6 +357,7 @@ export function geminiRequestToOpenAI(
         messages.push({ role: "user", content: formatOrphans(preOrphans).join("\n") });
         clearActiveTools();
       }
+      const assistantIndex = messages.length;
       if (joined || toolCalls.length) {
         messages.push({
           role: "assistant",
@@ -372,12 +373,17 @@ export function geminiRequestToOpenAI(
         }
       }
       // Pass 2: match responses against the calls emitted by this same entry.
+      // Any leftover duplicate/unmatched response is inserted before this
+      // entry's assistant message so still-pending sibling tool calls stay
+      // adjacent to their later responses.
       if (forSameEntry.length) {
         const secondPass = matchResponses(forSameEntry);
         messages.push(...secondPass.toolMessages);
         if (secondPass.unmatched.length) {
-          messages.push({ role: "user", content: formatOrphans(secondPass.unmatched).join("\n") });
-          clearActiveTools();
+          messages.splice(assistantIndex, 0, {
+            role: "user",
+            content: formatOrphans(secondPass.unmatched).join("\n"),
+          });
         }
       }
     } else {

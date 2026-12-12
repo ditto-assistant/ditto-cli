@@ -248,6 +248,39 @@ test("geminiRequestToOpenAI translates systemInstruction, multi-turn agy role:mo
     },
     { role: "tool", tool_call_id: "call_same", content: "{\"ok\":1}" },
   ]);
+
+  // Duplicate same-entry response for one call must not clear the pending sibling call.
+  const dupSibling = geminiRequestToOpenAI(
+    "alpha",
+    {
+      contents: [
+        {
+          role: "model",
+          parts: [
+            { functionCall: { id: "call_a", name: "ping", args: {} } },
+            { functionCall: { id: "call_b", name: "read_file", args: { Path: "b.txt" } } },
+            { functionResponse: { id: "call_a", name: "ping", response: { ok: 1 } } },
+            { functionResponse: { id: "call_a", name: "ping", response: { ok: 2 } } },
+          ],
+        },
+        { role: "model", parts: [{ functionResponse: { id: "call_b", name: "read_file", response: { output: "b" } } }] },
+      ],
+    },
+    false,
+  );
+  assert.deepEqual(dupSibling.messages, [
+    { role: "user", content: "[tool ping result]: {\"ok\":2}" },
+    {
+      role: "assistant",
+      content: null,
+      tool_calls: [
+        { id: "call_a", type: "function", function: { name: "ping", arguments: "{}" } },
+        { id: "call_b", type: "function", function: { name: "read_file", arguments: "{\"Path\":\"b.txt\"}" } },
+      ],
+    },
+    { role: "tool", tool_call_id: "call_a", content: "{\"ok\":1}" },
+    { role: "tool", tool_call_id: "call_b", content: "{\"output\":\"b\"}" },
+  ]);
 });
 
 test("OpenAIToGeminiStreamTranslator streams thoughts, text, fragmented parallel tool calls, and trailing usage", () => {
