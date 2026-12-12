@@ -223,6 +223,31 @@ test("geminiRequestToOpenAI translates systemInstruction, multi-turn agy role:mo
     },
     { role: "tool", tool_call_id: "call_next", content: "{\"pong\":true}" },
   ]);
+
+  // Same-entry role: "model" containing a functionCall AND its own functionResponse pairs them after the assistant message.
+  const sameEntry = geminiRequestToOpenAI(
+    "alpha",
+    {
+      contents: [
+        {
+          role: "model",
+          parts: [
+            { functionCall: { id: "call_same", name: "ping", args: {} } },
+            { functionResponse: { id: "call_same", name: "ping", response: { ok: 1 } } },
+          ],
+        },
+      ],
+    },
+    false,
+  );
+  assert.deepEqual(sameEntry.messages, [
+    {
+      role: "assistant",
+      content: null,
+      tool_calls: [{ id: "call_same", type: "function", function: { name: "ping", arguments: "{}" } }],
+    },
+    { role: "tool", tool_call_id: "call_same", content: "{\"ok\":1}" },
+  ]);
 });
 
 test("OpenAIToGeminiStreamTranslator streams thoughts, text, fragmented parallel tool calls, and trailing usage", () => {

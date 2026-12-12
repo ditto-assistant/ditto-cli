@@ -295,10 +295,12 @@ export function geminiRequestToOpenAI(
       }
     }
 
-    const matchResponses = (): { toolMessages: OpenAIMessage[]; orphanedToolTexts: string[] } => {
+    const matchResponses = (
+      responses: Array<NonNullable<GeminiPart["functionResponse"]>>,
+    ): { toolMessages: OpenAIMessage[]; unmatched: Array<NonNullable<GeminiPart["functionResponse"]>> } => {
       const toolMessages: OpenAIMessage[] = [];
-      const orphanedToolTexts: string[] = [];
-      for (const fr of rawResponses) {
+      const unmatched: Array<NonNullable<GeminiPart["functionResponse"]>> = [];
+      for (const fr of responses) {
         const name = fr.name ?? "tool";
         const queue = activeByName.get(name);
         const explicitId = fr.id;
@@ -314,28 +316,45 @@ export function geminiRequestToOpenAI(
           matchedId = queue.shift();
           if (matchedId) activeToolIds.delete(matchedId);
         }
-        const serialized = serializeFunctionResponse(fr);
         if (matchedId) {
           toolMessages.push({
             role: "tool",
             tool_call_id: matchedId,
-            content: serialized,
+            content: serializeFunctionResponse(fr),
           });
         } else {
-          orphanedToolTexts.push(`[tool ${name} result]: ${serialized}`);
+          unmatched.push(fr);
         }
       }
-      return { toolMessages, orphanedToolTexts };
+      return { toolMessages, unmatched };
     };
+
+    const formatOrphans = (responses: Array<NonNullable<GeminiPart["functionResponse"]>>): string[] =>
+      responses.map((fr) => `[tool ${fr.name ?? "tool"} result]: ${serializeFunctionResponse(fr)}`);
 
     if (role === "assistant") {
       const joined = textParts.join("");
-      // Match tool responses to the preceding turn before emitting new
-      // assistant text/calls or resetting active tool call state.
-      const { toolMessages, orphanedToolTexts } = matchResponses();
-      messages.push(...toolMessages);
-      if (orphanedToolTexts.length) {
-        messages.push({ role: "user", content: orphanedToolTexts.join("\n") });
+      // Pass 1: match responses to the preceding turn's active tool calls.
+      const firstPass = matchResponses(rawResponses);
+      messages.push(...firstPass.toolMessages);
+
+      // Partition remaining responses: keep ones that can match a same-entry
+      // functionCall for pass 2 (after emitting the assistant message); emit
+      // truly orphaned responses before the new assistant turn so they never
+      // sit between a new tool_call and the next turn's tool response.
+      const sameEntryIds = new Set(toolCalls.map((tc) => tc.id));
+      const sameEntryNames = new Set(toolCalls.map((tc) => tc.function.name));
+      const forSameEntry: Array<NonNullable<GeminiPart["functionResponse"]>> = [];
+      const preOrphans: Array<NonNullable<GeminiPart["functionResponse"]>> = [];
+      for (const fr of firstPass.unmatched) {
+        if ((fr.id && sameEntryIds.has(fr.id)) || (!fr.id && sameEntryNames.has(fr.name ?? "tool"))) {
+          forSameEntry.push(fr);
+        } else {
+          preOrphans.push(fr);
+        }
+      }
+      if (preOrphans.length) {
+        messages.push({ role: "user", content: formatOrphans(preOrphans).join("\n") });
         clearActiveTools();
       }
       if (joined || toolCalls.length) {
@@ -352,10 +371,20 @@ export function geminiRequestToOpenAI(
           activeByName.set(tc.function.name, q);
         }
       }
+      // Pass 2: match responses against the calls emitted by this same entry.
+      if (forSameEntry.length) {
+        const secondPass = matchResponses(forSameEntry);
+        messages.push(...secondPass.toolMessages);
+        if (secondPass.unmatched.length) {
+          messages.push({ role: "user", content: formatOrphans(secondPass.unmatched).join("\n") });
+          clearActiveTools();
+        }
+      }
     } else {
       // Tool responses must immediately follow the preceding assistant tool_calls
       // before any new user text message.
-      const { toolMessages, orphanedToolTexts } = matchResponses();
+      const { toolMessages, unmatched } = matchResponses(rawResponses);
+      const orphanedToolTexts = formatOrphans(unmatched);
       messages.push(...toolMessages);
       if (hasMedia && userBlocks.length) {
         const blocks = [
