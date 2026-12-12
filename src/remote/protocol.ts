@@ -21,6 +21,7 @@ export type InferenceRoute = "router" | "cliproxy" | "native";
 
 /** What a machine can run, from `heyditto harnesses --json` (v1.2). */
 export interface HostInventory {
+  fleet?: import("./fleet.js").FleetOffer;
   version: 1;
   collectedAt: string;
   heyditto: { version: string; source: "cli" | "desktop" };
@@ -285,7 +286,8 @@ export interface HostInventoryFrame {
 
 /** v1.2: the cloud asks this machine to start a session. */
 export interface SessionStartFrame {
-  type: "session.start";
+  type: "session.start" | "session.fleet.start";
+  fleet?: { orgId: string; workflowId: string };
   requestId: string;
   harness: HarnessName;
   /** A project name (or path) from the inventory. */

@@ -290,6 +290,7 @@ export class HostClient {
       case "session.handed_off":
         this.options.handlers.onHandedOff?.(frame);
         return;
+      case "session.fleet.start":
       case "session.start": {
         const handler = this.options.handlers.onSessionStart;
         if (!handler || !this.options.capabilities.sessionStart) {

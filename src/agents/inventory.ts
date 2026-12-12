@@ -17,6 +17,7 @@ import { selectedProfile } from "../profiles.js";
 import type { HarnessInventory, HarnessName, HostInventory, InferenceRoute } from "../remote/protocol.js";
 import { INVENTORY_HARNESSES, STARTABLE_HARNESSES, supportedRoutes } from "../remote/start.js";
 import { isAntigravityCliProxyModel, resolveCliProxy } from "./cliproxy.js";
+import { offerFleet, type FleetGrant } from "../remote/fleet.js";
 import { readHarnessVersion } from "./harness-headers.js";
 
 const LABELS: Record<HarnessName, string> = {
@@ -59,13 +60,14 @@ export interface InventoryDeps {
   version?: (command: string, env: NodeJS.ProcessEnv) => Promise<string | undefined>;
   /** Claude Code sign-in: true/false, or undefined when it cannot tell. */
   claudeSignedIn?: (command: string, env: NodeJS.ProcessEnv) => Promise<boolean | undefined>;
-  cliproxy?: () => Promise<{ models: string[] }>;
+  cliproxy?: () => Promise<{ models: string[]; baseUrl?: string }>;
   profile?: () => Promise<{ name: string; inference: "router" | "cliproxy"; endpoint?: string }>;
   dittoSignedIn?: () => Promise<boolean>;
   now?: () => Date;
 }
 
 export interface InventoryOptions {
+  fleet?: FleetGrant;
   projects?: string[];
   source?: "cli" | "desktop";
 }
@@ -170,7 +172,7 @@ export async function collectInventory(options: InventoryOptions = {}, deps: Inv
     }))().catch(() => undefined),
     (deps.dittoSignedIn ?? (async () => Boolean((await resolveApiKey()).key)))().catch(() => false),
     (deps.cliproxy ?? (() => resolveCliProxy(true, env)))().then(
-      (p) => ({ ok: true as const, models: p.models }),
+      (p) => ({ ok: true as const, models: p.models, baseUrl: p.baseUrl }),
       (err: unknown) => ({ ok: false as const, detail: err instanceof Error ? err.message : String(err) }),
     ),
   ]);
@@ -214,7 +216,7 @@ export async function collectInventory(options: InventoryOptions = {}, deps: Inv
   if (!signedIn) for (const h of harnesses) h.inference = h.inference.filter((route) => route !== "router");
   for (const h of harnesses) h.startable = h.startable && h.inference.length > 0;
 
-  return {
+  const inventory: HostInventory = {
     version: 1,
     collectedAt: (deps.now ?? (() => new Date()))().toISOString(),
     heyditto: { version: packageVersion, source: options.source ?? (env.DITTO_HEYDITTO_SOURCE === "desktop" ? "desktop" : "cli") },
@@ -227,6 +229,10 @@ export async function collectInventory(options: InventoryOptions = {}, deps: Inv
     projects: inventoryProjects(options.projects ?? []),
     harnesses,
   };
+  if (options.fleet && proxy.ok && proxy.baseUrl) {
+    inventory.fleet = await offerFleet(inventory, options.fleet, proxy.baseUrl);
+  }
+  return inventory;
 }
 
 /** Plain-text table for `heyditto harnesses`. */

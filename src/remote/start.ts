@@ -139,6 +139,19 @@ export function planSessionStart(frame: SessionStartFrame, inventory: HostInvent
   const project = resolveProject(String(frame.project ?? ""), inventory);
   if (!project) throw new SessionStartRefusal("unknown_project", `no project ${JSON.stringify(frame.project)} on this machine`);
 
+  if (frame.type === "session.fleet.start" || frame.fleet !== undefined) {
+    const offer = inventory.fleet;
+    const age = Date.now() - Date.parse(inventory.collectedAt);
+    if (frame.type !== "session.fleet.start" || !offer || !frame.fleet ||
+        frame.fleet.orgId !== offer.orgId || frame.fleet.workflowId !== offer.workflowId ||
+        frame.project !== offer.project || project.name !== offer.project || !project.git ||
+        frame.inference !== "cliproxy" || frame.harness !== "codex" || frame.worktree !== true ||
+        (frame.permissionMode ?? "default") !== "default" || frame.endpoint !== undefined || frame.model !== undefined ||
+        !Number.isFinite(age) || age < 0 || age > 5 * 60_000 || !(offer.quotaRemainingPercent >= 1)) {
+      throw new SessionStartRefusal("disabled", "This machine has no current fleet grant and capacity for this request.");
+    }
+  }
+
   const route = frame.inference ?? inventory.defaultInference;
   if (!supportedRoutes(frame.harness).includes(route)) {
     throw new SessionStartRefusal("unsupported_inference", `${entry.name} does not support ${route} inference (supported: ${supportedRoutes(frame.harness).join(", ")})`);

@@ -108,6 +108,7 @@ export function sameInventory(a: HostInventory | undefined, b: HostInventory): b
 }
 
 export interface HostDaemonOptions {
+  fleet?: import("./fleet.js").FleetGrant;
   projects: string[];
   /** The highest permission mode Ditto may start sessions in (default: ask first). */
   maxPermission?: import("./start.js").PermissionMode;
@@ -123,7 +124,7 @@ export async function runHostDaemon(options: HostDaemonOptions): Promise<void> {
   const key = await resolveApiKey();
   if (!key.key) throw new Error("not signed in; run `heyditto login` first");
   if (!options.projects.length) throw new Error("name at least one project: heyditto host --project <dir>");
-  let inventory = await collectInventory({ projects: options.projects });
+  let inventory = await collectInventory({ projects: options.projects, fleet: options.fleet });
   if (!inventory.projects.length) throw new Error("none of the --project folders exist");
   const maxSessions = options.maxSessions ?? 4;
   const running = new Set<ChildProcess>();
@@ -164,10 +165,15 @@ export async function runHostDaemon(options: HostDaemonOptions): Promise<void> {
           return host.sessionStartResult({ requestId: frame.requestId, ok: false, error: { code: "busy", message: `${maxSessions} sessions are already running here` } });
         }
         const attempt = (async () => {
-          const { result: planned, child } = startSession(frame, inventory, {
+          // Recheck the proxy and the real project path before each fleet launch.
+          const current = frame.type === "session.fleet.start" && options.fleet
+            ? await collectInventory({ projects: options.projects, fleet: options.fleet }).catch(() => undefined)
+            : inventory;
+          if (!current || (frame.type === "session.fleet.start" && (await resolveApiKey().catch(() => undefined))?.key !== key.key)) return { requestId: frame.requestId, ok: false, error: { code: "disabled" as const, message: "Fleet unavailable." } };
+          const { result: planned, child } = startSession(frame, current, {
             ...options.deps,
             maxPermission: options.maxPermission ?? "default",
-            env: { ...process.env, ...(host.hostId ? { DITTO_HOST_ID: host.hostId } : {}), ...options.deps?.env },
+            env: { ...process.env, ...(host.hostId ? { DITTO_HOST_ID: host.hostId } : {}), ...options.deps?.env, ...(frame.type === "session.fleet.start" ? { DITTO_API_KEY: key.key } : {}) },
           });
           let result = planned;
           if (child) {
@@ -199,12 +205,12 @@ export async function runHostDaemon(options: HostDaemonOptions): Promise<void> {
   await host.start();
   options.log(`ready: Ditto can start sessions here in ${inventory.projects.map((p) => p.name).join(", ")} (Ctrl+C to stop)`);
   const refresh = setInterval(() => {
-    void collectInventory({ projects: options.projects }).then((next) => {
-      if (sameInventory(inventory, next)) return;
+    void collectInventory({ projects: options.projects, fleet: options.fleet }).then((next) => {
+      if (!next.fleet && sameInventory(inventory, next)) return;
       inventory = next;
       host.inventory(next);
     }, () => undefined);
-  }, options.refreshMs ?? 5 * 60_000);
+  }, options.refreshMs ?? (options.fleet ? 90_000 : 5 * 60_000));
   refresh.unref?.();
 
   await new Promise<void>((resolve) => {
