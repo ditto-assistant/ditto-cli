@@ -351,3 +351,45 @@ test("a machine's local permission cap is never raised by the cloud", async (t) 
   const refused = startSession(frame({ permissionMode: "bypass" }), inv, { maxPermission: "default", spawnImpl: () => assert.fail("must not spawn") });
   assert.equal(refused.result.error.code, "disabled");
 });
+
+import { codexHeadroom, parseFleetGrant, offerFleet } from "../dist/remote/fleet.js";
+
+test("fleet quota requires fresh complete observations across a subscription-only pool", () => {
+  const now = Date.now();
+  const row = { provider: "codex", disabled: false, unavailable: false, status: "active", quota: {
+    observed_at: new Date(now).toISOString(),
+    signals: { "x-codex-primary-used-percent": "16", "X-Codex-Secondary-Used-Percent": "87.9" },
+  } };
+  assert.equal(codexHeadroom({ files: [row, { ...row, disabled: true }] }, now), 12);
+  assert.equal(codexHeadroom({ files: [row] }, now + 301000), 0);
+  assert.equal(codexHeadroom({ files: [row] }, now - 1), 0);
+  for (const other of [
+    null, {}, { ...row, provider: "ditto" }, { ...row, unavailable: true },
+    ...["100", "-1", "bogus", "", 0].map((value) => ({ ...row, quota: { ...row.quota, signals: { "x-codex-primary-used-percent": value } } })),
+  ]) assert.equal(codexHeadroom({ files: [row, other] }, now), 0);
+});
+
+test("fleet grant binds a device's real project and both UUIDs, refuses a stale, elevated or misrouted launch", async (t) => {
+  const inv = await inventory(t);
+  inv.collectedAt = new Date().toISOString();
+  const fleet = { orgId: REQUEST, workflowId: SESSION };
+  const grant = parseFleetGrant(REQUEST + ":" + SESSION + ":" + inv.projects[0].path);
+  assert.throws(() => parseFleetGrant(REQUEST + ":" + SESSION + ":app"));
+  assert.equal(await offerFleet(inv, { ...grant, projectPath: "/bad" }, "", async () => 71), undefined);
+  assert.equal(await offerFleet(inv, grant, "", async () => { throw new Error("offline"); }), undefined);
+  const request = frame({ type: "session.fleet.start", fleet, inference: "cliproxy", harness: "codex", worktree: true });
+  assert.deepEqual(parseStartFrame(JSON.stringify(request)), request);
+  assert.throws(() => planSessionStart(request, inv, SESSION), /fleet/);
+  inv.fleet = { ...fleet, harness: "codex", inference: "cliproxy", project: "app", quotaRemainingPercent: 70, cpuFreePercent: 50, memoryFreeMiB: 1024 };
+  const launched = planSessionStart(request, inv, SESSION);
+  assert.equal(launched.cwd, inv.projects[0].path);
+  assert.ok(launched.args.includes("--cliproxy"));
+  assert.ok(launched.args.includes("--worktree"));
+  for (const change of [
+    { type: "session.start" }, { fleet: undefined }, { fleet: { ...fleet, workflowId: REQUEST } }, { fleet: { ...fleet, orgId: SESSION } },
+    { project: inv.projects[0].path }, { project: "notes" }, { model: "other" }, { endpoint: "other" }, { harness: "claude-code" },
+    { inference: "router" }, { worktree: "manual" }, { permissionMode: "acceptEdits" }, { permissionMode: "bypass" },
+  ]) assert.throws(() => planSessionStart({ ...request, ...change }, inv, SESSION), /fleet/);
+  inv.collectedAt = "invalid";
+  assert.throws(() => planSessionStart(request, inv, SESSION), /fleet/);
+});

@@ -175,3 +175,36 @@ the normal `turn.deliver` path. From then on it is an ordinary remote session.
   `requestId` makes the start idempotent.
 - Workflow steps get `start_remote_session` with `wait: true` to block until the
   first turn finishes and return its output, like `execute_agent_job`.
+
+## Volunteer a machine for one organization workflow
+
+A personal host grants no fleet access by default. Run a separate, subscription-only
+CLIProxy v8 instance for Codex, disable paid overflow and confirm the selected
+Ditto profile has an endpoint for Remote Control. Configure a private, owner-only
+`fleet-cliproxy.json` in the heyditto CLI configuration directory
+(default `~/.config/heyditto/cli`, mode 0600 on Unix). Set `baseUrl` to the
+proxy's exact loopback base URL including `/v1` and `managementKey` to its local
+management key. Keep the file outside every repository. No management key is
+needed for ordinary sessions.
+
+```sh
+heyditto host --project "$PWD" --fleet "$ORG_UUID:$WORKFLOW_UUID:$(pwd -P)"
+```
+
+Use the same flags on `heyditto harnesses --json` to check the offer locally.
+Each machine can volunteer independently. Ctrl+C ends this host's grant for new
+starts. Already running sessions continue until stopped. Recheck the workflow
+and its editors before enabling it. First turns run with your local tools and
+subscription in a new worktree with default harness permissions. A worktree is
+not a security sandbox.
+
+The CLI reads the local proxy's passive quota observations from
+`GET /v8/management/credentials` with redirects disabled. Only current
+Codex pools with usable quota participate. An inactive machine needs a recent
+Codex request to populate the observation (within five minutes). The offer
+contains the org and workflow IDs, project name, harness and inference route,
+lowest remaining quota percentage, estimated spare CPU and free memory.
+The ordinary personal host inventory is unchanged. Fleet starts recheck local
+eligibility, use the machine's endpoint, and reject model or permission
+overrides. The dedicated `session.fleet.start` frame keeps older clients from
+mistaking a fleet job for a personal one.

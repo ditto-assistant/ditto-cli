@@ -5,6 +5,7 @@
 import path from "node:path";
 import type { Command } from "commander";
 import { configDir } from "./config.js";
+import { parseFleetGrant } from "./remote/fleet.js";
 import { collectInventory, formatInventory } from "./agents/inventory.js";
 import { REQUEST_RETENTION_MS, awaitSpawn, runHostDaemon, startSession } from "./remote/daemon.js";
 import type { SessionStartFrame } from "./remote/protocol.js";
@@ -37,7 +38,8 @@ export function parseStartFrame(text: string): SessionStartFrame | undefined {
     return undefined;
   }
   if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return undefined;
-  return (parsed as { type?: unknown }).type === "session.start" ? (parsed as SessionStartFrame) : undefined;
+  const type = (parsed as { type?: unknown }).type;
+  return type === "session.start" || type === "session.fleet.start" ? (parsed as SessionStartFrame) : undefined;
 }
 
 function collect(value: string, previous: string[] = []): string[] {
@@ -58,9 +60,10 @@ export function registerHostCommands(
     .command("harnesses")
     .description("show the coding harnesses, sign-ins, inference routes and models on this machine")
     .option("--json", "print the inventory JSON Ditto uses to plan remote sessions")
+    .option("--fleet <grant>", "opt into one org-uuid:workflow-uuid:absolute-project-path (Codex with local CLIProxy)")
     .option("--project <dir>", "include a project folder (repeatable)", collect, [])
-    .action(async (options: { json?: boolean; project: string[] }) => {
-      const inventory = await collectInventory({ projects: options.project });
+    .action(async (options: { fleet?: string; json?: boolean; project: string[] }) => {
+      const inventory = await collectInventory({ fleet: parseFleetGrant(options.fleet), projects: options.project });
       process.stdout.write(options.json ? `${JSON.stringify(inventory, null, 2)}\n` : `${formatInventory(inventory)}\n`);
     });
   addExamples(harnesses, `  heyditto harnesses
@@ -69,20 +72,22 @@ export function registerHostCommands(
   const host = program
     .command("host")
     .description("let Ditto start coding sessions on this machine, in the projects you name (until Ctrl+C)")
+    .option("--fleet <grant>", "opt into one org-uuid:workflow-uuid:absolute-project-path (Codex with local CLIProxy)")
     .option("--project <dir>", "a project folder Ditto may start sessions in (repeatable)", collect, [])
     .option("--max-sessions <n>", "sessions this host may have running at once", "4")
     .option("--max-permission <mode>", "most permissive mode Ditto may start sessions in: default (harness asks first), acceptEdits or bypass", "default")
-    .action(async (options: { project: string[]; maxSessions: string; maxPermission: string }) => {
+    .action(async (options: { fleet?: string; project: string[]; maxSessions: string; maxPermission: string }) => {
       const maxSessions = parseMaxSessions(options.maxSessions);
-      await runHostDaemon({ projects: options.project, maxSessions, maxPermission: parsePermission(options.maxPermission), log: (line) => process.stderr.write(`heyditto host: ${line}\n`) });
+      await runHostDaemon({ fleet: parseFleetGrant(options.fleet), projects: options.project, maxSessions, maxPermission: parsePermission(options.maxPermission), log: (line) => process.stderr.write(`heyditto host: ${line}\n`) });
     });
   host
     .command("start")
     .description("start one session from a session.start frame on stdin and print the result (used by Ditto Desktop)")
+    .option("--fleet <grant>", "opt into one org-uuid:workflow-uuid:absolute-project-path (Codex with local CLIProxy)")
     .option("--project <dir>", "a project folder the session may use (repeatable)", collect, [])
     // Ditto Desktop enforces its own per-account cap before calling this.
     .option("--max-permission <mode>", "most permissive mode to allow: default, acceptEdits or bypass (default: no cap; the caller decides)", "bypass")
-    .action(async (options: { project: string[]; maxPermission: string }) => {
+    .action(async (options: { fleet?: string; project: string[]; maxPermission: string }) => {
       const maxPermission = parsePermission(options.maxPermission);
       let text = "";
       try {
@@ -95,7 +100,7 @@ export function registerHostCommands(
       const requestId = typeof frame.requestId === "string" ? frame.requestId : "";
       let inventory;
       try {
-        inventory = await collectInventory({ projects: options.project });
+        inventory = await collectInventory({ fleet: parseFleetGrant(options.fleet), projects: options.project });
       } catch (err) {
         return printResult({ requestId, ok: false, error: { code: "launch_failed", message: `could not read this machine's inventory: ${err instanceof Error ? err.message : String(err)}` } });
       }
