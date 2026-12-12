@@ -603,7 +603,7 @@ test("review set --efficient toggles efficientMode", async () => {
     const off = await run(stub.base, ["review", "set", REPO.fullName, "--org", "omni-aura", "--efficient", "off"]);
     assert.equal(off.status, 0, off.stderr);
     assert.equal(stub.calls.filter((c) => c.method === "PUT").at(-1).body.efficientMode, false);
-    assert.match(off.stdout, /efficient\s+off → off/);
+    assert.match(off.stdout, /efficient\s+on → off/);
 
     const on = await run(stub.base, ["review", "set", REPO.fullName, "--org", "omni-aura", "--efficient", "on"]);
     assert.equal(on.status, 0, on.stderr);

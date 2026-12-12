@@ -761,6 +761,7 @@ export function reviewRepositoryInput(repo: ReviewRepository): Record<string, un
   return {
     ifRevision: repo.revision,
     ...(repo.skipRules !== undefined ? { skipRules: repo.skipRules } : {}),
+    ...(repo.efficientMode !== undefined ? { efficientMode: repo.efficientMode } : {}),
     fullName: repo.fullName,
     endpointId: repo.endpointId,
     enabled: repo.enabled,
@@ -864,7 +865,7 @@ export async function cmdReviewSet(fullName: string, options: SetOptions): Promi
     if (saved.efficientMode === undefined) {
       lines.push("  efficient   not saved: this Ditto backend does not support token efficiency mode yet");
     } else {
-      lines.push(`  efficient   ${repo.efficientMode ? "on" : "off"} → ${saved.efficientMode ? "on" : "off"}${saved.efficientMode ? " (fewer lenses, lower round cap, final-only PR updates)" : " (all lenses, live progress comment updates)"}`);
+      lines.push(`  efficient   ${(repo.efficientMode ?? true) ? "on" : "off"} → ${saved.efficientMode ? "on" : "off"}${saved.efficientMode ? " (fewer lenses, lower round cap, final-only PR updates)" : " (all lenses, live progress comment updates)"}`);
     }
   }
   process.stdout.write(`${lines.join("\n")}\n`);
