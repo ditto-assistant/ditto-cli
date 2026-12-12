@@ -18,7 +18,8 @@ import {
   type Source,
   defaults,
 } from "./types.js";
-import { loadWorkflows } from "./workflows.js";
+import { billingConfig } from "./workflow-billing.js";
+import { checkSecretText, loadWorkflows } from "./workflows.js";
 
 /** A single, user-fixable problem in a `.ditto/` document. Mirrors Go's ValidationError. */
 export class DittoConfigError extends Error {
@@ -56,7 +57,7 @@ const TOP_LEVEL = new Set(["repository", "teleport", "environment", "tasks", "po
  * config (or its digest): `[review]` is read by Ditto Review from the default
  * branch on GitHub.
  */
-const SERVER_TABLES = new Set(["review"]);
+const SERVER_TABLES = new Set(["review", "workflow", "vault"]);
 
 /** `[review] updates`: "live" (default) or "final_only" (FB-133). */
 export const REVIEW_UPDATES = new Set(["live", "final_only"]);
@@ -117,6 +118,12 @@ export async function loadDittoConfig(repoDir: string, opts: LoadOptions = {}): 
       throw new DittoConfigError(`invalid TOML: ${(err as Error).message}`, file);
     }
     checkKnownKeys(file, doc);
+    if ("workflow" in doc || "vault" in doc) {
+      if (l.layer !== "repo") throw new DittoConfigError("workflow billing and vault references belong in the repository config.toml", file);
+      billingConfig(doc, file, checkSecretText);
+      delete doc.workflow;
+      delete doc.vault;
+    }
     if (l.layer !== "local") {
       if (!("version" in doc)) throw new DittoConfigError("missing; set version = 1", file, "version");
       if (doc.version !== DITTO_CONFIG_VERSION) {
@@ -174,7 +181,7 @@ export function summarize(eff: EffectiveConfig): DittoConfigSummary {
 function checkKnownKeys(file: string, doc: Table): void {
   for (const k of Object.keys(doc)) {
     if (k !== "version" && !TOP_LEVEL.has(k) && !SERVER_TABLES.has(k)) {
-      throw new DittoConfigError("unknown top-level table (known: repository, teleport, environment, tasks, policy, review)", file, k);
+      throw new DittoConfigError("unknown top-level table (known: repository, teleport, environment, tasks, policy, review, workflow, vault)", file, k);
     }
   }
   const check = (prefix: string, schemaKey: string, table: unknown): void => {

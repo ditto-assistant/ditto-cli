@@ -191,6 +191,10 @@ export function generateWorkflowTypes(tools: WorkflowToolInfo[], opts: { space?:
     "",
     "/** The tools this step may call (its allowed_tools). Calls are synchronous. */",
     "declare const tools: DittoWorkflowTools;",
+    ...(sorted.some(t => t.name === "execute_budgeted_agent_job") ? [
+      "/** Only for workflow scripts with [billing] and execute_budgeted_agent_job. No secret values. */",
+      'declare const workflowBilling: Readonly<DittoToolArgs["execute_budgeted_agent_job"]["billing"]>;',
+    ] : []),
     "/** Alias of `tools`. */",
     "declare const mcp: DittoWorkflowTools;",
     "/** Writes to the step's run log. */",
