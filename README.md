@@ -1,10 +1,14 @@
-# Ditto CLI (`@heyditto/cli`)
+# HeyDitto CLI
 
-Command-line interface for [Ditto](https://heyditto.ai): manage your Ditto memory graph, Router inference endpoints, coding-agent launches (`claude`, `codex`), Ditto Review runs (local and GitHub), connected MCP tools, developer apps, and Teleport capsules.
+HeyDitto CLI is from [HeyDitto](https://heyditto.ai), formerly Ditto. [Read the CLI docs](https://heyditto.ai/docs/ditto-cli).
+
+Manage your HeyDitto memory graph, Router inference endpoints, coding-agent launches (`claude`, `codex`), HeyDitto Review runs (local and GitHub), connected MCP tools, developer apps, and Teleport capsules.
 
 - **Package**: `@heyditto/cli` (MIT, Node `22+`, installs the `heyditto` binary — **not** `ditto`, which collides with macOS `/usr/bin/ditto`).
 
 ## Install & Updates
+
+Install locally with `npm i @heyditto/cli`. For a global install or a one-time run, use the commands below.
 
 ```bash
 npm install -g @heyditto/cli
@@ -39,7 +43,7 @@ export DITTO_API_KEY=ditto_mcp_...
 heyditto login --hotkey my_wallet/my_hotkey      # asks to bind to its coldkey, shows the terms
 heyditto chat "hello"
 
-# Binding the hotkey into its coldkey's Ditto account needs the COLDKEY's
+# Binding the hotkey into its coldkey's HeyDitto account needs the COLDKEY's
 # signature over a one-time challenge (valid 10 minutes). Either sign here with
 # the btcli coldkey file (password typed at the terminal, never saved; scripts
 # may set DITTO_COLDKEY_PASSWORD; needs Node.js 24.7+ for an encrypted file):
@@ -85,7 +89,7 @@ heyditto graphs list | available | create <name> | add <@user> | remove <@user> 
 
 ### Space files (`files`)
 
-Use `heyditto knowledge-graphs` to find your Space aliases. With your Ditto account login, browse files across agents, read Markdown, HTML or CSV, and copy a specific revision to another Space. Listing, reading and copying stay in the signed-in primary account, even when other accounts are linked. A copy has its own ID. The original and its share link stay in place. Members of the destination Space can access the copy.
+Use `heyditto knowledge-graphs` to find your Space aliases. With your HeyDitto account login, browse files across agents, read Markdown, HTML or CSV, and copy a specific revision to another Space. Listing, reading and copying stay in the signed-in primary account, even when other accounts are linked. A copy has its own ID. The original and its share link stay in place. Members of the destination Space can access the copy.
 
 ```bash
 heyditto files list --space main --query map --output json
@@ -97,9 +101,9 @@ heyditto files update "$id" --space main --from map.html --base-revision 3
 
 All commands support `--output json`. List returns up to 25 files by default. Pass `next_cursor` to `--cursor` with the same Space and query to continue. A read returns up to 16 KiB by default. Use `--offset` with the returned `next_offset` and `--base-revision` with the returned `revision` to resume. For a complete export, `--all` buffers up to 25 MiB across at most 512 requests, checking the revision before printing. Redirect text output to preserve exact UTF-8 bytes. Terminal output filters control characters.
 
-Save and update use Ditto’s connected tools for Markdown and HTML. Pass `--from -` to read standard input or `--endpoint <name>` to use a specific Router endpoint. Existing approval rules apply. Save creates a new file even if a path already exists. Update requires the revision you reviewed. If another editor changed it, read the new revision before retrying.
+Save and update use HeyDitto’s connected tools for Markdown and HTML. Pass `--from -` to read standard input or `--endpoint <name>` to use a specific Router endpoint. Existing approval rules apply. Save creates a new file even if a path already exists. Update requires the revision you reviewed. If another editor changed it, read the new revision before retrying.
 
-### Ditto Router Endpoints, BYOK & Keys
+### HeyDitto Router Endpoints, BYOK & Keys
 
 ```bash
 heyditto endpoints [--set-default <slug> | --clear-default]
@@ -113,24 +117,24 @@ heyditto keys list | providers | set | enable | disable | remove | validate
 heyditto receipts [--leg ditto|byok|covered --app <app_id> --days <n>]
 ```
 
-`byok` never falls back to Ditto-funded providers; `--key-file` refuses symlinks/existing files and revokes the key on write failure.
+`byok` never falls back to HeyDitto-funded providers; `--key-file` refuses symlinks/existing files and revokes the key on write failure.
 
 ### Coding Agents, Profiles & `.ditto/` Config
 
 ```bash
-heyditto claude [options] [-- <claude args>]   # routes Claude Code through a Ditto Router endpoint
-heyditto codex  [options] [-- <codex args>]    # routes Codex through a Ditto Router endpoint
-heyditto antigravity [options] [-- <agy args>] # routes Antigravity CLI (agy) through Ditto Router (any model), --cliproxy, or --mcp-only subscription (alias: agy)
+heyditto claude [options] [-- <claude args>]   # routes Claude Code through a HeyDitto Router endpoint
+heyditto codex  [options] [-- <codex args>]    # routes Codex through a HeyDitto Router endpoint
+heyditto antigravity [options] [-- <agy args>] # routes Antigravity CLI (agy) through HeyDitto Router (any model), --cliproxy, or --mcp-only subscription (alias: agy)
 heyditto codex-app [--endpoint <slug> --model <id> --unset]
 heyditto profile ...                           # named endpoint profiles
 heyditto session new|list|use|current|end      # explicit MCP session bookkeeping
 heyditto sessions [--json --all] | rm <id>
 heyditto agents [--space <alias>] | threads | send <msg> | message <id> | archive|restore <id...>
 heyditto harnesses [--json] [--project <dir>]  # harnesses, sign-ins, inference routes and models on this machine
-heyditto host --project <dir> [--project …]    # let Ditto start coding sessions here (until Ctrl+C)
+heyditto host --project <dir> [--project …]    # let HeyDitto start coding sessions here (until Ctrl+C)
 ```
 
-Cloud agents and workflows can list your machines, see what each can run (`heyditto harnesses --json`), and start a session on one with a chosen harness, model and inference route: Ditto Router (credits), a local CLIProxy, or the harness's own sign-in. Run `heyditto host` on a machine to allow that; Ditto Desktop does the same with its bundled heyditto when you turn it on. See [docs/remote-session-start.md](docs/remote-session-start.md).
+Cloud agents and workflows can list your machines, see what each can run (`heyditto harnesses --json`), and start a session on one with a chosen harness, model and inference route: HeyDitto Router (credits), a local CLIProxy, or the harness's own sign-in. Run `heyditto host` on a machine to allow that; HeyDitto Desktop does the same with its bundled heyditto when you turn it on. See [docs/remote-session-start.md](docs/remote-session-start.md).
 
 Repositories can commit `.ditto/config.toml`, `.ditto/endpoints/<name>.toml` (schema in `src/dittoconfig/schema.json`) and `.ditto/workflows/<slug>.toml` (see [Workflows](#workflows-workflows-and-dittoworkflows)) to pin default Router endpoints, prompt files, `[review]` defaults, and `claude_hooks`. See [docs/t3-code.md](docs/t3-code.md), [docs/claude-hooks.md](docs/claude-hooks.md), [docs/claude-channel-approval.md](docs/claude-channel-approval.md), and [docs/claude-remote-input.md](docs/claude-remote-input.md).
 
@@ -158,7 +162,7 @@ heyditto workflows types [--space <alias>] [--names a,b] [--out <file>]   # .d.t
 heyditto repo apply [--dry-run] [--json]                 # endpoints, then every workflow
 ```
 
-Each command is a thin front end over a Ditto MCP tool (`list_workflows`, `get_workflow`, `list_workflow_runs`, `run_workflow`, `set_workflow_paused`, `apply_workflow`); `--output json` prints the tool's result. A repository can declare workflows in `.ditto/workflows/<slug>.toml`. `heyditto repo apply` plans every workflow with `apply_workflow` (`dry_run = true`) before it writes anything, endpoints included, then upserts each one by slug; re-applying an unchanged file writes nothing. `managed = false` files are skipped. `repo validate` checks these files and `repo show` lists them. Workflows are not part of the `.ditto` config digest.
+Each command is a thin front end over a HeyDitto MCP tool (`list_workflows`, `get_workflow`, `list_workflow_runs`, `run_workflow`, `set_workflow_paused`, `apply_workflow`); `--output json` prints the tool's result. A repository can declare workflows in `.ditto/workflows/<slug>.toml`. `heyditto repo apply` plans every workflow with `apply_workflow` (`dry_run = true`) before it writes anything, endpoints included, then upserts each one by slug; re-applying an unchanged file writes nothing. `managed = false` files are skipped. `repo validate` checks these files and `repo show` lists them. Workflows are not part of the `.ditto` config digest.
 
 ```toml
 managed = true                      # default true; false = skipped by repo apply
@@ -248,7 +252,7 @@ When an event starts the workflow, the decision reads that event, and whoever se
 
 #### TypeScript script steps (`script_file`)
 
-A `kind = "script"` step runs synchronous JavaScript in Ditto's sandbox: tools are methods on the global `tools` (alias `mcp`), the step's input is the global `context`, and a top-level `return` sets the step's output. Instead of an inline `script = "..."`, a step can name a file with `script_file` (exactly one of the two). It resolves like `goal_file`: relative to `.ditto/`, and it must stay inside it.
+A `kind = "script"` step runs synchronous JavaScript in HeyDitto's sandbox: tools are methods on the global `tools` (alias `mcp`), the step's input is the global `context`, and a top-level `return` sets the step's output. Instead of an inline `script = "..."`, a step can name a file with `script_file` (exactly one of the two). It resolves like `goal_file`: relative to `.ditto/`, and it must stay inside it.
 
 - A `.js` file is sent as `script` unchanged.
 - A `.ts` file is a module whose **default export is the step function**. `heyditto` erases the types with Node's built-in `stripTypeScriptTypes` and turns the default export into the step body. Type-only imports and exports (`import type`, `export type`, interfaces) are fine. A runtime `import`, any other `export`, a missing default export, an `async` step function, and TypeScript that needs code generation (`enum`, `namespace`, parameter properties) are validation errors. Types are replaced by whitespace, so a runtime error's line number points into the `.ts` file.
@@ -314,7 +318,7 @@ npx tsc -p .ditto/workflows
 }
 ```
 
-### Ditto Review (`review`)
+### HeyDitto Review (`review`)
 
 #### Local pre-PR review (`review local`)
 
@@ -344,7 +348,7 @@ heyditto review runs owner/repo --org acme --output json
 heyditto review status|watch|retry|cancel <run-id> --org acme
 heyditto review set owner/repo --max-minutes 20 --skip-rules-file rules.json --org acme
 heyditto review set owner/repo --mode suggest --org acme   # autofix off: comments only
-heyditto review set owner/repo --mode autofix --org acme   # Ditto may push fix commits
+heyditto review set owner/repo --mode autofix --org acme   # HeyDitto may push fix commits
 ```
 
 `review repos` shows each repository's `MODE` (`suggest` or `autofix`; `mode` in `--output json`).
@@ -353,7 +357,7 @@ organization owners and admins can change settings.
 
 ### Compute Router VMs (`vm` / `sandbox`)
 
-Run Boat-style remote build/dev VMs backed by Ditto's Compute Router (Cathedral SN94, Boat, E2B, Hippius):
+Run Boat-style remote build/dev VMs backed by HeyDitto's Compute Router (Cathedral SN94, Boat, E2B, Hippius):
 
 ```bash
 id=$(heyditto vm pick --size large --org acme)                    # reuse least-loaded, prune, resume, or spawn
@@ -366,7 +370,7 @@ heyditto vm forward "$id" --remote 5173 --local 5173              # loopback HTT
 heyditto vm new|list|info|stop|resume|extend|snapshot|rm|port|history|usage ...
 ```
 
-### Ditto Code, Tools, Apps, Teleport, Storage & Feedback
+### HeyDitto Code, Tools, Apps, Teleport, Storage & Feedback
 
 ```bash
 heyditto code run "<prompt>" [--repo <url> --harness pi|claude-code|codex --model <id> --space <alias>]
@@ -389,7 +393,7 @@ heyditto status | config | logout
 Inside a repository whose `.ditto/config.toml` sets `default_endpoint`, `heyditto tools`
 (`servers`, `list`, `describe`, `call`, `read-resource`) attaches to that Router endpoint
 automatically (matching `heyditto claude` and `heyditto codex`). Outside a configured
-repository, `heyditto tools` defaults to your signed-in **personal Ditto account's** connected
+repository, `heyditto tools` defaults to your signed-in **personal HeyDitto account's** connected
 apps, personal custom MCP servers, and personal chat connectors (ignoring any saved global
 default endpoint). Pass `--endpoint <slug>` (or `--profile <name>` / `DITTO_PROFILE=<name>`)
 to attach to a specific Router endpoint instead; pass `--personal` to force personal account
@@ -402,7 +406,7 @@ to view or update your personal account `/v1/mcp` approval settings (for example
 - `DITTO_API_KEY`: static `ditto_mcp_` API key (overrides config file).
 - `DITTO_API_BASE`: API origin (default `https://api.heyditto.ai`).
 - `DITTO_PROFILE`: named endpoint profile override for the current shell (overridden by `--endpoint` or `--personal` on `heyditto tools`).
-- `DITTO_HOST_ID`: Remote Control host id for this process's sessions (set by Ditto Desktop so the sessions it starts belong to its machine).
+- `DITTO_HOST_ID`: Remote Control host id for this process's sessions (set by HeyDitto Desktop so the sessions it starts belong to its machine).
 - `DITTO_CONFIG_DIR`: config and `updates/` directory (default `~/.config/heyditto/cli`).
 - `DITTO_CLI_AUTO_UPDATE=0` / `DISABLE_AUTOUPDATER=1`: disable background update checks.
 - `DITTO_CLI_PINNED=1`: bypass cached self-updates and run the installed package.
