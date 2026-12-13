@@ -370,6 +370,14 @@ function startMockEcosystem(opts = {}) {
     echoSecretOnError: opts.echoSecretOnError ?? false,
     downloadFilename: opts.downloadFilename ?? "Q4 Deck.pdf",
     binaryPayload: opts.binaryPayload ?? Buffer.from([0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x37, 0x00, 0xff]),
+    personalPolicy: {
+      toolApprovalMode: "park",
+      autoApproveTools: [],
+      toolDeny: [],
+      clientApprovals: false,
+      ...(opts.personalPolicy ?? {}),
+    },
+    policyPatches: [],
   };
   const keyToEndpoint = new Map();
 
@@ -415,6 +423,46 @@ function startMockEcosystem(opts = {}) {
       if (urlPath === "/api/v5/companies" && req.method === "GET") {
         if (req.headers.authorization !== `Bearer ${PERSONAL_KEY}`) return sendJson(401, { message: "unauthorized" });
         return sendJson(200, { companies: [] });
+      }
+      if (urlPath === "/api/v5/inference/personal-mcp/policy" && req.method === "GET") {
+        if (req.headers.authorization !== `Bearer ${PERSONAL_KEY}`) return sendJson(401, { message: "unauthorized" });
+        return sendJson(200, state.personalPolicy);
+      }
+      if (urlPath === "/api/v5/inference/personal-mcp/policy" && req.method === "PATCH") {
+        if (req.headers.authorization !== `Bearer ${PERSONAL_KEY}`) return sendJson(401, { message: "unauthorized" });
+        const patch = JSON.parse(rawBody || "{}");
+        state.policyPatches.push(patch);
+        const applyDelta = (cur, add = [], remove = []) => {
+          const drop = new Set(remove.map((v) => v.toLowerCase()));
+          const out = cur.filter((v) => !drop.has(v.toLowerCase()));
+          for (const item of add) {
+            if (!drop.has(item.toLowerCase()) && !out.some((v) => v.toLowerCase() === item.toLowerCase())) {
+              out.push(item);
+            }
+          }
+          return out;
+        };
+        if (patch.toolApprovalMode !== undefined) state.personalPolicy.toolApprovalMode = patch.toolApprovalMode;
+        if (patch.clientApprovals !== undefined) state.personalPolicy.clientApprovals = patch.clientApprovals;
+        if (patch.autoApproveTools !== undefined) {
+          state.personalPolicy.autoApproveTools = patch.autoApproveTools;
+        } else if (patch.addAutoApproveTools || patch.removeAutoApproveTools) {
+          state.personalPolicy.autoApproveTools = applyDelta(
+            state.personalPolicy.autoApproveTools,
+            patch.addAutoApproveTools,
+            patch.removeAutoApproveTools,
+          );
+        }
+        if (patch.toolDeny !== undefined) {
+          state.personalPolicy.toolDeny = patch.toolDeny;
+        } else if (patch.addToolDeny || patch.removeToolDeny) {
+          state.personalPolicy.toolDeny = applyDelta(
+            state.personalPolicy.toolDeny,
+            patch.addToolDeny,
+            patch.removeToolDeny,
+          );
+        }
+        return sendJson(200, state.personalPolicy);
       }
       if (urlPath === "/api/v5/inference/endpoints" && req.method === "GET") {
         if (req.headers.authorization !== `Bearer ${PERSONAL_KEY}`) return sendJson(401, { message: "unauthorized" });
@@ -2026,4 +2074,157 @@ test("isTrustedCatalogOrigin allows Ditto hosts and rejects others", () => {
 test("resolveToolsTarget rejects an explicitly empty --endpoint", async () => {
   await assert.rejects(resolveToolsTarget({ endpoint: "" }), /--endpoint requires a non-empty endpoint slug/);
   await assert.rejects(resolveToolsTarget({ endpoint: "   " }), /--endpoint requires a non-empty endpoint slug/);
+});
+
+test("heyditto tools uses repo .ditto/config.toml default_endpoint and lets --personal override it", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "heyditto-tools-repo-default-"));
+  const mock = await startMockEcosystem();
+  try {
+    const cfg = path.join(dir, "config");
+    const repoDir = path.join(dir, "repo");
+    const missingRepoDir = path.join(dir, "missing-repo");
+    const { mkdir } = await import("node:fs/promises");
+    await mkdir(cfg, { recursive: true });
+    await writeFile(path.join(cfg, "config.json"), JSON.stringify({ apiKey: PERSONAL_KEY }), "utf8");
+
+    await mkdir(path.join(repoDir, ".ditto"), { recursive: true });
+    await writeFile(
+      path.join(repoDir, ".ditto", "config.toml"),
+      'version = 1\n\n[repository]\nname = "demo"\ndefault_endpoint = "endpoint-1"\n',
+      "utf8",
+    );
+
+    // 1. Inside a repo with .ditto/config.toml default_endpoint, bare `heyditto tools` attaches to that endpoint.
+    const repoRes = await runCli(mock.base, ["tools", "--json"], {
+      cwd: repoDir,
+      env: { DITTO_CONFIG_DIR: cfg },
+    });
+    assert.equal(repoRes.code, 0, repoRes.stderr);
+    const repoJson = JSON.parse(repoRes.stdout);
+    assert.equal(repoJson.scope, "endpoint");
+    assert.equal(repoJson.endpoint.slug, "endpoint-1");
+    assert.equal(mock.state.keyCounter, 1, "repo default_endpoint should mint an ephemeral endpoint key");
+
+    // 2. Explicit --personal overrides repo .ditto/config.toml without minting another endpoint key.
+    const personalRes = await runCli(mock.base, ["tools", "--personal", "--json"], {
+      cwd: repoDir,
+      env: { DITTO_CONFIG_DIR: cfg },
+    });
+    assert.equal(personalRes.code, 0, personalRes.stderr);
+    const personalJson = JSON.parse(personalRes.stdout);
+    assert.equal(personalJson.scope, "personal");
+    assert.equal(personalJson.endpoint, null);
+    assert.equal(mock.state.keyCounter, 1, "--personal must override repo default_endpoint without minting a key");
+
+    // 3. Explicit --endpoint overrides repo .ditto/config.toml.
+    const overrideRes = await runCli(mock.base, ["tools", "--endpoint", "endpoint-2", "--json"], {
+      cwd: repoDir,
+      env: { DITTO_CONFIG_DIR: cfg },
+    });
+    assert.equal(overrideRes.code, 0, overrideRes.stderr);
+    assert.equal(JSON.parse(overrideRes.stdout).endpoint.slug, "endpoint-2");
+
+    // 4. Unapplied repo default_endpoint errors cleanly with a --personal hint.
+    await mkdir(path.join(missingRepoDir, ".ditto"), { recursive: true });
+    await writeFile(
+      path.join(missingRepoDir, ".ditto", "config.toml"),
+      'version = 1\n\n[repository]\nname = "unapplied"\ndefault_endpoint = "not-applied-yet"\n',
+      "utf8",
+    );
+    const missingRes = await runCli(mock.base, ["tools"], {
+      cwd: missingRepoDir,
+      env: { DITTO_CONFIG_DIR: cfg },
+    });
+    assert.notEqual(missingRes.code, 0);
+    assert.match(missingRes.stderr, /heyditto repo apply/);
+    assert.match(missingRes.stderr, /--personal/);
+  } finally {
+    await mock.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("heyditto tools policy views and updates personal account MCP approval policy", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "heyditto-tools-policy-"));
+  const mock = await startMockEcosystem();
+  try {
+    const cfg = path.join(dir, "config");
+    const { mkdir } = await import("node:fs/promises");
+    await mkdir(cfg, { recursive: true });
+    await writeFile(path.join(cfg, "config.json"), JSON.stringify({ apiKey: PERSONAL_KEY }), "utf8");
+
+    // 1. Default show reports park + empty lists.
+    const showText = await runCli(mock.base, ["tools", "policy"], {
+      env: { DITTO_CONFIG_DIR: cfg },
+    });
+    assert.equal(showText.code, 0, showText.stderr);
+    assert.match(showText.stdout, /Approval mode:\s+park/);
+    assert.match(showText.stdout, /Client approvals:\s+off/);
+    assert.match(showText.stdout, /Auto-approve:\s+\(none\)/);
+
+    // 2. Add discord_* auto-approve rule and deny rule, then verify JSON output.
+    const setRes = await runCli(
+      mock.base,
+      [
+        "tools",
+        "policy",
+        "set",
+        "--add-auto-approve",
+        "discord_*",
+        "--add-deny",
+        "discord_delete_*",
+        "--client-approvals",
+        "--json",
+      ],
+      { env: { DITTO_CONFIG_DIR: cfg } },
+    );
+    assert.equal(setRes.code, 0, setRes.stderr);
+    const updated = JSON.parse(setRes.stdout);
+    assert.equal(updated.toolApprovalMode, "park");
+    assert.equal(updated.clientApprovals, true);
+    assert.deepEqual(updated.autoApproveTools, ["discord_*"]);
+    assert.deepEqual(updated.toolDeny, ["discord_delete_*"]);
+    assert.deepEqual(mock.state.policyPatches[0], {
+      addAutoApproveTools: ["discord_*"],
+      addToolDeny: ["discord_delete_*"],
+      clientApprovals: true,
+    });
+
+    // 3. Remove and toggle back off.
+    const offRes = await runCli(
+      mock.base,
+      ["tools", "policy", "set", "--no-client-approvals", "--approval-mode", "off", "--json"],
+      { env: { DITTO_CONFIG_DIR: cfg } },
+    );
+    assert.equal(offRes.code, 0, offRes.stderr);
+    const offPolicy = JSON.parse(offRes.stdout);
+    assert.equal(offPolicy.clientApprovals, false);
+    assert.equal(offPolicy.toolApprovalMode, "off");
+
+    // 4. Local validation errors fail before any network call.
+    const reqCount = mock.state.requests.length;
+    const emptySet = await runCli(mock.base, ["tools", "policy", "set"], {
+      env: { DITTO_CONFIG_DIR: cfg },
+    });
+    assert.notEqual(emptySet.code, 0);
+    assert.match(emptySet.stderr, /specify at least one setting/);
+
+    const badMode = await runCli(mock.base, ["tools", "policy", "set", "--approval-mode", "yolo"], {
+      env: { DITTO_CONFIG_DIR: cfg },
+    });
+    assert.notEqual(badMode.code, 0);
+    assert.match(badMode.stderr, /--approval-mode must be one of/);
+
+    const conflict = await runCli(
+      mock.base,
+      ["tools", "policy", "set", "--auto-approve", "discord_*", "--add-auto-approve", "jira__*"],
+      { env: { DITTO_CONFIG_DIR: cfg } },
+    );
+    assert.notEqual(conflict.code, 0);
+    assert.match(conflict.stderr, /cannot combine --auto-approve/);
+    assert.equal(mock.state.requests.length, reqCount, "invalid policy flags must fail before network calls");
+  } finally {
+    await mock.close();
+    await rm(dir, { recursive: true, force: true });
+  }
 });

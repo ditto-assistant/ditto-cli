@@ -248,4 +248,10 @@ test("tools and mcp --help expose personal-account default, endpoint attachment,
   const mcpHelp = run(["mcp", "--help"]);
   assert.equal(mcpHelp.status, 0);
   assert.match(mcpHelp.stdout, /heyditto tools/);
+
+  const policyHelp = run(["tools", "policy", "set", "--help"]);
+  assert.equal(policyHelp.status, 0);
+  assert.match(policyHelp.stdout, /--approval-mode/);
+  assert.match(policyHelp.stdout, /--add-auto-approve/);
+  assert.match(policyHelp.stdout, /--client-approvals/);
 });
