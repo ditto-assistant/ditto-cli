@@ -57,10 +57,23 @@ const TOP_LEVEL = new Set(["repository", "teleport", "environment", "tasks", "po
  * config (or its digest): `[review]` is read by Ditto Review from the default
  * branch on GitHub.
  */
-const SERVER_TABLES = new Set(["review", "workflow", "vault"]);
+const SERVER_TABLES = new Set(["review", "pentest", "workflow", "vault"]);
 
 /** `[review] updates`: "live" (default) or "final_only" (FB-133). */
 export const REVIEW_UPDATES = new Set(["live", "final_only"]);
+
+/** `[pentest] mode`: fail-closed sandbox mode. */
+export const PENTEST_MODES = new Set(["local_sandbox", "authorized_staging"]);
+
+/** `[pentest] fault_modes`: supported adversarial fault conditions. */
+export const PENTEST_FAULT_MODES = new Set([
+  "inputs",
+  "fault_injection",
+  "simulated_env",
+  "concurrency",
+  "tool_api_misuse",
+  "authz_boundary",
+]);
 
 /** TOML snake_case keys → the camelCase field names used by the JSON schema and the Go types. */
 const KEY_MAP: Record<string, string> = {
@@ -85,6 +98,18 @@ const KNOWN_KEYS: Record<string, Set<string>> = {
   policy: new Set(["repair"]),
   "policy.repair": new Set(["max_attempts", "install_only"]),
   review: new Set(["updates"]),
+  pentest: new Set([
+    "enabled",
+    "mode",
+    "authorized_targets",
+    "fault_modes",
+    "memory_space_kg_id",
+    "max_minutes",
+    "max_runs",
+    "scaffold_pr",
+    "scaffold_dir",
+    "stubs",
+  ]),
 };
 
 const ENDPOINT_KEYS = new Set(["managed", "name", "slug", "description", "model", "fallbacks", "settings"]);
@@ -181,7 +206,7 @@ export function summarize(eff: EffectiveConfig): DittoConfigSummary {
 function checkKnownKeys(file: string, doc: Table): void {
   for (const k of Object.keys(doc)) {
     if (k !== "version" && !TOP_LEVEL.has(k) && !SERVER_TABLES.has(k)) {
-      throw new DittoConfigError("unknown top-level table (known: repository, teleport, environment, tasks, policy, review, workflow, vault)", file, k);
+      throw new DittoConfigError("unknown top-level table (known: repository, teleport, environment, tasks, policy, review, pentest, workflow, vault)", file, k);
     }
   }
   const check = (prefix: string, schemaKey: string, table: unknown): void => {
@@ -214,6 +239,54 @@ function checkKnownKeys(file: string, doc: Table): void {
     const v = doc.review.updates;
     if (typeof v !== "string" || !REVIEW_UPDATES.has(v)) {
       throw new DittoConfigError(`must be one of ${[...REVIEW_UPDATES].map((u) => JSON.stringify(u)).join(", ")}`, file, "review.updates");
+    }
+  }
+  if ("pentest" in doc && !isTable(doc.pentest)) throw new DittoConfigError("must be a table", file, "pentest");
+  check("pentest", "pentest", doc.pentest);
+  if (isTable(doc.pentest)) validatePentestTable(file, doc.pentest);
+}
+
+function validatePentestTable(file: string, table: Table): void {
+  for (const key of ["enabled", "scaffold_pr"] as const) {
+    if (key in table && typeof table[key] !== "boolean") {
+      throw new DittoConfigError("must be a boolean", file, `pentest.${key}`);
+    }
+  }
+  if ("mode" in table) {
+    const v = table.mode;
+    if (typeof v !== "string" || !PENTEST_MODES.has(v)) {
+      throw new DittoConfigError(`must be one of ${[...PENTEST_MODES].map((m) => JSON.stringify(m)).join(", ")}`, file, "pentest.mode");
+    }
+  }
+  for (const key of ["memory_space_kg_id", "scaffold_dir"] as const) {
+    if (key in table && typeof table[key] !== "string") {
+      throw new DittoConfigError("must be a string", file, `pentest.${key}`);
+    }
+  }
+  if ("max_minutes" in table) {
+    const v = table.max_minutes;
+    if (typeof v !== "number" || !Number.isInteger(v) || v < 1 || v > 45) {
+      throw new DittoConfigError("must be an integer from 1 to 45", file, "pentest.max_minutes");
+    }
+  }
+  if ("max_runs" in table) {
+    const v = table.max_runs;
+    if (typeof v !== "number" || !Number.isInteger(v) || v < 1 || v > 500) {
+      throw new DittoConfigError("must be an integer from 1 to 500", file, "pentest.max_runs");
+    }
+  }
+  for (const key of ["authorized_targets", "fault_modes", "stubs"] as const) {
+    if (!(key in table)) continue;
+    const v = table[key];
+    if (!Array.isArray(v) || v.some((item) => typeof item !== "string")) {
+      throw new DittoConfigError("must be an array of strings", file, `pentest.${key}`);
+    }
+    if (key === "fault_modes") {
+      for (const cond of v) {
+        if (!PENTEST_FAULT_MODES.has(cond)) {
+          throw new DittoConfigError(`unknown fault mode ${JSON.stringify(cond)}`, file, "pentest.fault_modes");
+        }
+      }
     }
   }
 }

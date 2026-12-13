@@ -6,6 +6,7 @@ import { type Command, Option } from "commander";
 import { ApiError, apiFetch, type Company, resolveCompany } from "./api.js";
 import { cmdReviewAccess, diagnoseLinkRefusal, guideAccessForAdd } from "./github-access.js";
 import { registerReviewFindingCommands } from "./review-findings.js";
+import { registerReviewSecurityCommands } from "./review-security-commands.js";
 import { readStoredAuth } from "./store.js";
 import { captureReviewSnapshot, reviewGit } from "./review-snapshot.js";
 import { findingsList, formatRecommendation, isVisibleFinding, gateExitCode, malformedLocalRun, recommendLocalReview, scopeOutcome, type Recommendation, type RecommendOptions } from "./review-recommendation.js";
@@ -1155,4 +1156,5 @@ Exit status: 0 READY, 2 WAITING, 1 BLOCKED.`,
   heyditto review set acme/api --mode autofix --org acme   # let Ditto push fix commits`,
   );
   registerReviewFindingCommands(review, addExamples, outputOption, orgOption);
+  registerReviewSecurityCommands(review, addExamples, outputOption, orgOption);
 }
