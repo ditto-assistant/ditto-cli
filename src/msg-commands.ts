@@ -789,10 +789,11 @@ function checkDiscordText(platform: ChatPlatformId, text: string, literal?: bool
     if (literal) throw new Error("--literal-at-names is for Discord only");
     return;
   }
-  if (/<@[!&]?[0-9]+>|(^|[^\p{L}\p{N}._%+-])@(everyone|here)\b/iu.test(text)) {
+  const nonEmail = text.replace(/[\p{L}\p{N}]@[a-z0-9-]+(?:\.[a-z0-9-]+)+/giu, " ");
+  if (/<@[!&]?[0-9]+>|@(everyone|here)\b/i.test(nonEmail)) {
     throw new Error("Raw Discord pings and mass mentions are disabled.");
   }
-  if (!literal && /(^|[^\p{L}\p{N}._%+-])@[^\s@]/u.test(text)) {
+  if (!literal && /@[^\s@]/u.test(nonEmail)) {
     throw new Error("@name is plain text. Select the person in Discord for a mention. Use --literal-at-names only for intentional unlinked text.");
   }
 }

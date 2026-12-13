@@ -437,7 +437,7 @@ test("heyditto msg ls, read, send (--stdin, #channel resolution, auto operation_
     const email = await runCli(base, ["msg", "send", "discord", "#sn118-updates", "support@here.com", "--json"], { env: { DITTO_CONFIG_DIR: cfg } });
     assert.equal(email.code, 0, email.stderr);
     assert.equal(JSON.parse(email.stdout).received.text, "support@here.com");
-    const broadcast = await runCli(base, ["msg", "send", "discord", "#sn118-updates", "ping:@here", "--literal-at-names"], { env: { DITTO_CONFIG_DIR: cfg } });
+    const broadcast = await runCli(base, ["msg", "send", "discord", "#sn118-updates", ".@here", "--literal-at-names"], { env: { DITTO_CONFIG_DIR: cfg } });
     assert.notEqual(broadcast.code, 0);
     assert.match(broadcast.stderr, /mass mentions/);
     const ambiguous = await runCli(base, ["msg", "send", "discord", "#sn118-updates", "@Alex"], { env: { DITTO_CONFIG_DIR: cfg } });
