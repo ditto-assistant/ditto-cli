@@ -761,11 +761,41 @@ async function resolveTargetChat(
 }
 
 function formatMessageRow(m: Record<string, unknown>): string {
+  if (m.channel_id && m.title && !m.message_id && !m.text) {
+    return [m.guild_name, m.title, m.channel_id].filter(Boolean).join(" / ");
+  }
   const when = String(m.sent_at ?? m.timestamp ?? "");
   const who = String(m.sender_name ?? m.sender_handle ?? (m.is_from_self ? "me" : "unknown"));
   const text = String(m.text ?? m.content ?? "");
   const id = String(m.message_id ?? m.id ?? "");
-  return `[${when}] ${who}${id ? ` (${id})` : ""}: ${text}`;
+  const sender = m.sender_id ? ` [sender ${String(m.sender_id)}]` : "";
+  const details: string[] = [];
+  if (Array.isArray(m.mentions)) {
+    const people = m.mentions.filter(isRecord).filter((u) => u.id)
+      .map((u) => `${String(u.displayName || u.handle || "user")} (${String(u.id)})`);
+    details.push(`User mentions: ${people.join(", ") || "none"}`);
+  }
+  if (Array.isArray(m.reactions)) {
+    const reactions = m.reactions.filter(isRecord).map((r) =>
+      `${String(r.custom_emoji_id || r.emoji || "?")} ×${String(r.count)}${r.by_me ? " (me)" : ""}`);
+    if (reactions.length) details.push(`Reactions: ${reactions.join(", ")}`);
+  }
+  if (m.pinned === true) details.push("Pinned");
+  return [`[${when}] ${who}${sender}${id ? ` (${id})` : ""}: ${text}`, ...details].join("\n  ");
+}
+
+function checkDiscordText(platform: ChatPlatformId, text: string, literal?: boolean): void {
+  if (platform !== "discord") {
+    if (literal) throw new Error("--literal-at-names is for Discord only");
+    return;
+  }
+  const nonEmail = text.replace(/[\p{L}\p{N}][_%+-]*@[a-z0-9-]+(?:\.[a-z0-9-]+)+/giu, " ");
+  if (/<@[!&]?[0-9]+>|@(everyone|here)\b/i.test(nonEmail)) {
+    throw new Error("Raw Discord pings and mass mentions are disabled.");
+  }
+  if (!literal && /@[^\s@]/u.test(nonEmail)) {
+    throw new Error("@name is plain text. Select the person in Discord for a mention. Use --literal-at-names only for intentional unlinked text.");
+  }
 }
 
 export function registerMsgCommands(
@@ -964,6 +994,7 @@ export function registerMsgCommands(
         .argument("<chat>", "channel/DM name, #channel, @handle, or raw chat/channel/session ID")
         .argument("[text...]", "message text (or pass --stdin / --file)")
         .option("--reply <message-id>", "reply to a specific message ID in the same chat")
+        .option("--literal-at-names", "Discord only: keep @names as plain text without mentioning users")
         .option("--stdin", "read multiline message text verbatim from stdin")
         .option("--file <path>", "read message text verbatim from a UTF-8 file")
         .option("--operation-id <uuid>", "optional stable UUID for explicit retry idempotency")
@@ -977,10 +1008,11 @@ export function registerMsgCommands(
             platformArg: string,
             chatArg: string,
             textParts: string[],
-            opts: MsgBaseOptions & { reply?: string; stdin?: boolean; file?: string; operationId?: string },
+            opts: MsgBaseOptions & { reply?: string; literalAtNames?: boolean; stdin?: boolean; file?: string; operationId?: string },
           ) => {
             const spec = resolveChatPlatform(platformArg);
             const text = await readTextBody(textParts, { stdin: opts.stdin, file: opts.file });
+            checkDiscordText(spec.id, text, opts.literalAtNames);
             const data = await withPlatformClient(spec, opts, async ({ client, tools }) => {
               // GroupMe DMs use groupme_send_composed_message when available.
               const baseSendDef = tools.get(spec.sendTool);
@@ -992,6 +1024,7 @@ export function registerMsgCommands(
               }
               const sendDef = tools.get(toolName);
               const args: Record<string, unknown> = { text };
+              if (opts.literalAtNames) args.literal_at_names = true;
               attachAccountArgs(args, acct, sendDef);
               attachChatIdArg(args, spec, acct, chat, sendDef);
               if (opts.reply) {
@@ -1080,6 +1113,7 @@ export function registerMsgCommands(
         .argument("<chat>", "chat name or ID")
         .argument("<message-id>", "message ID")
         .argument("[text...]", "replacement text (or pass --stdin / --file)")
+        .option("--literal-at-names", "Discord only: keep @names as plain text without mentioning users")
         .option("--stdin", "read replacement text from stdin")
         .option("--file <path>", "read replacement text from file")
         .option("--operation-id <uuid>", "explicit idempotency UUID (auto-generated if omitted)")
@@ -1094,16 +1128,18 @@ export function registerMsgCommands(
             chatArg: string,
             messageId: string,
             textParts: string[],
-            opts: MsgBaseOptions & { stdin?: boolean; file?: string; operationId?: string },
+            opts: MsgBaseOptions & { literalAtNames?: boolean; stdin?: boolean; file?: string; operationId?: string },
           ) => {
             const spec = resolveChatPlatform(platformArg);
             if (!spec.editTool) throw new Error(`${spec.id} does not support editing messages`);
             const text = await readTextBody(textParts, { stdin: opts.stdin, file: opts.file });
+            checkDiscordText(spec.id, text, opts.literalAtNames);
             const data = await withPlatformClient(spec, opts, async ({ client, tools }) => {
               const def = tools.get(spec.editTool!);
               const acct = await resolveAccountIfNeeded(client, spec, def, opts.account);
               const chat = await resolveTargetChat(client, spec, tools, acct, chatArg, { forWrite: true });
               const args: Record<string, unknown> = { message_id: messageId, text };
+              if (opts.literalAtNames) args.literal_at_names = true;
               attachAccountArgs(args, acct, def);
               attachChatIdArg(args, spec, acct, chat, def);
               attachOperationId(args, def, opts.operationId);

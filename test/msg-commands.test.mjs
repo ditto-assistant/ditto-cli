@@ -249,6 +249,7 @@ test("heyditto msg ls, read, send (--stdin, #channel resolution, auto operation_
                       account_id: { type: "string" },
                       channel_id: { type: "string" },
                       text: { type: "string" },
+                      literal_at_names: { type: "boolean" },
                       reply_to_message_id: { type: "string" },
                       operation_id: { type: "string" },
                     },
@@ -306,7 +307,7 @@ test("heyditto msg ls, read, send (--stdin, #channel resolution, auto operation_
                 content: [{
                   type: "text",
                   text: JSON.stringify({
-                    messages: [{ message_id: "m-1", sender_name: "Peyton", sent_at: "2026-12-08T00:00:00Z", text: "v19 looks great" }],
+                    messages: [{ message_id: "m-1", sender_name: "Alex", sender_id: "101", mentions: [{ id: "202", displayName: "Renamed" }], reactions: [{ custom_emoji_id: "discord:wave:303", count: 2, by_me: true }], sent_at: "2026-12-08T00:00:00Z", text: "v19 looks great" }],
                   }),
                 }],
               },
@@ -414,6 +415,9 @@ test("heyditto msg ls, read, send (--stdin, #channel resolution, auto operation_
     const read = await runCli(base, ["msg", "read", "discord", "#sn118-updates"], { env: { DITTO_CONFIG_DIR: cfg } });
     assert.equal(read.code, 0, read.stderr);
     assert.match(read.stdout, /v19 looks great/);
+    assert.match(read.stdout, /sender 101/);
+    assert.ok(read.stdout.includes("User mentions: Renamed (202)"));
+    assert.ok(read.stdout.includes("Reactions: discord:wave:303 ×2 (me)"));
 
     const body = "Update on v19 fixes:\n- Ready-slice-first\n";
     const send = await runCli(base, ["msg", "send", "discord", "#sn118-updates", "--reply", "m-1", "--stdin", "--json"], {
@@ -429,6 +433,19 @@ test("heyditto msg ls, read, send (--stdin, #channel resolution, auto operation_
     assert.equal(sendParsed.received.reply_to_message_id, "m-1");
     assert.equal(sendParsed.received.text, body);
     assert.match(sendParsed.received.operation_id, /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
+
+    const email = await runCli(base, ["msg", "send", "discord", "#sn118-updates", "support@here.com user_@example.com", "--json"], { env: { DITTO_CONFIG_DIR: cfg } });
+    assert.equal(email.code, 0, email.stderr);
+    assert.equal(JSON.parse(email.stdout).received.text, "support@here.com user_@example.com");
+    const broadcast = await runCli(base, ["msg", "send", "discord", "#sn118-updates", ".@here", "--literal-at-names"], { env: { DITTO_CONFIG_DIR: cfg } });
+    assert.notEqual(broadcast.code, 0);
+    assert.match(broadcast.stderr, /mass mentions/);
+    const ambiguous = await runCli(base, ["msg", "send", "discord", "#sn118-updates", "@Alex"], { env: { DITTO_CONFIG_DIR: cfg } });
+    assert.notEqual(ambiguous.code, 0);
+    assert.match(ambiguous.stderr, /plain text/);
+    const literal = await runCli(base, ["msg", "send", "discord", "#sn118-updates", "@Alex", "--literal-at-names", "--json"], { env: { DITTO_CONFIG_DIR: cfg } });
+    assert.equal(literal.code, 0, literal.stderr);
+    assert.equal(JSON.parse(literal.stdout).received.literal_at_names, true);
 
     // Write commands reject substring guesses fail-closed.
     const sendPartial = await runCli(base, ["msg", "send", "discord", "sn118", "oops"], { env: { DITTO_CONFIG_DIR: cfg } });
