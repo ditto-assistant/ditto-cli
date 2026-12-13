@@ -120,6 +120,22 @@ test("[review] updates is validated but stays out of the effective config and it
   await assert.rejects(loadDittoConfig(await repo({ ".ditto/config.toml": "version = 1\nreview = 'final_only'\n" })), (e) => e instanceof DittoConfigError && e.field === "review");
 });
 
+test("[pentest] is validated as a server table without altering the teleport digest", async () => {
+  const mise = { ".ditto/mise.toml": "[tools]\nnode = '22'\n" };
+  const plain = await loadDittoConfig(await repo({ ".ditto/config.toml": VALID, ...mise }));
+  const eff = await loadDittoConfig(await repo({
+    ".ditto/config.toml": VALID + `[pentest]\nenabled = true\nmode = "local_sandbox"\nscaffold_pr = true\nscaffold_dir = ".ditto/scaffolds"\nstubs = ["stripe", "postgres"]\nfault_modes = ["inputs", "authz_boundary"]\nmax_minutes = 20\nmax_runs = 50\n`,
+    ...mise,
+  }));
+  assert.equal(eff.config.pentest, undefined, "the backend reads [pentest]; this tool does not carry it");
+  assert.equal(digest(eff), digest(plain), "adding [pentest] must not change the teleport digest");
+
+  await assert.rejects(loadDittoConfig(await repo({ ".ditto/config.toml": "version = 1\n[pentest]\nmode = 'production'\n" })), (e) => e instanceof DittoConfigError && e.field === "pentest.mode");
+  await assert.rejects(loadDittoConfig(await repo({ ".ditto/config.toml": "version = 1\n[pentest]\nmax_minutes = 99\n" })), (e) => e instanceof DittoConfigError && e.field === "pentest.max_minutes");
+  await assert.rejects(loadDittoConfig(await repo({ ".ditto/config.toml": "version = 1\n[pentest]\nfault_modes = ['bogus']\n" })), (e) => e instanceof DittoConfigError && e.field === "pentest.fault_modes");
+  await assert.rejects(loadDittoConfig(await repo({ ".ditto/config.toml": "version = 1\n[pentest]\nunknown_key = true\n" })), /pentest\.unknown_key/);
+});
+
 test("layers merge recursively: workspace < repo < local < override", async () => {
   const ws = await repo({ ".ditto/config.toml": "version = 1\n[teleport]\nrequired_mirrors = ['ditto-primary']\n[tasks]\ntest = 'make test'\n" });
   const dir = await repo({
