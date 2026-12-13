@@ -61,6 +61,8 @@ export interface ReviewRepository {
   monthlyBudgetUsd: number | null;
   /** Fast mode: the review runs on GLM-5.3-FlashX (backend#3351). Absent from older backends. */
   fastMode?: boolean;
+  /** Token efficiency mode: fewer lenses, lower tool-round cap, final-only PR updates. Default true. */
+  efficientMode?: boolean;
   lastError?: string;
 }
 
@@ -76,7 +78,55 @@ interface SetOptions extends ScopeOptions {
   budgetCents?: string;
   enabled?: string;
   fast?: string;
+  efficient?: string;
   mode?: string;
+}
+
+interface GateOptions extends ScopeOptions {
+  repository?: string;
+  directory?: string;
+}
+
+export interface PRGateReport {
+  repository: string;
+  pr: number;
+  url?: string;
+  status: "READY" | "WAITING" | "BLOCKED";
+  headSha: string;
+  baseRef: string;
+  state: string;
+  draft: boolean;
+  mergeable: string;
+  autoMerge: boolean;
+  merge: { methods: string[]; deleteBranchOnMerge: boolean };
+  review: {
+    exactHeadApproved: boolean;
+    changesRequested: boolean;
+    inProgress: boolean;
+    latestState?: string;
+    latestCommit?: string;
+    runId?: string;
+    runStatus?: string;
+  };
+  checks: {
+    required: string[];
+    passed: number;
+    pending: string[];
+    failed: string[];
+    missing: string[];
+    allRuns: number;
+    nonTerminal: number;
+    failedAny: string[];
+  };
+  threads: { unresolved: number; total: number; complete: boolean };
+  branchRules: {
+    requiredApprovals: number;
+    requireCodeOwnerReview: boolean;
+    requireThreadResolution: boolean;
+    warning?: string;
+  };
+  blocking: string[];
+  waiting: string[];
 }
 
 /** Review modes (backend reviewRepositoryInput.mode): suggest only comments; autofix also pushes fix commits. */
@@ -711,6 +761,7 @@ export function reviewRepositoryInput(repo: ReviewRepository): Record<string, un
   return {
     ifRevision: repo.revision,
     ...(repo.skipRules !== undefined ? { skipRules: repo.skipRules } : {}),
+    ...(repo.efficientMode !== undefined ? { efficientMode: repo.efficientMode } : {}),
     fullName: repo.fullName,
     endpointId: repo.endpointId,
     enabled: repo.enabled,
@@ -757,6 +808,10 @@ export async function cmdReviewSet(fullName: string, options: SetOptions): Promi
   if (options.fast !== undefined) {
     if (options.fast !== "on" && options.fast !== "off") throw new Error("--fast must be on or off");
     changes.fastMode = options.fast === "on";
+  }
+  if (options.efficient !== undefined) {
+    if (options.efficient !== "on" && options.efficient !== "off") throw new Error("--efficient must be on or off");
+    changes.efficientMode = options.efficient === "on";
   }
   if (options.mode !== undefined) {
     const mode = options.mode.trim().toLowerCase();
@@ -806,7 +861,56 @@ export async function cmdReviewSet(fullName: string, options: SetOptions): Promi
       lines.push(`  fast mode   ${repo.fastMode ? "on" : "off"} → ${saved.fastMode ? "on" : "off"}${saved.fastMode ? " (GLM-5.3-FlashX: faster, about 2.5× the per-token cost)" : ""}`);
     }
   }
+  if ("efficientMode" in changes) {
+    if (saved.efficientMode === undefined) {
+      lines.push("  efficient   not saved: this Ditto backend does not support token efficiency mode yet");
+    } else {
+      lines.push(`  efficient   ${(repo.efficientMode ?? true) ? "on" : "off"} → ${saved.efficientMode ? "on" : "off"}${saved.efficientMode ? " (fewer lenses, lower round cap, final-only PR updates)" : " (all lenses, live progress comment updates)"}`);
+    }
+  }
   process.stdout.write(`${lines.join("\n")}\n`);
+}
+
+function formatPRGate(report: PRGateReport): string {
+  const short = (sha?: string) => (sha ? sha.slice(0, 7) : "");
+  const latest = report.review.latestState
+    ? `${report.review.latestState}${report.review.latestCommit ? `@${short(report.review.latestCommit)}` : ""}`
+    : "none";
+  const runInfo = report.review.runStatus
+    ? `  run=${report.review.runStatus}${report.review.runId ? `(${report.review.runId.slice(0, 8)})` : ""}`
+    : "";
+  const reqSummary = report.checks.required.length ? String(report.checks.required.length) : "none";
+  const lines = [
+    `STATUS: ${report.status}  head=${report.headSha}  base=${report.baseRef}  state=${report.state} draft=${report.draft} mergeable=${report.mergeable} autoMerge=${report.autoMerge}`,
+    `MERGE:  methods=${report.merge.methods.join(",") || "none"}  deleteBranchOnMerge=${report.merge.deleteBranchOnMerge}`,
+    `REVIEW: exactHeadApproved=${report.review.exactHeadApproved}  inProgress=${report.review.inProgress}  latest=${latest}${runInfo}`,
+    `CHECKS: required=${reqSummary}  passed=${report.checks.passed}  pending=[${report.checks.pending.join(",")}]  failed=[${report.checks.failed.join(",")}]  missing=[${report.checks.missing.join(",")}]  (allRuns=${report.checks.allRuns}, nonTerminal=${report.checks.nonTerminal}, failedAny=[${report.checks.failedAny.join(",")}])`,
+    `THREADS: unresolved=${report.threads.unresolved}/${report.threads.total} (complete=${report.threads.complete})`,
+  ];
+  if (report.branchRules.warning) lines.push(`RULES_WARNING: ${report.branchRules.warning}`);
+  for (const b of report.blocking) lines.push(`BLOCKING: ${b}`);
+  for (const w of report.waiting) lines.push(`WAITING: ${w}`);
+  return `${lines.join("\n")}\n`;
+}
+
+export async function cmdReviewGate(prArg: string, options: GateOptions): Promise<void> {
+  const pr = intFlag("<pr-number>", prArg, 1, 1_000_000_000);
+  let repo = options.repository?.trim();
+  if (!repo) {
+    const cwd = path.resolve(options.directory ?? ".");
+    repo = repositoryFromRemote((await reviewGit(cwd, ["remote", "get-url", "origin"])).toString("utf8"));
+  }
+  if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo)) {
+    throw new Error(`${repo} is not a repository; pass --repository owner/name`);
+  }
+  const company = await resolveScope(options);
+  const params = new URLSearchParams({ repository: repo, pr: String(pr) });
+  if (company) params.set("company", company.id);
+  const report = await apiFetch<PRGateReport>(`/api/v5/review/pr-gate?${params.toString()}`);
+  if (isJSON(options)) writeJSON(report);
+  else process.stdout.write(formatPRGate(report));
+  if (report.status === "WAITING") process.exitCode = 2;
+  else if (report.status !== "READY") process.exitCode = 1;
 }
 
 interface AddOptions extends ScopeOptions {
@@ -814,6 +918,7 @@ interface AddOptions extends ScopeOptions {
   maxMinutes?: string;
   budgetCents?: string;
   fast?: string;
+  efficient?: string;
   verdicts?: string;
   open?: boolean;
 }
@@ -849,6 +954,7 @@ export async function cmdReviewAdd(fullName: string, options: AddOptions): Promi
   const budgetCents =
     options.budgetCents === undefined ? ADD_DEFAULT_BUDGET_CENTS : intFlag("--budget-cents", options.budgetCents, 1, MAX_BUDGET_CENTS);
   const fast = onOff("--fast", options.fast);
+  const efficient = onOff("--efficient", options.efficient);
   const verdicts = onOff("--verdicts", options.verdicts) ?? ADD_DEFAULT_VERDICTS;
   const company = await resolveScope(options);
   const repos = await listReviewRepositories(company);
@@ -878,6 +984,7 @@ export async function cmdReviewAdd(fullName: string, options: AddOptions): Promi
     budgetCents,
     maxMinutes,
     ...(fast !== undefined ? { fastMode: fast } : {}),
+    ...(efficient !== undefined ? { efficientMode: efficient } : {}),
     reviewVerdicts: verdicts,
   };
   const put = () => apiFetch<ReviewRepository>(`/api/v5/review/repositories${scopeQuery(company)}`, { method: "PUT", body });
@@ -909,6 +1016,7 @@ export async function cmdReviewAdd(fullName: string, options: AddOptions): Promi
   ];
   if (saved.reviewVerdicts !== undefined) lines.push(`  verdicts    ${saved.reviewVerdicts ? "on (approve or request changes)" : "off (comments only)"}`);
   if (saved.fastMode !== undefined) lines.push(`  fast mode   ${saved.fastMode ? "on" : "off"}`);
+  if (saved.efficientMode !== undefined) lines.push(`  efficient   ${saved.efficientMode ? "on" : "off"}`);
   lines.push(`Change any setting: heyditto review set ${saved.fullName ?? name} --help`);
   process.stdout.write(`${lines.join("\n")}\n`);
 }
@@ -963,6 +1071,16 @@ export function registerReviewCommands(
   scoped(review.command("pulls").description("list open pull requests available to review")
     .argument("<repository>", "owner/name")).action(cmdReviewPulls);
   addExamples(
+    scoped(review.command("gate").description("check exact-head merge readiness for a PR (checks, rules, ditto-code approval, active run, threads) in one call")
+      .argument("<pr-number>", "pull request number")
+      .option("--repository <owner/name>", "GitHub repository (default: current checkout's origin remote)")
+      .option("--directory <directory>", "checkout directory for origin auto-detection (default: current directory)")),
+    `  heyditto review gate 303 --org omniaura
+  heyditto review gate 303 --repository acme/api --org acme --output json
+
+Exit status: 0 READY, 2 WAITING, 1 BLOCKED.`,
+  ).action(cmdReviewGate);
+  addExamples(
     watched(scoped(review.command("start").description("request a review of the current PR head (uses the repository's budget; re-reviews cost a new attempt)")
       .argument("<repository>", "owner/name").argument("<pr-number>", "open pull request number")
       .option("--watch", "follow the requested run until it finishes"))).action(cmdReviewStart),
@@ -1005,6 +1123,7 @@ export function registerReviewCommands(
       .option("--budget-cents <n>", `spend limit of one review, in cents (1-10000, default ${ADD_DEFAULT_BUDGET_CENTS})`)
       .option("--verdicts <on|off>", "approve or request changes after each review (default on)")
       .option("--fast <on|off>", "fast mode: review on GLM-5.3-FlashX (faster, about 2.5x the per-token cost)")
+      .option("--efficient <on|off>", "token efficiency mode: fewer lenses, lower round cap, final-only PR updates (default on)")
       .option("--open", "if the Ditto Code app cannot access the repository, open the GitHub page that grants it")
       .addOption(orgOption())
       .addOption(outputOption())
@@ -1024,6 +1143,7 @@ export function registerReviewCommands(
       .option("--skip-rules-file <file>", "replace PR skip rules from a JSON file (headBranches, baseBranches, titles, authors, labels, bots)")
       .option("--clear-skip-rules", "remove all PR skip rules")
       .option("--fast <on|off>", "fast mode: review on GLM-5.3-FlashX (faster, about 2.5x the per-token cost)")
+      .option("--efficient <on|off>", "token efficiency mode: fewer lenses, lower round cap, final-only PR updates (default on)")
       .addOption(new Option("--mode <mode>", "suggest: comment only; autofix: Ditto also pushes fix commits to the PR").choices([...REVIEW_MODES]))
       .addOption(orgOption())
       .addOption(outputOption())
