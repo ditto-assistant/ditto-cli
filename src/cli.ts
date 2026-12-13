@@ -299,6 +299,8 @@ async function getClient(): Promise<Client> {
     process.stderr.write(`error: ${err instanceof Error ? err.message : String(err)}\n`);
     process.exit(1);
   }
+  // "@heyditto/cli" is the identity Ditto routes on: CLI saves file into the
+  // dedicated Ditto CLI container (DITTO-3930). See test/client-identity.
   const client = new Client({ name: packageName, version: packageVersion });
   const transport = new StreamableHTTPClientTransport(new URL(mcpServerURL()), {
     requestInit: {
