@@ -1,7 +1,7 @@
 {
   "name": "@heyditto/cli",
   "version": "3.50.0",
-  "description": "Ditto Memory CLI — save, search, fetch, and traverse the Ditto memory graph from the shell.",
+  "description": "HeyDitto (Ditto AI Memory) CLI: save, search, and explore your HeyDitto memory graph from the command line.",
   "type": "module",
   "bin": {
     "heyditto": "dist/entry.js"
@@ -31,15 +31,19 @@
     "memory",
     "cli",
     "mcp",
-    "model-context-protocol"
+    "model-context-protocol",
+    "ditto-ai",
+    "ai-memory",
+    "bittensor",
+    "sn118"
   ],
   "license": "MIT",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/ditto-assistant/ditto-cli.git"
   },
-  "homepage": "https://github.com/ditto-assistant/ditto-cli",
-  "bugs": "https://github.com/ditto-assistant/ditto-app/issues/1212",
+  "homepage": "https://heyditto.ai",
+  "bugs": "https://github.com/ditto-assistant/ditto-cli/issues",
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.29.0",
     "@polkadot/keyring": "14.0.3",
