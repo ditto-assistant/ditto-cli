@@ -19,7 +19,7 @@ const { loadDittoConfig, DittoConfigError, DittoConfigNotFound, digest, summariz
  * added here first: Ditto Review reads it, and backend PR #2561 (the Go
  * package) is unmerged; carry it into that export when it lands.
  */
-const SCHEMA_SHA256 = "c79918609d6f1980376ce68c30e6fd77106f07a533f927e24f3a722e9345f5af";
+const SCHEMA_SHA256 = "ca0bece92394f593c5331f3145b3954cd3bd5db480aace591597ad9b334f5aca";
 
 async function repo(files) {
   const dir = await mkdtemp(path.join(os.tmpdir(), "dittoconfig-"));
@@ -72,7 +72,7 @@ test("vendored schema matches the pinned backend export", async () => {
   assert.equal(createHash("sha256").update(raw).digest("hex"), SCHEMA_SHA256, "src/dittoconfig/schema.json changed; regenerate from backend `go run ./cmd/dittoconfig-schema` and update SCHEMA_SHA256");
   const doc = JSON.parse(raw.toString("utf8"));
   assert.equal(doc.$id, "https://heyditto.ai/schemas/dittoconfig/v1.json");
-  for (const def of ["Endpoint", "Teleport", "Environment", "Service", "RepairPolicy", "Review"]) assert.ok(doc.$defs[def], `schema lacks ${def}`);
+  for (const def of ["Endpoint", "Teleport", "Environment", "Service", "RepairPolicy", "Review", "Pentest"]) assert.ok(doc.$defs[def], `schema lacks ${def}`);
 });
 
 test("loads a valid repository with endpoints, mise and sources", async () => {
