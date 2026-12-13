@@ -434,9 +434,9 @@ test("heyditto msg ls, read, send (--stdin, #channel resolution, auto operation_
     assert.equal(sendParsed.received.text, body);
     assert.match(sendParsed.received.operation_id, /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
 
-    const email = await runCli(base, ["msg", "send", "discord", "#sn118-updates", "support@here.com", "--json"], { env: { DITTO_CONFIG_DIR: cfg } });
+    const email = await runCli(base, ["msg", "send", "discord", "#sn118-updates", "support@here.com user_@example.com", "--json"], { env: { DITTO_CONFIG_DIR: cfg } });
     assert.equal(email.code, 0, email.stderr);
-    assert.equal(JSON.parse(email.stdout).received.text, "support@here.com");
+    assert.equal(JSON.parse(email.stdout).received.text, "support@here.com user_@example.com");
     const broadcast = await runCli(base, ["msg", "send", "discord", "#sn118-updates", ".@here", "--literal-at-names"], { env: { DITTO_CONFIG_DIR: cfg } });
     assert.notEqual(broadcast.code, 0);
     assert.match(broadcast.stderr, /mass mentions/);

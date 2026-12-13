@@ -789,7 +789,7 @@ function checkDiscordText(platform: ChatPlatformId, text: string, literal?: bool
     if (literal) throw new Error("--literal-at-names is for Discord only");
     return;
   }
-  const nonEmail = text.replace(/[\p{L}\p{N}]@[a-z0-9-]+(?:\.[a-z0-9-]+)+/giu, " ");
+  const nonEmail = text.replace(/[\p{L}\p{N}][_%+-]*@[a-z0-9-]+(?:\.[a-z0-9-]+)+/giu, " ");
   if (/<@[!&]?[0-9]+>|@(everyone|here)\b/i.test(nonEmail)) {
     throw new Error("Raw Discord pings and mass mentions are disabled.");
   }
