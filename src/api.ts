@@ -315,7 +315,40 @@ export async function listEndpoints(): Promise<InferenceEndpointsResponse> {
   };
 }
 
-const endpointsPath = "/api/v5/inference/endpoints";
+export const endpointsPath = "/api/v5/inference/endpoints";
+
+export type ToolApprovalMode = "off" | "warn" | "park";
+
+export const TOOL_APPROVAL_MODES: readonly ToolApprovalMode[] = ["off", "warn", "park"] as const;
+
+export interface PersonalMcpPolicy {
+  toolApprovalMode: ToolApprovalMode;
+  autoApproveTools: string[];
+  toolDeny: string[];
+  clientApprovals: boolean;
+  updatedAt?: string;
+}
+
+export interface UpdatePersonalMcpPolicyInput {
+  toolApprovalMode?: ToolApprovalMode;
+  autoApproveTools?: string[];
+  addAutoApproveTools?: string[];
+  removeAutoApproveTools?: string[];
+  toolDeny?: string[];
+  addToolDeny?: string[];
+  removeToolDeny?: string[];
+  clientApprovals?: boolean;
+}
+
+const personalMcpPolicyPath = "/api/v5/inference/personal-mcp/policy";
+
+export async function getPersonalMcpPolicy(): Promise<PersonalMcpPolicy> {
+  return apiFetch<PersonalMcpPolicy>(personalMcpPolicyPath);
+}
+
+export async function updatePersonalMcpPolicy(patch: UpdatePersonalMcpPolicyInput): Promise<PersonalMcpPolicy> {
+  return apiFetch<PersonalMcpPolicy>(personalMcpPolicyPath, { method: "PATCH", body: patch });
+}
 
 function endpointPath(id: string): string {
   return `${endpointsPath}/${encodeURIComponent(id)}`;

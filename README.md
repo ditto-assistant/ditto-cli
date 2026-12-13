@@ -375,6 +375,7 @@ heyditto code list | status <job-id> | events <job-id> | artifacts <job-id> | fi
 heyditto code settle <thread-id> | unsettle <thread-id> | prs <thread-id> [--refresh]
 heyditto tools [servers] [--endpoint <slug> | --personal] [--json]
 heyditto tools list [server] [--search <q>] [--endpoint <slug> | --personal] | describe <server> <tool> | call <server> <tool> [--arg k=v] [--download <path>] | read-resource <server> <uri> [--download <path>] | refresh [server] [--all]
+heyditto tools policy [show | set --approval-mode off|warn|park --add-auto-approve 'discord_*' --add-deny '...' --client-approvals] [--json]
 heyditto apps list|create|show|update|oidc|icon|origins|secret|consent|endpoints ...
 heyditto teleport [path] [--cloud | --cloud-local --host <id> --harness pi|claude-code|codex]
 heyditto teleport push|pull|list|status|verify|generations|targets|plan|archive|rm ...
@@ -385,12 +386,16 @@ heyditto feedback "<concise report>" --title "<title>" [--tool <name> --include-
 heyditto status | config | logout
 ```
 
-By default, `heyditto tools` (`servers`, `list`, `describe`, `call`, `read-resource`) resolves
-your signed-in **personal Ditto account's** connected apps, personal custom MCP servers, and
-personal chat connectors — independent of any active Router endpoint or repository `.ditto`
-profile. Pass `--endpoint <slug>` (or `--profile <name>` / `DITTO_PROFILE=<name>`) to attach
-to a specific Router endpoint's MCP catalog instead; pass `--personal` to force personal
-account mode even when `DITTO_PROFILE` is set.
+Inside a repository whose `.ditto/config.toml` sets `default_endpoint`, `heyditto tools`
+(`servers`, `list`, `describe`, `call`, `read-resource`) attaches to that Router endpoint
+automatically (matching `heyditto claude` and `heyditto codex`). Outside a configured
+repository, `heyditto tools` defaults to your signed-in **personal Ditto account's** connected
+apps, personal custom MCP servers, and personal chat connectors (ignoring any saved global
+default endpoint). Pass `--endpoint <slug>` (or `--profile <name>` / `DITTO_PROFILE=<name>`)
+to attach to a specific Router endpoint instead; pass `--personal` to force personal account
+mode even inside a `.ditto` repository or when `DITTO_PROFILE` is set. Use `heyditto tools policy`
+to view or update your personal account `/v1/mcp` approval settings (for example
+`heyditto tools policy set --add-auto-approve 'discord_*'`).
 
 ## Environment Variables
 

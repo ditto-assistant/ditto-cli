@@ -8,12 +8,18 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import type { Command, Option } from "commander";
 import {
   type InferenceEndpoint,
+  type PersonalMcpPolicy,
+  type ToolApprovalMode,
+  type UpdatePersonalMcpPolicyInput,
   NO_KEY_MESSAGE,
+  TOOL_APPROVAL_MODES,
   apiBase,
   createKey,
   findEndpoint,
+  getPersonalMcpPolicy,
   listEndpoints,
   revokeKey,
+  updatePersonalMcpPolicy,
 } from "./api.js";
 import {
   type McpCatalog,
@@ -44,14 +50,17 @@ export type ResolvedToolsTarget =
 /**
  * Resolves the target for `heyditto tools` (`servers`, `list`, `describe`,
  * `call`, `read-resource`):
- *   1. `--personal` (errors with `--endpoint` or `--profile`; overrides `DITTO_PROFILE`)
+ *   1. `--personal` (errors with `--endpoint` or `--profile`; overrides `DITTO_PROFILE`
+ *      and repository `.ditto/config.toml`)
  *   2. explicit `--endpoint <slug|name|id>`
  *   3. explicit `--profile <name>` or `DITTO_PROFILE=<name>`
- *   4. default: the signed-in user's personal Ditto account (not scoped to an
- *      active Router endpoint or repository `.ditto` profile)
+ *   4. repository `.ditto/config.toml` `default_endpoint` (matches `heyditto claude`
+ *      and `heyditto codex` inside configured repos)
+ *   5. default: the signed-in user's personal Ditto account (not scoped to a
+ *      global saved default endpoint)
  */
 export async function resolveToolsTarget(
-  options: { endpoint?: string; personal?: boolean } = {},
+  options: { endpoint?: string; personal?: boolean; cwd?: string } = {},
 ): Promise<ResolvedToolsTarget> {
   const explicitEndpoint = options.endpoint?.trim();
   if (options.endpoint !== undefined && !explicitEndpoint) {
@@ -69,19 +78,36 @@ export async function resolveToolsTarget(
   }
 
   const explicit = explicitEndpoint || (await explicitProfileEndpoint())?.endpoint;
-  if (!explicit) {
-    return { mode: "personal", baseUrl: `${apiBase()}/v1` };
+  if (explicit) {
+    const { endpoints, baseUrl } = await listEndpoints();
+    const endpoint = findEndpoint(endpoints, explicit);
+    if (!endpoint) {
+      const available = endpoints.map((e) => e.slug).join(", ");
+      throw new Error(
+        `No endpoint named "${explicit}"${available ? `. Available: ${available}` : " (no endpoints configured; create one with `heyditto endpoints create`)"}`,
+      );
+    }
+    return { mode: "endpoint", endpoint, baseUrl };
   }
 
-  const { endpoints, baseUrl } = await listEndpoints();
-  const endpoint = findEndpoint(endpoints, explicit);
-  if (!endpoint) {
-    const available = endpoints.map((e) => e.slug).join(", ");
-    throw new Error(
-      `No endpoint named "${explicit}"${available ? `. Available: ${available}` : " (no endpoints configured; create one with `heyditto endpoints create`)"}`,
-    );
+  // Static inference endpoint keys (ditto_inf_...) already identify their own
+  // endpoint on /v1/mcp and cannot call /api/v5/inference/endpoints.
+  const resolvedKey = await resolveApiKey().catch(() => ({ key: undefined }));
+  if (!resolvedKey.key?.startsWith("ditto_inf_")) {
+    const repoProfile = await repoDefaultProfile(options.cwd ?? process.cwd());
+    if (repoProfile) {
+      const { endpoints, baseUrl } = await listEndpoints();
+      const endpoint = await findProfileEndpoint(repoProfile, endpoints);
+      if (!endpoint) {
+        throw new Error(
+          `Repository .ditto profile "${repoProfile.name}" has no applied endpoint; run heyditto repo apply (or pass --personal)`,
+        );
+      }
+      return { mode: "endpoint", endpoint, baseUrl };
+    }
   }
-  return { mode: "endpoint", endpoint, baseUrl };
+
+  return { mode: "personal", baseUrl: `${apiBase()}/v1` };
 }
 
 /**
@@ -1838,6 +1864,137 @@ export async function cmdToolsReadResource(
 }
 
 // ---------------------------------------------------------------------------
+// Personal MCP policy commands (`heyditto tools policy`)
+// ---------------------------------------------------------------------------
+
+function parseRuleListFlags(values: string[] | undefined): string[] {
+  if (!values || values.length === 0) return [];
+  const out: string[] = [];
+  for (const raw of values) {
+    for (const part of raw.split(",")) {
+      const trimmed = part.trim();
+      if (trimmed) out.push(trimmed);
+    }
+  }
+  return out;
+}
+
+function formatPersonalPolicyText(policy: PersonalMcpPolicy): string {
+  const lines = [
+    `Scope:            personal account (/v1/mcp)`,
+    `Approval mode:    ${policy.toolApprovalMode}`,
+    `Client approvals: ${policy.clientApprovals ? "on" : "off"}`,
+    `Auto-approve:     ${policy.autoApproveTools.length > 0 ? policy.autoApproveTools.join(", ") : "(none)"}`,
+    `Deny rules:       ${policy.toolDeny.length > 0 ? policy.toolDeny.join(", ") : "(none)"}`,
+  ];
+  if (policy.updatedAt) {
+    lines.push(`Updated:          ${policy.updatedAt}`);
+  }
+  return `${lines.join("\n")}\n`;
+}
+
+async function cmdToolsPolicyShow(options: { json?: boolean; output?: string }): Promise<void> {
+  const { key } = await resolveApiKey().catch(() => ({ key: undefined }));
+  let policy: PersonalMcpPolicy;
+  try {
+    policy = await getPersonalMcpPolicy();
+  } catch (error) {
+    throw sanitizeError(error, key ?? "");
+  }
+  if (wantsJSON(options)) {
+    writeJSON(policy);
+    return;
+  }
+  process.stdout.write(formatPersonalPolicyText(policy));
+}
+
+async function cmdToolsPolicySet(options: {
+  approvalMode?: string;
+  autoApprove?: string[];
+  addAutoApprove?: string[];
+  removeAutoApprove?: string[];
+  clearAutoApprove?: boolean;
+  deny?: string[];
+  addDeny?: string[];
+  removeDeny?: string[];
+  clearDeny?: boolean;
+  clientApprovals?: boolean;
+  json?: boolean;
+  output?: string;
+}): Promise<void> {
+  const patch: UpdatePersonalMcpPolicyInput = {};
+
+  if (options.approvalMode !== undefined) {
+    const mode = options.approvalMode.trim().toLowerCase() as ToolApprovalMode;
+    if (!TOOL_APPROVAL_MODES.includes(mode)) {
+      throw new Error(`--approval-mode must be one of: ${TOOL_APPROVAL_MODES.join(", ")}`);
+    }
+    patch.toolApprovalMode = mode;
+  }
+
+  const replaceAuto = parseRuleListFlags(options.autoApprove);
+  const addAuto = parseRuleListFlags(options.addAutoApprove);
+  const removeAuto = parseRuleListFlags(options.removeAutoApprove);
+  const hasReplaceAuto = options.autoApprove !== undefined || options.clearAutoApprove === true;
+  if (options.autoApprove !== undefined && options.clearAutoApprove) {
+    throw new Error("cannot combine --auto-approve with --clear-auto-approve");
+  }
+  if (hasReplaceAuto && (addAuto.length > 0 || removeAuto.length > 0)) {
+    throw new Error("cannot combine --auto-approve/--clear-auto-approve with --add-auto-approve or --remove-auto-approve");
+  }
+  if (options.clearAutoApprove) {
+    patch.autoApproveTools = [];
+  } else if (options.autoApprove !== undefined) {
+    patch.autoApproveTools = replaceAuto;
+  } else {
+    if (addAuto.length > 0) patch.addAutoApproveTools = addAuto;
+    if (removeAuto.length > 0) patch.removeAutoApproveTools = removeAuto;
+  }
+
+  const replaceDeny = parseRuleListFlags(options.deny);
+  const addDeny = parseRuleListFlags(options.addDeny);
+  const removeDeny = parseRuleListFlags(options.removeDeny);
+  const hasReplaceDeny = options.deny !== undefined || options.clearDeny === true;
+  if (options.deny !== undefined && options.clearDeny) {
+    throw new Error("cannot combine --deny with --clear-deny");
+  }
+  if (hasReplaceDeny && (addDeny.length > 0 || removeDeny.length > 0)) {
+    throw new Error("cannot combine --deny/--clear-deny with --add-deny or --remove-deny");
+  }
+  if (options.clearDeny) {
+    patch.toolDeny = [];
+  } else if (options.deny !== undefined) {
+    patch.toolDeny = replaceDeny;
+  } else {
+    if (addDeny.length > 0) patch.addToolDeny = addDeny;
+    if (removeDeny.length > 0) patch.removeToolDeny = removeDeny;
+  }
+
+  if (options.clientApprovals !== undefined) {
+    patch.clientApprovals = options.clientApprovals;
+  }
+
+  if (Object.keys(patch).length === 0) {
+    throw new Error(
+      "specify at least one setting to update (e.g. --add-auto-approve 'discord_*', --approval-mode off|warn|park, or --client-approvals)",
+    );
+  }
+
+  const { key } = await resolveApiKey().catch(() => ({ key: undefined }));
+  let updated: PersonalMcpPolicy;
+  try {
+    updated = await updatePersonalMcpPolicy(patch);
+  } catch (error) {
+    throw sanitizeError(error, key ?? "");
+  }
+  if (wantsJSON(options)) {
+    writeJSON(updated);
+    return;
+  }
+  process.stdout.write(formatPersonalPolicyText(updated));
+}
+
+// ---------------------------------------------------------------------------
 // Registration
 // ---------------------------------------------------------------------------
 
@@ -1858,19 +2015,21 @@ export function registerToolsCommands(
     .addHelpText(
       "after",
       `
-By default, \`heyditto tools\` resolves connected apps, personal custom MCP
-servers, and personal chat connectors directly from your signed-in personal
-Ditto account (not scoped to a default Router endpoint or repo \`.ditto\`
-profile). Gated tools still follow Ditto's approval policy.
+Inside a repository whose \`.ditto/config.toml\` sets \`default_endpoint\`,
+\`heyditto tools\` attaches to that Router endpoint automatically (matching
+\`heyditto claude\` and \`heyditto codex\`). Outside a configured repository,
+\`heyditto tools\` defaults to your signed-in personal Ditto account (connected
+apps, personal custom MCP servers, and personal chat connectors).
 
-To attach to a specific Router endpoint's MCP catalog instead, pass
-\`--endpoint <slug>\` (or \`--profile <name>\` / \`DITTO_PROFILE=<name>\`).
-Endpoint mode mints a one-hour ephemeral key, never prints it, and revokes it
-on exit. Pass \`--personal\` to use your personal account even when
+Configure your personal account's approval rules (such as auto-approving
+Discord tools) with \`heyditto tools policy\`. Endpoint mode mints a one-hour
+ephemeral key, never prints it, and revokes it on exit. Pass \`--personal\` to
+use your personal account even when inside a \`.ditto\` repository or when
 \`DITTO_PROFILE\` is set.
 
 Precedence: \`--personal\` (errors with \`--endpoint\` or \`--profile\`) >
-\`--endpoint\` > \`--profile\` / \`DITTO_PROFILE\` > personal account (default).
+\`--endpoint\` > \`--profile\` / \`DITTO_PROFILE\` > repo \`.ditto/config.toml\`
+\`default_endpoint\` > personal account (default).
 
 Server names accept both canonical names (\`ditto-googledrive\`) and short
 aliases (\`googledrive\`, \`google-drive\`, \`gmail\`, \`ditto\`).`,
@@ -2030,5 +2189,48 @@ aliases (\`googledrive\`, \`google-drive\`, \`gmail\`, \`ditto\`).`,
     `  heyditto tools refresh linear
   heyditto tools refresh Linear --org acme
   heyditto tools refresh --all --json`,
+  );
+
+  const policyCmd = tools
+    .command("policy")
+    .description("view or update your personal account MCP approval policy (/v1/mcp)")
+    .showHelpAfterError();
+
+  const policyShowCmd = policyCmd
+    .command("show", { isDefault: true })
+    .description("show your current personal account MCP approval policy")
+    .option("--json", "print machine-readable JSON output")
+    .addOption(outputOption())
+    .action(cmdToolsPolicyShow);
+  addExamples(
+    policyShowCmd,
+    `  heyditto tools policy
+  heyditto tools policy --json`,
+  );
+
+  const policySetCmd = policyCmd
+    .command("set")
+    .description("update your personal account MCP approval mode, auto-approve rules, or deny rules")
+    .option("--approval-mode <mode>", `approval mode for gated tools (${TOOL_APPROVAL_MODES.join(" | ")})`)
+    .option("--auto-approve <rules>", "replace auto-approve tool list (repeatable or comma-separated; e.g. discord_*)", collectOption)
+    .option("--add-auto-approve <rules>", "add tool names or prefix wildcards to auto-approve (e.g. discord_*)", collectOption)
+    .option("--remove-auto-approve <rules>", "remove entries from auto-approve", collectOption)
+    .option("--clear-auto-approve", "clear all auto-approve rules")
+    .option("--deny <rules>", "replace deny rule list (repeatable or comma-separated)", collectOption)
+    .option("--add-deny <rules>", "add deny rules (e.g. discord_delete_*)", collectOption)
+    .option("--remove-deny <rules>", "remove deny rules", collectOption)
+    .option("--clear-deny", "clear all deny rules")
+    .option("--client-approvals", "let the client handle approval prompts on personal /v1/mcp")
+    .option("--no-client-approvals", "keep Ditto's server-side approval gate on personal /v1/mcp")
+    .option("--json", "print machine-readable JSON output")
+    .addOption(outputOption())
+    .action(cmdToolsPolicySet);
+  addExamples(
+    policySetCmd,
+    `  heyditto tools policy set --add-auto-approve 'discord_*'
+  heyditto tools policy set --add-auto-approve discord_send_message,discord_reply_message
+  heyditto tools policy set --add-deny 'discord_delete_*'
+  heyditto tools policy set --approval-mode off
+  heyditto tools policy set --client-approvals`,
   );
 }
