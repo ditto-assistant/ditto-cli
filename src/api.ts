@@ -56,19 +56,21 @@ async function requireKey(): Promise<string> {
 
 export async function apiFetch<T>(
   path: string,
-  init: { method?: string; body?: unknown; auth?: boolean; signal?: AbortSignal } = {},
+  init: { method?: string; body?: unknown; form?: FormData; auth?: boolean; signal?: AbortSignal } = {},
 ): Promise<T> {
   const headers: Record<string, string> = {
     Accept: "application/json",
     "User-Agent": userAgent(),
     ...clientHeaders(),
   };
+  if (init.body !== undefined && init.form !== undefined) throw new Error("apiFetch: pass body or form, not both");
   if (init.body !== undefined) headers["Content-Type"] = "application/json";
   if (init.auth !== false) headers.Authorization = `Bearer ${await requireKey()}`;
   const response = await fetch(`${apiBase()}${path}`, {
     method: init.method ?? "GET",
     headers,
-    body: init.body === undefined ? undefined : JSON.stringify(init.body),
+    // A FormData body sets its own multipart boundary header.
+    body: init.form ?? (init.body === undefined ? undefined : JSON.stringify(init.body)),
     signal: init.signal,
   });
   noteUpgradeNotice(response);

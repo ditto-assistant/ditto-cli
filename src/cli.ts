@@ -49,6 +49,7 @@ import { registerWorkflowCommands } from "./workflow-commands.js";
 import { deviceLogin } from "./device-login.js";
 import { registerKeyCommands } from "./provider-keys.js";
 import { registerFileCommands } from "./file-commands.js";
+import { registerPartnerCommands } from "./partner-commands.js";
 import { registerConversationCommands } from "./conversation-commands.js";
 import { registerSelfUpdateCommands } from "./self-update.js";
 import { registerRelayCommands } from "./relay/commands.js";
@@ -1530,6 +1531,7 @@ your own workspace or an app workspace.`,
   registerHostCommands(program, addExamples);
   registerConversationCommands(program, addExamples);
   registerFileCommands(program, addExamples, withMcp);
+  registerPartnerCommands(program, addExamples, withMcp);
   registerHarnessCommands(program, addExamples);
   registerRelayCommands(program);
   registerT3Commands(program);
