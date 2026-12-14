@@ -13,7 +13,7 @@ import { openAsBlob } from "node:fs";
 import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import type { Command } from "commander";
-import { apiBase, apiFetch } from "./api.js";
+import { ApiError, apiBase, apiFetch } from "./api.js";
 import { printTable } from "./commands.js";
 import type { WithMcp } from "./dittoconfig/commands.js";
 import type { McpCall } from "./dittoconfig/workflows.js";
@@ -72,6 +72,59 @@ export function titleFromFilename(file: string): string {
 }
 
 interface Artifact { id: string; title?: string }
+export interface UploadsConfig { uploadBaseUrl: string; maxAudioUploadBytes: number; maxAttachmentBytes: number }
+
+/** Cloudflare's proxied hosts refuse request bodies above 100 MB. */
+export const PROXIED_BODY_LIMIT = 100 * 1000 * 1000;
+
+/**
+ * Where large uploads go. The API advertises a DNS-only origin in production
+ * (past Cloudflare's 100 MB body cap); an API that predates the route answers
+ * 404 and uploads stay on the API host with the CLI's own limits.
+ */
+/** The API advertised an origin the key must not be sent to. */
+export class UnsafeUploadOriginError extends Error {
+  constructor(origin: string) {
+    super(`the API advertised an upload origin that is not https: ${terminalSafe(origin)}`);
+    this.name = "UnsafeUploadOriginError";
+  }
+}
+
+/** The bearer key may travel only over https, or plain http to this machine. */
+export function safeUploadOrigin(raw: string): boolean {
+  try {
+    const u = new URL(raw);
+    if (u.protocol === "https:") return true;
+    return u.protocol === "http:" && isLoopback(u.hostname);
+  } catch {
+    return false;
+  }
+}
+
+function isLoopback(host: string): boolean {
+  return host === "localhost" || host === "127.0.0.1" || host === "[::1]" || host === "::1";
+}
+
+/**
+ * Whether audio sent to uploadBaseUrl still crosses the API's own proxy: the
+ * advertised origin is the API host itself (an API without a separate upload
+ * origin, or a proxied custom host). Loopback is never proxied.
+ */
+export function sharesProxiedApiOrigin(uploadBaseUrl: string, api: string): boolean {
+  const up = new URL(uploadBaseUrl);
+  return up.origin === new URL(api).origin && !isLoopback(up.hostname);
+}
+
+export async function uploadsConfig(): Promise<UploadsConfig> {
+  try {
+    const cfg = await apiFetch<UploadsConfig>("/api/v5/uploads/config");
+    if (cfg?.uploadBaseUrl && safeUploadOrigin(cfg.uploadBaseUrl)) return cfg;
+    if (cfg?.uploadBaseUrl) throw new UnsafeUploadOriginError(cfg.uploadBaseUrl);
+  } catch (err) {
+    if ((err as { status?: number }).status !== 404) throw err;
+  }
+  return { uploadBaseUrl: apiBase(), maxAudioUploadBytes: MAX_AUDIO_BYTES, maxAttachmentBytes: MAX_DOC_BYTES };
+}
 interface IngestJob { id: string; status: string; title?: string; artifactId?: string; mediaType?: string; chunksSaved?: number; errorCode?: string }
 interface UploadResult { artifact: Artifact; ingestJob?: IngestJob; ingestError?: string }
 interface StatusResult { appId: string; kgId: string; counts: Record<string, number>; jobs: IngestJob[] }
@@ -83,14 +136,14 @@ async function spaceKG(call: McpCall, space: string): Promise<{ appId: string; k
   return { appId: s.appId, kgId: s.kgId };
 }
 
-async function uploadAudio(kgId: string, file: string, contentType: string, title: string, prefix: string, ingest: boolean): Promise<UploadResult> {
+async function uploadAudio(base: string, kgId: string, file: string, contentType: string, title: string, prefix: string, ingest: boolean): Promise<UploadResult> {
   const form = new FormData();
   form.set("title", title);
   form.set("path", `${prefix}${path.basename(file)}`);
   if (ingest) form.set("ingestToGraph", "true");
   // openAsBlob streams from disk; a 200 MiB lesson is never held in memory.
   form.set("file", await openAsBlob(file, { type: contentType }), path.basename(file));
-  return apiFetch<UploadResult>(`/api/v5/agents/main/artifacts/upload?kg=${encodeURIComponent(kgId)}`, { method: "POST", form });
+  return apiFetch<UploadResult>(`/api/v5/agents/main/artifacts/upload?kg=${encodeURIComponent(kgId)}`, { method: "POST", form, base });
 }
 
 async function uploadDocument(kgId: string, file: string, contentType: string, title: string, prefix: string): Promise<Artifact> {
@@ -155,12 +208,26 @@ export function registerPartnerCommands(
     .action(async (files: string[], o: UploadOptions) => {
       const plan: { file: string; kind: UploadKind; contentType: string; size: number }[] = [];
       const seen = new Set<string>();
+      // A dry run reads the same config, so it reports the limits a real run
+      // uses; if the API cannot be reached it still plans with the CLI's own.
+      const cfg = o.dryRun
+        ? await uploadsConfig().catch((err: unknown) => {
+            // Only an unreachable API falls back. A server answer (401, 5xx)
+            // or an unsafe advertised origin would fail a real upload too.
+            if (err instanceof ApiError || err instanceof UnsafeUploadOriginError) throw err;
+            return { uploadBaseUrl: apiBase(), maxAudioUploadBytes: MAX_AUDIO_BYTES, maxAttachmentBytes: MAX_DOC_BYTES };
+          })
+        : await uploadsConfig();
+      const proxied = sharesProxiedApiOrigin(cfg.uploadBaseUrl, apiBase());
       for (const f of files) {
         const kind = uploadKind(f);
         if (!kind) throw new Error(`${f}: unsupported file type (audio: ${Object.keys(AUDIO_TYPES).join(" ")}; documents: ${Object.keys(DOC_TYPES).join(" ")})`);
         const { size } = await stat(f);
-        const limit = kind.kind === "audio" ? MAX_AUDIO_BYTES : MAX_DOC_BYTES;
-        if (size === 0 || size > limit) throw new Error(`${f}: ${size} bytes; must be 1 byte to ${limit / 1024 / 1024} MiB`);
+        let limit = kind.kind === "audio" ? cfg.maxAudioUploadBytes : Math.min(cfg.maxAttachmentBytes, MAX_DOC_BYTES);
+        // Through Cloudflare a body above 100 MB is refused at the edge; say so
+        // before sending instead of failing after the upload.
+        if (kind.kind === "audio" && proxied) limit = Math.min(limit, PROXIED_BODY_LIMIT);
+        if (size === 0 || size > limit) throw new Error(`${f}: ${size} bytes; must be 1 byte to ${Math.floor(limit / 1024 / 1024)} MiB${proxied && kind.kind === "audio" ? " (this API host is behind a 100 MB proxy limit)" : ""}`);
         const key = path.basename(f).toLowerCase();
         if (seen.has(key)) throw new Error(`${f}: duplicate file name; each lesson is uploaded once`);
         seen.add(key);
@@ -177,7 +244,7 @@ export function registerPartnerCommands(
           const title = titleFromFilename(p.file);
           try {
             if (p.kind === "audio") {
-              const r = await uploadAudio(kgId, p.file, p.contentType, title, o.prefix, o.ingest);
+              const r = await uploadAudio(cfg.uploadBaseUrl, kgId, p.file, p.contentType, title, o.prefix, o.ingest);
               rows.push({ file: p.file, kind: p.kind, artifactId: r.artifact.id, jobId: r.ingestJob?.id, status: r.ingestJob?.status ?? (o.ingest ? "ingest-failed" : "uploaded"), error: r.ingestError });
             } else {
               const a = await uploadDocument(kgId, p.file, p.contentType, title, o.prefix);
@@ -204,7 +271,12 @@ export function registerPartnerCommands(
       });
       emit(results, o, () => {
         const failed = results.filter(r => r.status === "failed" || r.status === "ingest-failed");
-        process.stdout.write(`${results.length - failed.length}/${results.length} uploaded to ${apiBase()}\n`);
+        const hasAudio = results.some(r => r.kind === "audio");
+        const hasDocs = results.some(r => r.kind === "document");
+        // Server-supplied: print only the parsed origin, terminal-safe.
+        const origin = terminalSafe(new URL(cfg.uploadBaseUrl).origin);
+        const where = hasAudio && cfg.uploadBaseUrl !== apiBase() ? `audio to ${origin}${hasDocs ? `, documents to ${apiBase()}` : ""}` : apiBase();
+        process.stdout.write(`${results.length - failed.length}/${results.length} uploaded (${where})\n`);
         for (const r of failed) {
           const retry = r.artifactId ? ` (uploaded as ${r.artifactId}; retry: heyditto partner ingest add --space ${o.space} --artifact ${r.artifactId}${r.kind === "document" ? " --document" : ""})` : "";
           process.stdout.write(`  ${r.status}: ${terminalSafe(r.file)}: ${terminalSafe(r.error ?? "")}${retry}\n`);

@@ -14,11 +14,27 @@ test("partner commands drive the partner_* MCP tools and upload lessons as multi
   t.after(() => rm(dir, { recursive: true, force: true }));
   const calls = [];
   const uploads = [];
+  let uploadOrigin = ""; // empty: the API answers 404 for /uploads/config (older backend)
+  const directUploads = [];
+  const direct = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    directUploads.push({ url: req.url, auth: req.headers.authorization, body: Buffer.concat(chunks).toString("latin1") });
+    res.setHeader("content-type", "application/json");
+    res.writeHead(201).end(JSON.stringify({ artifact: { id: "direct-" + directUploads.length }, ingestJob: { id: "dj", status: "queued" } }));
+  });
+  await new Promise(resolve => direct.listen(0, "127.0.0.1", resolve));
+  t.after(() => direct.close());
+  const directBase = `http://127.0.0.1:${direct.address().port}`;
   const server = createServer(async (req, res) => {
     res.setHeader("content-type", "application/json");
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
     const raw = Buffer.concat(chunks);
+    if (req.url === "/api/v5/uploads/config") {
+      if (!uploadOrigin) return res.writeHead(404).end(JSON.stringify({ message: "not found" }));
+      return res.end(JSON.stringify({ uploadBaseUrl: uploadOrigin, maxAudioUploadBytes: 200 * 1024 * 1024, maxAttachmentBytes: 25 * 1024 * 1024 }));
+    }
     if (req.url.startsWith("/api/v5/agents/main/artifacts")) {
       uploads.push({ url: req.url, auth: req.headers.authorization, type: req.headers["content-type"], body: raw.toString("latin1") });
       if (req.url.includes("/upload")) return res.writeHead(201).end(JSON.stringify({ artifact: { id: "aud-" + uploads.length }, ingestJob: { id: "job-" + uploads.length, status: "queued" } }));
@@ -112,6 +128,45 @@ test("partner commands drive the partner_* MCP tools and upload lessons as multi
   assert.equal((await run(["upload", "--space", "a1", join(dir, "notes.docx")])).code, 1, "unsupported type");
   assert.equal(uploads.length, before);
 
+  // A backend that advertises a DNS-only upload origin gets the audio there,
+  // with the same key; documents and tool calls stay on the API host.
+  uploadOrigin = directBase;
+  const viaDirect = await run(["upload", "--space", "a1", lesson1, "--output", "json"]);
+  assert.equal(viaDirect.code, 0, viaDirect.err);
+  assert.equal(directUploads.length, 1);
+  assert.equal(directUploads[0].url, "/api/v5/agents/main/artifacts/upload?kg=app_a1_u1");
+  assert.equal(directUploads[0].auth, "Bearer ditto_mcp_test");
+  assert.match(directUploads[0].body, /name="ingestToGraph"\r\n\r\ntrue/);
+  assert.equal(JSON.parse(viaDirect.out)[0].artifactId, "direct-1");
+  // A plain-http origin off this machine would carry the key in the clear:
+  // refused before anything is sent.
+  uploadOrigin = "http://198.51.100.7:9";
+  const directBefore = directUploads.length;
+  const insecure = await run(["upload", "--space", "a1", lesson1]);
+  assert.equal(insecure.code, 1);
+  assert.match(insecure.err, /not https/);
+  assert.equal(directUploads.length, directBefore);
+  // A dry run reports the same refusal instead of planning with local limits.
+  const insecureDry = await run(["upload", "--space", "a1", "--dry-run", lesson1]);
+  assert.equal(insecureDry.code, 1);
+  assert.match(insecureDry.err, /not https/);
+  uploadOrigin = "";
+
+  // A dry run never needs the API: unreachable config still plans locally.
+  const offline = await new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [cli, "partner", "upload", "--space", "a1", "--dry-run", lesson1], { env: {
+      ...process.env, DITTO_API_KEY: "ditto_mcp_test", DITTO_API_BASE: "http://127.0.0.1:9", DITTO_CONFIG_DIR: dir,
+      DITTO_CLI_AUTO_UPDATE: "0", DITTO_PROFILE: "",
+    } });
+    let out = "", err = "";
+    child.stdout.setEncoding("utf8").on("data", c => out += c);
+    child.stderr.setEncoding("utf8").on("data", c => err += c);
+    child.on("error", reject);
+    child.on("close", code => resolve({ code, out, err }));
+  });
+  assert.equal(offline.code, 0, offline.err);
+  assert.match(offline.out, /Lesson 1 Intro/);
+
   const showcase = join(dir, "showcase.json");
   await writeFile(showcase, JSON.stringify({ headline: "Your vault", highlights: [{ title: "Private" }] }));
   const ho = await run(["handoff", "create", "--org", "@acme", "--email", "owner@example.com", "--showcase-file", showcase]);
@@ -124,4 +179,20 @@ test("partner commands drive the partner_* MCP tools and upload lessons as multi
   assert.equal(uploads.at(-1).url, "/api/v5/company-invite-links/tok123");
   assert.equal(uploads.at(-1).auth, undefined, "inspect must be unauthenticated");
   assert.match(inspect.out, /audio lessons 2/);
+});
+
+test("upload origins: https or loopback only, and same-origin non-loopback hosts count as proxied", async () => {
+  const { safeUploadOrigin, sharesProxiedApiOrigin } = await import(new URL("../dist/partner-commands.js", import.meta.url));
+  assert.equal(safeUploadOrigin("https://upload.dittousercontent.com"), true);
+  assert.equal(safeUploadOrigin("http://127.0.0.1:3400"), true);
+  assert.equal(safeUploadOrigin("http://localhost:3400"), true);
+  assert.equal(safeUploadOrigin("http://upload.example.com"), false);
+  assert.equal(safeUploadOrigin("ftp://x"), false);
+  assert.equal(safeUploadOrigin("not a url"), false);
+  // The advertised origin is the API host itself: still behind its proxy,
+  // whatever the host name (custom proxied hosts included).
+  assert.equal(sharesProxiedApiOrigin("https://api.heyditto.ai", "https://api.heyditto.ai"), true);
+  assert.equal(sharesProxiedApiOrigin("https://api.custom.example", "https://api.custom.example/"), true);
+  assert.equal(sharesProxiedApiOrigin("https://upload.dittousercontent.com", "https://api.heyditto.ai"), false);
+  assert.equal(sharesProxiedApiOrigin("http://127.0.0.1:3400", "http://127.0.0.1:3400"), false);
 });
