@@ -82,10 +82,36 @@ export const PROXIED_BODY_LIMIT = 100 * 1000 * 1000;
  * (past Cloudflare's 100 MB body cap); an API that predates the route answers
  * 404 and uploads stay on the API host with the CLI's own limits.
  */
+/** The bearer key may travel only over https, or plain http to this machine. */
+export function safeUploadOrigin(raw: string): boolean {
+  try {
+    const u = new URL(raw);
+    if (u.protocol === "https:") return true;
+    return u.protocol === "http:" && isLoopback(u.hostname);
+  } catch {
+    return false;
+  }
+}
+
+function isLoopback(host: string): boolean {
+  return host === "localhost" || host === "127.0.0.1" || host === "[::1]" || host === "::1";
+}
+
+/**
+ * Whether audio sent to uploadBaseUrl still crosses the API's own proxy: the
+ * advertised origin is the API host itself (an API without a separate upload
+ * origin, or a proxied custom host). Loopback is never proxied.
+ */
+export function sharesProxiedApiOrigin(uploadBaseUrl: string, api: string): boolean {
+  const up = new URL(uploadBaseUrl);
+  return up.origin === new URL(api).origin && !isLoopback(up.hostname);
+}
+
 export async function uploadsConfig(): Promise<UploadsConfig> {
   try {
     const cfg = await apiFetch<UploadsConfig>("/api/v5/uploads/config");
-    if (cfg?.uploadBaseUrl && /^https?:\/\//.test(cfg.uploadBaseUrl)) return cfg;
+    if (cfg?.uploadBaseUrl && safeUploadOrigin(cfg.uploadBaseUrl)) return cfg;
+    if (cfg?.uploadBaseUrl) throw new Error(`the API advertised an upload origin that is not https: ${terminalSafe(cfg.uploadBaseUrl)}`);
   } catch (err) {
     if ((err as { status?: number }).status !== 404) throw err;
   }
@@ -174,8 +200,9 @@ export function registerPartnerCommands(
     .action(async (files: string[], o: UploadOptions) => {
       const plan: { file: string; kind: UploadKind; contentType: string; size: number }[] = [];
       const seen = new Set<string>();
-      const cfg = o.dryRun ? { uploadBaseUrl: apiBase(), maxAudioUploadBytes: MAX_AUDIO_BYTES, maxAttachmentBytes: MAX_DOC_BYTES } : await uploadsConfig();
-      const proxied = new URL(cfg.uploadBaseUrl).origin === new URL(apiBase()).origin && /\.heyditto\.ai$/.test(new URL(apiBase()).hostname);
+      // A dry run reads the same config, so it reports the limits a real run uses.
+      const cfg = await uploadsConfig();
+      const proxied = sharesProxiedApiOrigin(cfg.uploadBaseUrl, apiBase());
       for (const f of files) {
         const kind = uploadKind(f);
         if (!kind) throw new Error(`${f}: unsupported file type (audio: ${Object.keys(AUDIO_TYPES).join(" ")}; documents: ${Object.keys(DOC_TYPES).join(" ")})`);
@@ -228,7 +255,10 @@ export function registerPartnerCommands(
       });
       emit(results, o, () => {
         const failed = results.filter(r => r.status === "failed" || r.status === "ingest-failed");
-        process.stdout.write(`${results.length - failed.length}/${results.length} uploaded to ${apiBase()}\n`);
+        const hasAudio = results.some(r => r.kind === "audio");
+        const hasDocs = results.some(r => r.kind === "document");
+        const where = hasAudio && cfg.uploadBaseUrl !== apiBase() ? `audio to ${cfg.uploadBaseUrl}${hasDocs ? `, documents to ${apiBase()}` : ""}` : apiBase();
+        process.stdout.write(`${results.length - failed.length}/${results.length} uploaded (${where})\n`);
         for (const r of failed) {
           const retry = r.artifactId ? ` (uploaded as ${r.artifactId}; retry: heyditto partner ingest add --space ${o.space} --artifact ${r.artifactId}${r.kind === "document" ? " --document" : ""})` : "";
           process.stdout.write(`  ${r.status}: ${terminalSafe(r.file)}: ${terminalSafe(r.error ?? "")}${retry}\n`);

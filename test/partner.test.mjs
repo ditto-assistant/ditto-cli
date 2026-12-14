@@ -138,6 +138,14 @@ test("partner commands drive the partner_* MCP tools and upload lessons as multi
   assert.equal(directUploads[0].auth, "Bearer ditto_mcp_test");
   assert.match(directUploads[0].body, /name="ingestToGraph"\r\n\r\ntrue/);
   assert.equal(JSON.parse(viaDirect.out)[0].artifactId, "direct-1");
+  // A plain-http origin off this machine would carry the key in the clear:
+  // refused before anything is sent.
+  uploadOrigin = "http://198.51.100.7:9";
+  const directBefore = directUploads.length;
+  const insecure = await run(["upload", "--space", "a1", lesson1]);
+  assert.equal(insecure.code, 1);
+  assert.match(insecure.err, /not https/);
+  assert.equal(directUploads.length, directBefore);
   uploadOrigin = "";
 
   const showcase = join(dir, "showcase.json");
@@ -152,4 +160,20 @@ test("partner commands drive the partner_* MCP tools and upload lessons as multi
   assert.equal(uploads.at(-1).url, "/api/v5/company-invite-links/tok123");
   assert.equal(uploads.at(-1).auth, undefined, "inspect must be unauthenticated");
   assert.match(inspect.out, /audio lessons 2/);
+});
+
+test("upload origins: https or loopback only, and same-origin non-loopback hosts count as proxied", async () => {
+  const { safeUploadOrigin, sharesProxiedApiOrigin } = await import(new URL("../dist/partner-commands.js", import.meta.url));
+  assert.equal(safeUploadOrigin("https://upload.dittousercontent.com"), true);
+  assert.equal(safeUploadOrigin("http://127.0.0.1:3400"), true);
+  assert.equal(safeUploadOrigin("http://localhost:3400"), true);
+  assert.equal(safeUploadOrigin("http://upload.example.com"), false);
+  assert.equal(safeUploadOrigin("ftp://x"), false);
+  assert.equal(safeUploadOrigin("not a url"), false);
+  // The advertised origin is the API host itself: still behind its proxy,
+  // whatever the host name (custom proxied hosts included).
+  assert.equal(sharesProxiedApiOrigin("https://api.heyditto.ai", "https://api.heyditto.ai"), true);
+  assert.equal(sharesProxiedApiOrigin("https://api.custom.example", "https://api.custom.example/"), true);
+  assert.equal(sharesProxiedApiOrigin("https://upload.dittousercontent.com", "https://api.heyditto.ai"), false);
+  assert.equal(sharesProxiedApiOrigin("http://127.0.0.1:3400", "http://127.0.0.1:3400"), false);
 });
