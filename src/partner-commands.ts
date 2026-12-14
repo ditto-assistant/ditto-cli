@@ -13,7 +13,7 @@ import { openAsBlob } from "node:fs";
 import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import type { Command } from "commander";
-import { apiBase, apiFetch } from "./api.js";
+import { ApiError, apiBase, apiFetch } from "./api.js";
 import { printTable } from "./commands.js";
 import type { WithMcp } from "./dittoconfig/commands.js";
 import type { McpCall } from "./dittoconfig/workflows.js";
@@ -82,6 +82,14 @@ export const PROXIED_BODY_LIMIT = 100 * 1000 * 1000;
  * (past Cloudflare's 100 MB body cap); an API that predates the route answers
  * 404 and uploads stay on the API host with the CLI's own limits.
  */
+/** The API advertised an origin the key must not be sent to. */
+export class UnsafeUploadOriginError extends Error {
+  constructor(origin: string) {
+    super(`the API advertised an upload origin that is not https: ${terminalSafe(origin)}`);
+    this.name = "UnsafeUploadOriginError";
+  }
+}
+
 /** The bearer key may travel only over https, or plain http to this machine. */
 export function safeUploadOrigin(raw: string): boolean {
   try {
@@ -111,7 +119,7 @@ export async function uploadsConfig(): Promise<UploadsConfig> {
   try {
     const cfg = await apiFetch<UploadsConfig>("/api/v5/uploads/config");
     if (cfg?.uploadBaseUrl && safeUploadOrigin(cfg.uploadBaseUrl)) return cfg;
-    if (cfg?.uploadBaseUrl) throw new Error(`the API advertised an upload origin that is not https: ${terminalSafe(cfg.uploadBaseUrl)}`);
+    if (cfg?.uploadBaseUrl) throw new UnsafeUploadOriginError(cfg.uploadBaseUrl);
   } catch (err) {
     if ((err as { status?: number }).status !== 404) throw err;
   }
@@ -203,7 +211,12 @@ export function registerPartnerCommands(
       // A dry run reads the same config, so it reports the limits a real run
       // uses; if the API cannot be reached it still plans with the CLI's own.
       const cfg = o.dryRun
-        ? await uploadsConfig().catch(() => ({ uploadBaseUrl: apiBase(), maxAudioUploadBytes: MAX_AUDIO_BYTES, maxAttachmentBytes: MAX_DOC_BYTES }))
+        ? await uploadsConfig().catch((err: unknown) => {
+            // Only an unreachable API falls back. A server answer (401, 5xx)
+            // or an unsafe advertised origin would fail a real upload too.
+            if (err instanceof ApiError || err instanceof UnsafeUploadOriginError) throw err;
+            return { uploadBaseUrl: apiBase(), maxAudioUploadBytes: MAX_AUDIO_BYTES, maxAttachmentBytes: MAX_DOC_BYTES };
+          })
         : await uploadsConfig();
       const proxied = sharesProxiedApiOrigin(cfg.uploadBaseUrl, apiBase());
       for (const f of files) {

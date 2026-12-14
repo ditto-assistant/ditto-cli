@@ -146,6 +146,10 @@ test("partner commands drive the partner_* MCP tools and upload lessons as multi
   assert.equal(insecure.code, 1);
   assert.match(insecure.err, /not https/);
   assert.equal(directUploads.length, directBefore);
+  // A dry run reports the same refusal instead of planning with local limits.
+  const insecureDry = await run(["upload", "--space", "a1", "--dry-run", lesson1]);
+  assert.equal(insecureDry.code, 1);
+  assert.match(insecureDry.err, /not https/);
   uploadOrigin = "";
 
   // A dry run never needs the API: unreachable config still plans locally.
