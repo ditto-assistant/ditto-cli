@@ -76,8 +76,8 @@ interface IngestJob { id: string; status: string; title?: string; artifactId?: s
 interface UploadResult { artifact: Artifact; ingestJob?: IngestJob; ingestError?: string }
 interface StatusResult { appId: string; kgId: string; counts: Record<string, number>; jobs: IngestJob[] }
 
+/** Resolves an appId or Space Graph id through the server, which parses both (an appId may contain "_"). */
 async function spaceKG(call: McpCall, space: string): Promise<{ appId: string; kgId: string }> {
-  if (/^app_.+_.+$/.test(space)) return { appId: space.split("_")[1]!, kgId: space };
   const s = await partnerCall<StatusResult>(call, "partner_ingest_status", { space, limit: 1 });
   if (!s.kgId) throw new Error("the server did not return the Space Graph id; update the backend");
   return { appId: s.appId, kgId: s.kgId };
@@ -181,12 +181,19 @@ export function registerPartnerCommands(
               rows.push({ file: p.file, kind: p.kind, artifactId: r.artifact.id, jobId: r.ingestJob?.id, status: r.ingestJob?.status ?? (o.ingest ? "ingest-failed" : "uploaded"), error: r.ingestError });
             } else {
               const a = await uploadDocument(kgId, p.file, p.contentType, title, o.prefix);
-              let job: IngestJob | undefined;
-              if (o.ingest) {
-                job = (await partnerCall<{ job: IngestJob }>(call, "partner_ingest_media",
-                  { space: o.space, artifact_id: a.id, media_type: "document", title })).job;
+              if (!o.ingest) {
+                rows.push({ file: p.file, kind: p.kind, artifactId: a.id, status: "uploaded" });
+              } else {
+                // The file is in the Space either way; keep its id so a failed
+                // index can be retried with `partner ingest add --document`.
+                try {
+                  const job = (await partnerCall<{ job: IngestJob }>(call, "partner_ingest_media",
+                    { space: o.space, artifact_id: a.id, media_type: "document", title })).job;
+                  rows.push({ file: p.file, kind: p.kind, artifactId: a.id, jobId: job.id, status: job.status });
+                } catch (err) {
+                  rows.push({ file: p.file, kind: p.kind, artifactId: a.id, status: "ingest-failed", error: (err as Error).message });
+                }
               }
-              rows.push({ file: p.file, kind: p.kind, artifactId: a.id, jobId: job?.id, status: job?.status ?? "uploaded" });
             }
           } catch (err) {
             rows.push({ file: p.file, kind: p.kind, status: "failed", error: (err as Error).message });
@@ -198,7 +205,10 @@ export function registerPartnerCommands(
       emit(results, o, () => {
         const failed = results.filter(r => r.status === "failed" || r.status === "ingest-failed");
         process.stdout.write(`${results.length - failed.length}/${results.length} uploaded to ${apiBase()}\n`);
-        for (const r of failed) process.stdout.write(`  failed: ${terminalSafe(r.file)}: ${terminalSafe(r.error ?? "")}\n`);
+        for (const r of failed) {
+          const retry = r.artifactId ? ` (uploaded as ${r.artifactId}; retry: heyditto partner ingest add --space ${o.space} --artifact ${r.artifactId}${r.kind === "document" ? " --document" : ""})` : "";
+          process.stdout.write(`  ${r.status}: ${terminalSafe(r.file)}: ${terminalSafe(r.error ?? "")}${retry}\n`);
+        }
       });
       if (results.some(r => r.status === "failed" || r.status === "ingest-failed")) process.exitCode = 1;
     }), "heyditto partner upload --space <appId> lessons/*.mp3 handouts/guide.pdf");

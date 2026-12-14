@@ -38,6 +38,8 @@ test("partner commands drive the partner_* MCP tools and upload lessons as multi
     const reply = data => send({ content: [{ type: "text", text: JSON.stringify(data) }] });
     if (name === "partner_create_org" && args.name === "Over limit") return send({ isError: true, content: [{ type: "text", text: "you've reached your company limit" }] });
     if (name === "partner_create_org") return reply({ id: "o1", slug: "acme", name: args.name });
+    if (name === "partner_create_course_space") return reply({ appId: "a_1", kgId: "app_a_1_u1", name: args.name, privateMemberThreads: true, adminCanViewPrivateThreads: false });
+    if (name === "partner_ingest_media" && args.title === "broken") return send({ isError: true, content: [{ type: "text", text: "Space media ingest is not available right now." }] });
     if (name === "partner_ingest_status") return reply({ appId: "a1", kgId: "app_a1_u1", counts: { queued: 2 }, jobs: [] });
     if (name === "partner_ingest_media") return reply({ job: { id: "job-doc", status: "queued" }, deduplicated: false });
     if (name === "partner_create_owner_handoff") return reply({ url: "https://assistant.heyditto.ai/companies/join/tok123", role: "owner", maxUses: 1 });
@@ -68,6 +70,8 @@ test("partner commands drive the partner_* MCP tools and upload lessons as multi
   const space = await run(["space", "create", "Course Vault", "--org", "@acme"]);
   assert.equal(space.code, 0, space.err);
   assert.deepEqual(calls.at(-1).args, { org: "@acme", name: "Course Vault", private_member_threads: true, admin_can_view_private_threads: false });
+  assert.match(space.out, /appId: a_1\n  kgId:  app_a_1_u1/);
+  assert.doesNotMatch(space.out, /undefined/);
 
   const lesson1 = join(dir, "Lesson 1  Intro.mp3");
   const lesson2 = join(dir, "Lesson 2.mp3");
@@ -92,6 +96,16 @@ test("partner commands drive the partner_* MCP tools and upload lessons as multi
   const doc = uploads.find(u => u.url === "/api/v5/agents/main/artifacts?kg=app_a1_u1");
   assert.equal(JSON.parse(doc.body).contentType, "application/pdf");
   assert.deepEqual(calls.at(-1), { name: "partner_ingest_media", args: { space: "a1", artifact_id: "doc-1", media_type: "document", title: "guide" } });
+
+  // An app id with "_" is resolved by the server, not parsed as a graph id.
+  calls.length = 0;
+  const broken = join(dir, "broken.pdf");
+  await writeFile(broken, Buffer.from("%PDF-1.4 fake"));
+  const kept = await run(["upload", "--space", "a_1", broken]);
+  assert.equal(kept.code, 1);
+  assert.equal(calls[0].name, "partner_ingest_status");
+  assert.deepEqual(calls[0].args, { space: "a_1", limit: 1 });
+  assert.match(kept.out, /ingest-failed: .*broken\.pdf.*uploaded as doc-1; retry: heyditto partner ingest add --space a_1 --artifact doc-1 --document/);
 
   const before = uploads.length;
   assert.equal((await run(["upload", "--space", "a1", lesson1, lesson1])).code, 1, "duplicate lesson");
