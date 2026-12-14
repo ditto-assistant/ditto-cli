@@ -72,6 +72,25 @@ export function titleFromFilename(file: string): string {
 }
 
 interface Artifact { id: string; title?: string }
+export interface UploadsConfig { uploadBaseUrl: string; maxAudioUploadBytes: number; maxAttachmentBytes: number }
+
+/** Cloudflare's proxied hosts refuse request bodies above 100 MB. */
+export const PROXIED_BODY_LIMIT = 100 * 1000 * 1000;
+
+/**
+ * Where large uploads go. The API advertises a DNS-only origin in production
+ * (past Cloudflare's 100 MB body cap); an API that predates the route answers
+ * 404 and uploads stay on the API host with the CLI's own limits.
+ */
+export async function uploadsConfig(): Promise<UploadsConfig> {
+  try {
+    const cfg = await apiFetch<UploadsConfig>("/api/v5/uploads/config");
+    if (cfg?.uploadBaseUrl && /^https?:\/\//.test(cfg.uploadBaseUrl)) return cfg;
+  } catch (err) {
+    if ((err as { status?: number }).status !== 404) throw err;
+  }
+  return { uploadBaseUrl: apiBase(), maxAudioUploadBytes: MAX_AUDIO_BYTES, maxAttachmentBytes: MAX_DOC_BYTES };
+}
 interface IngestJob { id: string; status: string; title?: string; artifactId?: string; mediaType?: string; chunksSaved?: number; errorCode?: string }
 interface UploadResult { artifact: Artifact; ingestJob?: IngestJob; ingestError?: string }
 interface StatusResult { appId: string; kgId: string; counts: Record<string, number>; jobs: IngestJob[] }
@@ -83,14 +102,14 @@ async function spaceKG(call: McpCall, space: string): Promise<{ appId: string; k
   return { appId: s.appId, kgId: s.kgId };
 }
 
-async function uploadAudio(kgId: string, file: string, contentType: string, title: string, prefix: string, ingest: boolean): Promise<UploadResult> {
+async function uploadAudio(base: string, kgId: string, file: string, contentType: string, title: string, prefix: string, ingest: boolean): Promise<UploadResult> {
   const form = new FormData();
   form.set("title", title);
   form.set("path", `${prefix}${path.basename(file)}`);
   if (ingest) form.set("ingestToGraph", "true");
   // openAsBlob streams from disk; a 200 MiB lesson is never held in memory.
   form.set("file", await openAsBlob(file, { type: contentType }), path.basename(file));
-  return apiFetch<UploadResult>(`/api/v5/agents/main/artifacts/upload?kg=${encodeURIComponent(kgId)}`, { method: "POST", form });
+  return apiFetch<UploadResult>(`/api/v5/agents/main/artifacts/upload?kg=${encodeURIComponent(kgId)}`, { method: "POST", form, base });
 }
 
 async function uploadDocument(kgId: string, file: string, contentType: string, title: string, prefix: string): Promise<Artifact> {
@@ -155,12 +174,17 @@ export function registerPartnerCommands(
     .action(async (files: string[], o: UploadOptions) => {
       const plan: { file: string; kind: UploadKind; contentType: string; size: number }[] = [];
       const seen = new Set<string>();
+      const cfg = o.dryRun ? { uploadBaseUrl: apiBase(), maxAudioUploadBytes: MAX_AUDIO_BYTES, maxAttachmentBytes: MAX_DOC_BYTES } : await uploadsConfig();
+      const proxied = new URL(cfg.uploadBaseUrl).origin === new URL(apiBase()).origin && /\.heyditto\.ai$/.test(new URL(apiBase()).hostname);
       for (const f of files) {
         const kind = uploadKind(f);
         if (!kind) throw new Error(`${f}: unsupported file type (audio: ${Object.keys(AUDIO_TYPES).join(" ")}; documents: ${Object.keys(DOC_TYPES).join(" ")})`);
         const { size } = await stat(f);
-        const limit = kind.kind === "audio" ? MAX_AUDIO_BYTES : MAX_DOC_BYTES;
-        if (size === 0 || size > limit) throw new Error(`${f}: ${size} bytes; must be 1 byte to ${limit / 1024 / 1024} MiB`);
+        let limit = kind.kind === "audio" ? cfg.maxAudioUploadBytes : Math.min(cfg.maxAttachmentBytes, MAX_DOC_BYTES);
+        // Through Cloudflare a body above 100 MB is refused at the edge; say so
+        // before sending instead of failing after the upload.
+        if (kind.kind === "audio" && proxied) limit = Math.min(limit, PROXIED_BODY_LIMIT);
+        if (size === 0 || size > limit) throw new Error(`${f}: ${size} bytes; must be 1 byte to ${Math.floor(limit / 1024 / 1024)} MiB${proxied && kind.kind === "audio" ? " (this API host is behind a 100 MB proxy limit)" : ""}`);
         const key = path.basename(f).toLowerCase();
         if (seen.has(key)) throw new Error(`${f}: duplicate file name; each lesson is uploaded once`);
         seen.add(key);
@@ -177,7 +201,7 @@ export function registerPartnerCommands(
           const title = titleFromFilename(p.file);
           try {
             if (p.kind === "audio") {
-              const r = await uploadAudio(kgId, p.file, p.contentType, title, o.prefix, o.ingest);
+              const r = await uploadAudio(cfg.uploadBaseUrl, kgId, p.file, p.contentType, title, o.prefix, o.ingest);
               rows.push({ file: p.file, kind: p.kind, artifactId: r.artifact.id, jobId: r.ingestJob?.id, status: r.ingestJob?.status ?? (o.ingest ? "ingest-failed" : "uploaded"), error: r.ingestError });
             } else {
               const a = await uploadDocument(kgId, p.file, p.contentType, title, o.prefix);

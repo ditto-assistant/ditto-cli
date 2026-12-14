@@ -14,11 +14,27 @@ test("partner commands drive the partner_* MCP tools and upload lessons as multi
   t.after(() => rm(dir, { recursive: true, force: true }));
   const calls = [];
   const uploads = [];
+  let uploadOrigin = ""; // empty: the API answers 404 for /uploads/config (older backend)
+  const directUploads = [];
+  const direct = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    directUploads.push({ url: req.url, auth: req.headers.authorization, body: Buffer.concat(chunks).toString("latin1") });
+    res.setHeader("content-type", "application/json");
+    res.writeHead(201).end(JSON.stringify({ artifact: { id: "direct-" + directUploads.length }, ingestJob: { id: "dj", status: "queued" } }));
+  });
+  await new Promise(resolve => direct.listen(0, "127.0.0.1", resolve));
+  t.after(() => direct.close());
+  const directBase = `http://127.0.0.1:${direct.address().port}`;
   const server = createServer(async (req, res) => {
     res.setHeader("content-type", "application/json");
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
     const raw = Buffer.concat(chunks);
+    if (req.url === "/api/v5/uploads/config") {
+      if (!uploadOrigin) return res.writeHead(404).end(JSON.stringify({ message: "not found" }));
+      return res.end(JSON.stringify({ uploadBaseUrl: uploadOrigin, maxAudioUploadBytes: 200 * 1024 * 1024, maxAttachmentBytes: 25 * 1024 * 1024 }));
+    }
     if (req.url.startsWith("/api/v5/agents/main/artifacts")) {
       uploads.push({ url: req.url, auth: req.headers.authorization, type: req.headers["content-type"], body: raw.toString("latin1") });
       if (req.url.includes("/upload")) return res.writeHead(201).end(JSON.stringify({ artifact: { id: "aud-" + uploads.length }, ingestJob: { id: "job-" + uploads.length, status: "queued" } }));
@@ -111,6 +127,18 @@ test("partner commands drive the partner_* MCP tools and upload lessons as multi
   assert.equal((await run(["upload", "--space", "a1", lesson1, lesson1])).code, 1, "duplicate lesson");
   assert.equal((await run(["upload", "--space", "a1", join(dir, "notes.docx")])).code, 1, "unsupported type");
   assert.equal(uploads.length, before);
+
+  // A backend that advertises a DNS-only upload origin gets the audio there,
+  // with the same key; documents and tool calls stay on the API host.
+  uploadOrigin = directBase;
+  const viaDirect = await run(["upload", "--space", "a1", lesson1, "--output", "json"]);
+  assert.equal(viaDirect.code, 0, viaDirect.err);
+  assert.equal(directUploads.length, 1);
+  assert.equal(directUploads[0].url, "/api/v5/agents/main/artifacts/upload?kg=app_a1_u1");
+  assert.equal(directUploads[0].auth, "Bearer ditto_mcp_test");
+  assert.match(directUploads[0].body, /name="ingestToGraph"\r\n\r\ntrue/);
+  assert.equal(JSON.parse(viaDirect.out)[0].artifactId, "direct-1");
+  uploadOrigin = "";
 
   const showcase = join(dir, "showcase.json");
   await writeFile(showcase, JSON.stringify({ headline: "Your vault", highlights: [{ title: "Private" }] }));
