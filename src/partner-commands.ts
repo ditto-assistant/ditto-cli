@@ -200,8 +200,11 @@ export function registerPartnerCommands(
     .action(async (files: string[], o: UploadOptions) => {
       const plan: { file: string; kind: UploadKind; contentType: string; size: number }[] = [];
       const seen = new Set<string>();
-      // A dry run reads the same config, so it reports the limits a real run uses.
-      const cfg = await uploadsConfig();
+      // A dry run reads the same config, so it reports the limits a real run
+      // uses; if the API cannot be reached it still plans with the CLI's own.
+      const cfg = o.dryRun
+        ? await uploadsConfig().catch(() => ({ uploadBaseUrl: apiBase(), maxAudioUploadBytes: MAX_AUDIO_BYTES, maxAttachmentBytes: MAX_DOC_BYTES }))
+        : await uploadsConfig();
       const proxied = sharesProxiedApiOrigin(cfg.uploadBaseUrl, apiBase());
       for (const f of files) {
         const kind = uploadKind(f);
@@ -257,7 +260,9 @@ export function registerPartnerCommands(
         const failed = results.filter(r => r.status === "failed" || r.status === "ingest-failed");
         const hasAudio = results.some(r => r.kind === "audio");
         const hasDocs = results.some(r => r.kind === "document");
-        const where = hasAudio && cfg.uploadBaseUrl !== apiBase() ? `audio to ${cfg.uploadBaseUrl}${hasDocs ? `, documents to ${apiBase()}` : ""}` : apiBase();
+        // Server-supplied: print only the parsed origin, terminal-safe.
+        const origin = terminalSafe(new URL(cfg.uploadBaseUrl).origin);
+        const where = hasAudio && cfg.uploadBaseUrl !== apiBase() ? `audio to ${origin}${hasDocs ? `, documents to ${apiBase()}` : ""}` : apiBase();
         process.stdout.write(`${results.length - failed.length}/${results.length} uploaded (${where})\n`);
         for (const r of failed) {
           const retry = r.artifactId ? ` (uploaded as ${r.artifactId}; retry: heyditto partner ingest add --space ${o.space} --artifact ${r.artifactId}${r.kind === "document" ? " --document" : ""})` : "";

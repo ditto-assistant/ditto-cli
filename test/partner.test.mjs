@@ -148,6 +148,21 @@ test("partner commands drive the partner_* MCP tools and upload lessons as multi
   assert.equal(directUploads.length, directBefore);
   uploadOrigin = "";
 
+  // A dry run never needs the API: unreachable config still plans locally.
+  const offline = await new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [cli, "partner", "upload", "--space", "a1", "--dry-run", lesson1], { env: {
+      ...process.env, DITTO_API_KEY: "ditto_mcp_test", DITTO_API_BASE: "http://127.0.0.1:9", DITTO_CONFIG_DIR: dir,
+      DITTO_CLI_AUTO_UPDATE: "0", DITTO_PROFILE: "",
+    } });
+    let out = "", err = "";
+    child.stdout.setEncoding("utf8").on("data", c => out += c);
+    child.stderr.setEncoding("utf8").on("data", c => err += c);
+    child.on("error", reject);
+    child.on("close", code => resolve({ code, out, err }));
+  });
+  assert.equal(offline.code, 0, offline.err);
+  assert.match(offline.out, /Lesson 1 Intro/);
+
   const showcase = join(dir, "showcase.json");
   await writeFile(showcase, JSON.stringify({ headline: "Your vault", highlights: [{ title: "Private" }] }));
   const ho = await run(["handoff", "create", "--org", "@acme", "--email", "owner@example.com", "--showcase-file", showcase]);
