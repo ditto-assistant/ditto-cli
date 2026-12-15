@@ -138,6 +138,10 @@ test("partner commands drive the partner_* MCP tools and upload lessons as multi
   assert.equal(directUploads[0].auth, "Bearer ditto_mcp_test");
   assert.match(directUploads[0].body, /name="ingestToGraph"\r\n\r\ntrue/);
   assert.equal(JSON.parse(viaDirect.out)[0].artifactId, "direct-1");
+  assert.doesNotMatch(directUploads[0].body, /name="replace"/);
+  const replaced = await run(["upload", "--space", "a1", "--replace", lesson1, "--output", "json"]);
+  assert.equal(replaced.code, 0, replaced.err);
+  assert.match(directUploads.at(-1).body, /name="replace"\r\n\r\ntrue/);
   // A plain-http origin off this machine would carry the key in the clear:
   // refused before anything is sent.
   uploadOrigin = "http://198.51.100.7:9";

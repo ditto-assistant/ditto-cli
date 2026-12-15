@@ -136,8 +136,11 @@ async function spaceKG(call: McpCall, space: string): Promise<{ appId: string; k
   return { appId: s.appId, kgId: s.kgId };
 }
 
-async function uploadAudio(base: string, kgId: string, file: string, contentType: string, title: string, prefix: string, ingest: boolean): Promise<UploadResult> {
+async function uploadAudio(base: string, kgId: string, file: string, contentType: string, title: string, prefix: string, ingest: boolean, replace = false): Promise<UploadResult> {
   const form = new FormData();
+  // A file already at this Space path becomes its next revision (same id and
+  // links); the server re-indexes it and retires the old revision's chunks.
+  if (replace) form.set("replace", "true");
   form.set("title", title);
   form.set("path", `${prefix}${path.basename(file)}`);
   if (ingest) form.set("ingestToGraph", "true");
@@ -154,7 +157,7 @@ async function uploadDocument(kgId: string, file: string, contentType: string, t
   return apiFetch<Artifact>(`/api/v5/agents/main/artifacts?kg=${encodeURIComponent(kgId)}`, { method: "POST", body });
 }
 
-interface UploadOptions extends Out { space: string; ingest: boolean; prefix: string; dryRun?: boolean }
+interface UploadOptions extends Out { space: string; ingest: boolean; prefix: string; dryRun?: boolean; replace?: boolean }
 
 export function registerPartnerCommands(
   program: Command,
@@ -204,6 +207,7 @@ export function registerPartnerCommands(
     .requiredOption("--space <appId>", "Space appId or Space Graph id")
     .option("--prefix <path>", "Space folder for the files", "course/")
     .option("--no-ingest", "upload without indexing")
+    .option("--replace", "replace audio already at the same Space path with a new revision (re-indexed; the old revision's index is retired)")
     .option("--dry-run", "list what would be uploaded"))
     .action(async (files: string[], o: UploadOptions) => {
       const plan: { file: string; kind: UploadKind; contentType: string; size: number }[] = [];
@@ -244,7 +248,7 @@ export function registerPartnerCommands(
           const title = titleFromFilename(p.file);
           try {
             if (p.kind === "audio") {
-              const r = await uploadAudio(cfg.uploadBaseUrl, kgId, p.file, p.contentType, title, o.prefix, o.ingest);
+              const r = await uploadAudio(cfg.uploadBaseUrl, kgId, p.file, p.contentType, title, o.prefix, o.ingest, o.replace === true);
               rows.push({ file: p.file, kind: p.kind, artifactId: r.artifact.id, jobId: r.ingestJob?.id, status: r.ingestJob?.status ?? (o.ingest ? "ingest-failed" : "uploaded"), error: r.ingestError });
             } else {
               const a = await uploadDocument(kgId, p.file, p.contentType, title, o.prefix);
