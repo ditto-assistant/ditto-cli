@@ -410,7 +410,9 @@ export async function startGammaProxy(config: GammaProxyConfig): Promise<GammaPr
         if (streamingSse) {
           const error = isAnthropicPath(pathname)
             ? { type: "error", error: { type: "api_error", message } }
-            : { error: { type: "api_error", code: "api_error", message } };
+            : pathname === "/v1/responses"
+              ? { type: "error", code: "api_error", message }
+              : { error: { type: "api_error", code: "api_error", message } };
           res.write(`event: error\ndata: ${JSON.stringify(error)}\n\n`);
         }
         res.end();

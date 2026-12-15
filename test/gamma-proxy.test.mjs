@@ -588,6 +588,15 @@ test("startGammaProxy returns 413 for oversized bodies, 502 on signer failure, a
       const body = await res.text();
       assert.match(body, /event: message_start/);
       assert.match(body, /event: error\ndata: \{.*"Ditto Router request timed out"/);
+
+      const respStream = await fetch(`${timeoutProxy.baseUrl}/v1/responses`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${timeoutProxy.token}`, "content-type": "application/json" },
+        body: JSON.stringify({ model: "gpt-6.2-sol", stream: true, input: [] }),
+      });
+      assert.equal(respStream.status, 200);
+      const respBody = await respStream.text();
+      assert.match(respBody, /event: error\ndata: \{"type":"error","code":"api_error","message":"Ditto Router request timed out"\}/);
     } finally {
       await timeoutProxy.close();
     }
