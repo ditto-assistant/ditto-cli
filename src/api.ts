@@ -586,7 +586,7 @@ export const CLI_PERMISSION_GROUPS = [
   {
     id: "files",
     title: "Files",
-    scopes: ["files:read", "files:write", "files:trash", "files:purge"],
+    scopes: ["files:read", "files:write", "files:organize", "files:trash", "files:purge"],
   },
   {
     id: "memories",

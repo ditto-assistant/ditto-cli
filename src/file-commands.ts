@@ -5,6 +5,11 @@ import type { McpCall } from "./dittoconfig/workflows.js";
 import { terminalSafe, terminalSafeJSON } from "./terminal-text.js";
 import { cmdToolsCall } from "./tools-commands.js";
 import { ApiError, apiFetch } from "./api.js";
+import { readFile } from "node:fs/promises";
+import {
+  destination, inFolder, normalizeFolder, parsePlan, renderTree, resolvePlan, suggestFolders, suggestionPlan,
+  type PlannedMove,
+} from "./file-organize.js";
 
 interface FileInfo {
   id: string;
@@ -137,8 +142,21 @@ export function registerFileCommands(
       .option("--space <alias>", "Space alias, such as acme/research", "main")
       .option("-q, --query <text>", "search file names and titles")
       .option("--limit <n>", "page size, 1–100 (default 25)")
-      .option("--cursor <value>", "continue from next_cursor with the same Space and query"))
-      .action(async (o: Options & { query?: string; cursor?: string }) => {
+      .option("--cursor <value>", "continue from next_cursor with the same Space and query")
+      .option("--tree", "show every file as a folder tree (reads all pages)")
+      .option("--folder <path>", "only files inside this folder (reads all pages)"))
+      .action(async (o: Options & { query?: string; cursor?: string; tree?: boolean; folder?: string }) => {
+        if (o.tree || o.folder !== undefined) {
+          if (o.cursor !== undefined || o.limit !== undefined) throw new Error("--tree and --folder read every page; drop --cursor and --limit");
+          const space = required(o.space, "--space");
+          let items = await withMcp(call => listAllFiles(call, space, o.query));
+          if (o.folder !== undefined) items = inFolder(items, o.folder);
+          if (o.output === "json") process.stdout.write(terminalSafeJSON({ items }) + "\n");
+          else if (!items.length) process.stdout.write("No matching files.\n");
+          else if (o.tree) process.stdout.write(renderTree(items, f => `${field(f.path.slice(f.path.lastIndexOf("/") + 1))}  [${field(f.id)} r${f.revision}${f.agent_id === "main" ? "" : ` ${field(f.agent_id)}`}]`) + "\n");
+          else printTable(["ID", "REV", "AGENT", "PATH", "TITLE"], items.map(f => [f.id, f.revision, f.agent_id, f.path, f.title].map(field)));
+          return;
+        }
         const args = {
           space: required(o.space, "--space"),
           query: o.query,
@@ -155,7 +173,58 @@ export function registerFileCommands(
           if (page.next_cursor) process.stderr.write(`Next cursor: ${field(page.next_cursor)}\n`);
         }
       }),
-    "  heyditto files list --space acme/research --query map --output json",
+    "  heyditto files list --space acme/research --query map --output json\n  heyditto files list --space acme/course --tree\n  heyditto files list --space acme/course --folder \"Test Course/Module 1\"",
+  );
+
+  addExamples(
+    format(files.command("move <id>").description("move or rename a Space file into a folder, revision-checked. The file keeps its id, so its transcript and citations stay attached. Needs a sign-in approved with --permission files:organize")
+      .requiredOption("--space <alias>", "Space alias, such as acme/course")
+      .requiredOption("--to <folder>", "destination folder, such as \"Test Course/Module 1\" (\"\" for the top level)")
+      .option("--name <name>", "new file name (default: keep the current name)")
+      .option("--title <title>", "new title (default: keep it, or follow a new --name)")
+      .option("--agent <id>", "agent the file belongs to")
+      .option("--base-revision <n>", "only move if the file is still at this revision (default: the listed revision)")
+      .option("--dry-run", "show the move without making it"))
+      .action(async (id: string, o: Options & { to: string; name?: string; title?: string; dryRun?: boolean }) => {
+        const out = await moveFile(withMcp, id, o);
+        if (o.output === "json") process.stdout.write(terminalSafeJSON(out) + "\n");
+        else if (out.dryRun) process.stdout.write(`would move ${field(out.from)} -> ${field(out.path)} (revision ${out.baseRevision}); nothing changed\n`);
+        else process.stdout.write(`moved ${field(out.from)} -> ${field(out.path)} (revision ${out.revision})\n`);
+      }),
+    "  heyditto files move 3f1c... --space acme/course --to \"Test Course/Module 1\" --dry-run\n  heyditto files move 3f1c... --space acme/course --to \"Test Course/Module 1\" --name \"Lesson 1.mp3\" --base-revision 2\n  heyditto login --permission files:organize   # approve organizing once",
+  );
+
+  addExamples(
+    format(files.command("organize").description("apply many folder moves from a plan file (revision-checked, all-or-nothing validation first), or suggest folders from file names")
+      .requiredOption("--space <alias>", "Space alias, such as acme/course")
+      .option("--plan <file>", "JSON plan: {\"moves\":[{\"id\":\"…\",\"to\":\"Module 1\",\"name\"?:\"…\",\"baseRevision\"?:3}]}, or - for stdin")
+      .option("--suggest", "print a suggested plan that groups numbered files into folders (e.g. \"Premium CD 7 Track 3\" -> \"Premium CD 7/\"); changes nothing")
+      .option("--folder <path>", "with --suggest, only look inside this folder")
+      .option("--dry-run", "show the plan's moves without making them"))
+      .action(async (o: Options & { plan?: string; suggest?: boolean; folder?: string; dryRun?: boolean }) => {
+        if (!!o.plan === !!o.suggest) throw new Error("pass exactly one of --plan <file> or --suggest");
+        const space = required(o.space, "--space");
+        if (o.suggest) {
+          let items = await withMcp(call => listAllFiles(call, space));
+          if (o.folder !== undefined) items = inFolder(items, o.folder);
+          const suggestions = suggestFolders(items);
+          const plan = suggestionPlan(suggestions);
+          if (o.output === "json" || !process.stdout.isTTY) process.stdout.write(terminalSafeJSON(plan) + "\n");
+          for (const s of suggestions) process.stderr.write(`${field(s.folder)}/  <- ${s.files.length} file${s.files.length === 1 ? "" : "s"}\n`);
+          process.stderr.write(suggestions.length
+            ? `Suggested ${plan.moves.length} moves into ${suggestions.length} folders. Save the JSON, edit it, then: heyditto files organize --space ${field(space)} --plan plan.json --dry-run\n`
+            : "No numbered series found to group.\n");
+          if (o.output !== "json" && process.stdout.isTTY) process.stdout.write(terminalSafeJSON(plan) + "\n");
+          return;
+        }
+        const text = o.plan === "-" ? await readStdin() : await readFile(required(o.plan!, "--plan"), "utf8");
+        const result = await organizeFiles(withMcp, space, parsePlan(text), !!o.dryRun, o.output === "text"
+          ? line => process.stderr.write(line + "\n") : () => {});
+        if (o.output === "json") process.stdout.write(terminalSafeJSON(result) + "\n");
+        else process.stdout.write(`${result.dryRun ? "would move" : "moved"} ${result.dryRun ? result.planned.length : result.moved.length} file(s); ${result.unchanged} already in place${result.failed.length ? `; ${result.failed.length} failed` : ""}${result.dryRun ? "; nothing changed" : ""}\n`);
+        if (result.failed.length) throw new Error(`${result.failed.length} move(s) failed; list the Space again and retry them`);
+      }),
+    "  heyditto files organize --space acme/course --suggest > plan.json\n  heyditto files organize --space acme/course --plan plan.json --dry-run\n  heyditto files organize --space acme/course --plan plan.json",
   );
 
   addExamples(
@@ -229,7 +298,7 @@ export async function spaceGraphID(call: McpCall, alias: string): Promise<string
   const listed = await request<{ spaces?: SpaceRow[] }>(call, "list_spaces", {});
   const row = (listed.spaces ?? []).find(s => s.alias === alias);
   if (!row) throw new Error(`no Space ${JSON.stringify(alias)} among your spaces (heyditto files list --space <alias>)`);
-  if (!row.kgId || !row.kgId.startsWith("app_")) throw new Error(`${alias} is not a Space you can trash files in from the CLI`);
+  if (!row.kgId || !row.kgId.startsWith("app_")) throw new Error(`${alias} is not a Space you can change files in from the CLI`);
   return row.kgId;
 }
 
@@ -260,15 +329,108 @@ export async function trashFile(withMcp: WithMcp, id: string, options: { space: 
     const file = await findFile(call, space, fileID, options.agent === undefined ? undefined : required(options.agent, "--agent"));
     return { kgID, agent: file.agent_id, revision: options.baseRevision !== undefined ? numberArg(options.baseRevision, "--base-revision") : file.revision };
   });
+  return fileAction<{ id: string; revision: number }>(kgID, agent, fileID, "trash", { baseRevision: revision },
+    "this sign-in may not move files to trash. Approve it once with: heyditto login --permission files:trash");
+}
+
+/** POSTs a permission-gated Space file action (trash, move). */
+async function fileAction<T>(kgID: string, agent: string, fileID: string, action: string, body: Record<string, unknown>, denied: string): Promise<T> {
   try {
-    return await apiFetch<{ id: string; revision: number }>(
-      `/api/v5/agents/${encodeURIComponent(agent)}/artifacts/${encodeURIComponent(fileID)}/trash?kg=${encodeURIComponent(kgID)}`,
-      { method: "POST", body: { baseRevision: revision } },
+    return await apiFetch<T>(
+      `/api/v5/agents/${encodeURIComponent(agent)}/artifacts/${encodeURIComponent(fileID)}/${action}?kg=${encodeURIComponent(kgID)}`,
+      { method: "POST", body },
     );
   } catch (err) {
-    if (err instanceof ApiError && err.status === 403 && err.body.includes("cli_permission_required")) {
-      throw new Error("this sign-in may not move files to trash. Approve it once with: heyditto login --permission files:trash");
+    if (err instanceof ApiError && err.status === 403 && err.body.includes("cli_permission_required")) throw new Error(denied);
+    if (err instanceof ApiError && err.status === 409) {
+      throw new Error(`file ${fileID} changed since it was listed, or the destination is taken. List the Space again and retry.`);
     }
     throw err;
   }
+}
+
+const ORGANIZE_DENIED = "this sign-in may not organize files. Approve it once with: heyditto login --permission files:organize";
+
+/** Every file in a Space (all pages, capped), for folder views and plans. */
+async function listAllFiles(call: McpCall, space: string, query?: string): Promise<FileInfo[]> {
+  const items: FileInfo[] = [];
+  let cursor: string | undefined;
+  for (let page = 0; page < FIND_FILE_PAGES; page++) {
+    const listed = await request<Page>(call, "list_space_files", { space, limit: 100, cursor, query });
+    if (!Array.isArray(listed.items)) throw new Error("Invalid file listing");
+    items.push(...listed.items);
+    if (!listed.next_cursor) return items;
+    cursor = listed.next_cursor;
+  }
+  throw new Error(`${space} has more than ${FIND_FILE_PAGES * 100} files; narrow it with --query`);
+}
+
+export interface MoveResult {
+  id: string;
+  from: string;
+  path: string;
+  baseRevision: number;
+  revision?: number;
+  dryRun: boolean;
+}
+
+/** Moves or renames one Space file into a folder, checked against its revision. */
+export async function moveFile(withMcp: WithMcp, id: string, o: { space: string; to: string; name?: string; title?: string; agent?: string; baseRevision?: string; dryRun?: boolean }): Promise<MoveResult> {
+  const space = required(o.space, "--space");
+  const fileID = required(id, "file ID");
+  normalizeFolder(o.to);
+  const { kgID, file } = await withMcp(async call => ({
+    kgID: await spaceGraphID(call, space),
+    file: await findFile(call, space, fileID, o.agent === undefined ? undefined : required(o.agent, "--agent")),
+  }));
+  const path = destination(file, o.to, o.name);
+  const baseRevision = o.baseRevision !== undefined ? numberArg(o.baseRevision, "--base-revision") : file.revision;
+  const out: MoveResult = { id: fileID, from: file.path, path, baseRevision, dryRun: !!o.dryRun };
+  if (o.dryRun) return out;
+  if (path === file.path && o.title === undefined) throw new Error(`${file.path} is already there`);
+  const done = await fileAction<{ revision: number; path?: string }>(kgID, file.agent_id, fileID, "move",
+    { baseRevision, path, ...(o.title !== undefined && { title: required(o.title, "--title") }) }, ORGANIZE_DENIED);
+  return { ...out, path: done.path || path, revision: done.revision };
+}
+
+export interface OrganizeResult {
+  dryRun: boolean;
+  unchanged: number;
+  planned: { id: string; from: string; path: string; baseRevision: number }[];
+  moved: { id: string; from: string; path: string; revision: number }[];
+  failed: { id: string; from: string; path: string; error: string }[];
+}
+
+/**
+ * Validates a whole plan against the current listing before any move, then
+ * applies the moves one at a time, each checked against its revision. A move
+ * that fails (a conflict, a stale revision) is reported and the rest go on.
+ */
+export async function organizeFiles(withMcp: WithMcp, space: string, plan: ReturnType<typeof parsePlan>, dryRun: boolean, log: (line: string) => void): Promise<OrganizeResult> {
+  const { kgID, files } = await withMcp(async call => ({ kgID: await spaceGraphID(call, space), files: await listAllFiles(call, space) }));
+  const resolved = resolvePlan(plan, files);
+  const summary = (m: PlannedMove) => ({ id: m.file.id, from: m.from, path: m.path, baseRevision: m.baseRevision });
+  const result: OrganizeResult = { dryRun, unchanged: resolved.unchanged.length, planned: resolved.moves.map(summary), moved: [], failed: [] };
+  for (const m of resolved.moves) log(`${dryRun ? "would move" : "moving"} ${field(m.from)} -> ${field(m.path)}`);
+  if (dryRun) return result;
+  for (const m of resolved.moves) {
+    try {
+      const done = await fileAction<{ revision: number; path?: string }>(kgID, m.file.agent_id, m.file.id, "move",
+        { baseRevision: m.baseRevision, path: m.path }, ORGANIZE_DENIED);
+      result.moved.push({ id: m.file.id, from: m.from, path: done.path || m.path, revision: done.revision });
+    } catch (err) {
+      const error = err instanceof Error ? err.message : String(err);
+      if (error === ORGANIZE_DENIED) throw err;
+      result.failed.push({ id: m.file.id, from: m.from, path: m.path, error });
+      log(`failed ${field(m.from)}: ${field(error)}`);
+    }
+  }
+  return result;
+}
+
+async function readStdin(): Promise<string> {
+  let text = "";
+  process.stdin.setEncoding("utf8");
+  for await (const chunk of process.stdin) text += chunk;
+  return text;
 }
