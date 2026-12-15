@@ -22,7 +22,8 @@ import { apiBaseURL, configDir, endpointURL, resolveApiKey } from "../config.js"
 import { deviceLogin } from "../device-login.js";
 import { formatActivation } from "../endpoint-format.js";
 import { explicitProfileEndpoint, readDefaultEndpoint, writeDefaultEndpoint } from "../profiles.js";
-import { readStoredAuth, saveLogin } from "../store.js";
+import { readStoredAuth, saveLogin, type StoredHotkey } from "../store.js";
+import { apiKeyOnlyMessage, resolveCredential } from "../gamma/credential.js";
 import { findProfileEndpoint, repoDefaultProfile } from "../dittoconfig/profiles.js";
 import { err as c } from "../ui.js";
 import { holdNotesForTui, type NoteOptions, releaseNotes, writeNote } from "../terminal-note.js";
@@ -188,6 +189,14 @@ export function resolveAntigravityLaunchDefaults(options: LaunchOptions, default
 }
 
 const DRY_RUN_KEY = "ditto_inf_<minted-at-launch>";
+/**
+ * Default max output tokens for Claude Code on hotkey (gamma) launches when
+ * the caller has not set CLAUDE_CODE_MAX_OUTPUT_TOKENS. Ditto Router holds
+ * worst-case input + max_tokens up front against the hotkey's USD balance, and
+ * Claude Code's built-in 128k default would otherwise hold ~$3 on Opus before
+ * the first token is generated.
+ */
+export const DEFAULT_GAMMA_CLAUDE_MAX_OUTPUT_TOKENS = "16384";
 
 /** Harnesses that can attach an endpoint's tools as their own MCP servers. */
 export const MCP_HARNESSES: readonly Harness[] = ["claude", "codex", "grok", "cursor", "opencode", "antigravity"];
@@ -574,6 +583,194 @@ function waitForExit(child: ChildProcess, command: string, cwd: string): Promise
   });
 }
 
+async function resolveLaunchCwd(
+  harness: Harness,
+  options: Pick<LaunchOptions, "cwd" | "worktree" | "dryRun">,
+  record: SessionRecord | undefined,
+  transcript: ClaudeTranscript | undefined,
+): Promise<{ cwd: string; worktreePath?: string }> {
+  let cwd = process.cwd();
+  let worktreePath: string | undefined;
+  if (options.cwd) {
+    // An explicit directory wins over the saved session's; rebind the record
+    // so later plain `--resume` runs follow the session to its new home.
+    cwd = path.resolve(options.cwd);
+    if (!(await isDirectory(cwd))) throw new Error(`cwd ${cwd} does not exist`);
+    if (record) {
+      record.cwd = cwd;
+      delete record.worktree;
+    }
+  } else if (transcript && (await transcriptCwd(transcript))) {
+    // `claude --resume <id>` only finds a session from the directory it ran in.
+    cwd = (await transcriptCwd(transcript)) as string;
+    if (record?.worktree && canonicalCwd(record.worktree) === canonicalCwd(cwd)) worktreePath = record.worktree;
+    if (canonicalCwd(cwd) !== canonicalCwd(process.cwd())) log(`resuming in ${c("bold", cwd)}, where this session ran`);
+  } else if (record) ({ cwd, worktree: worktreePath } = await resolveResumeCwd(record));
+  if (options.worktree !== undefined && options.worktree !== false) {
+    const name = typeof options.worktree === "string" ? options.worktree : defaultWorktreeName(harness);
+    if (options.dryRun) {
+      log(`would create worktree .worktrees/${name}`);
+    } else {
+      const wt = await ensureWorktree(process.cwd(), name);
+      log(`${wt.created ? "created" : "reusing"} worktree ${c("bold", wt.path)} ${c("dim", `(branch ${wt.branch})`)}`);
+      cwd = wt.path;
+      worktreePath = wt.path;
+    }
+  }
+  return { cwd, worktreePath };
+}
+
+/**
+ * Launches Claude Code or Codex billed to a Bittensor hotkey's gamma balance.
+ * Runs a loopback-only btauth/1 signing proxy on 127.0.0.1 with an ephemeral
+ * per-session bearer; API-key-only features (remote control, endpoint MCP,
+ * traces session) degrade quietly to off.
+ */
+async function launchHotkeyHarness(
+  harness: Harness,
+  stored: StoredHotkey,
+  probeCommand: string,
+  passthrough: string[],
+  options: LaunchOptions,
+  record: SessionRecord | undefined,
+  transcript: ClaudeTranscript | undefined,
+  resumeLast: boolean,
+): Promise<void> {
+  if (harness !== "claude" && harness !== "codex") {
+    throw new Error(apiKeyOnlyMessage(`\`heyditto ${harness}\``));
+  }
+  if (options.headless) throw new Error("--headless remote control requires a Ditto API-key login (run `heyditto login`)");
+  if (options.remoteStartId !== undefined) throw new Error("--remote-start-id requires a Ditto API-key login (run `heyditto login`)");
+  if (options.mcpOnly) throw new Error("--mcp-only requires a Ditto API-key login (run `heyditto login`)");
+  if (options.cliproxy) throw new Error("--cliproxy requires a Ditto API-key login (run `heyditto login`)");
+  if (options.endpoint?.trim()) throw new Error("--endpoint applies to a Ditto API-key login; hotkey logins route through Ditto Router directly");
+  if (options.budget !== undefined) throw new Error("--budget applies to a Ditto API-key login; hotkey launches are bounded by the hotkey's gamma balance");
+  if (options.keepKey) throw new Error("--keep-key applies to a Ditto API-key login; hotkey launches use a local signing proxy and mint no API key");
+  if (options.remoteTransport === "channels") throw new Error("MCP Channels requires a Ditto API-key login (run `heyditto login`)");
+
+  const [{ storedHotkeyClient }, { fetchBalance }, {
+    DRY_RUN_GAMMA_PROXY_URL,
+    DRY_RUN_GAMMA_TOKEN,
+    formatBalanceUsd,
+    gammaStartupLine,
+    maskHotkey,
+    startGammaProxy,
+  }] = await Promise.all([
+    import("../gamma/credential.js"),
+    import("../gamma/client.js"),
+    import("../gamma/proxy.js"),
+  ]);
+
+  const client = await storedHotkeyClient(stored);
+  const [balance, harnessVersion] = await Promise.all([
+    fetchBalance(client.discovery, client.signer.address).catch(() => undefined),
+    readHarnessVersion(probeCommand),
+  ]);
+
+  const { cwd, worktreePath } = await resolveLaunchCwd(harness, options, record, transcript);
+  if (!(await isDirectory(cwd))) throw new Error(`launch directory ${cwd} does not exist`);
+
+  const sessionId = record?.id ?? options.session?.trim() ?? transcript?.id ?? randomUUID();
+  if (!/^[A-Za-z0-9._:@-]{1,128}$/.test(sessionId)) {
+    throw new Error("--session must match ^[A-Za-z0-9._:@-]{1,128}$");
+  }
+  const harnessSessionId = harness === "claude"
+    ? (transcript?.id ?? (resumeLast ? undefined : sessionId))
+    : record?.harnessSessionId;
+  const resumeId = harness === "claude" ? transcript?.id : record?.harnessSessionId;
+  const recordedModel = record?.model === "gamma" ? undefined : record?.model;
+  const model = options.model ?? recordedModel;
+
+  const gammaProxy = options.dryRun
+    ? undefined
+    : await startGammaProxy({ client, sessionId, harness, harnessVersion });
+
+  let exitCode: number | null = null;
+  const now = new Date().toISOString();
+  let nextRecord: SessionRecord | undefined;
+  try {
+    const proxyBaseUrl = gammaProxy?.baseUrl ?? DRY_RUN_GAMMA_PROXY_URL;
+    const plan = planFor(harness, {
+      baseUrl: harness === "codex" ? `${proxyBaseUrl}/v1` : proxyBaseUrl,
+      apiKey: gammaProxy?.token ?? DRY_RUN_GAMMA_TOKEN,
+      sessionId,
+      harnessVersion,
+      model,
+      resumeId,
+      resumeLast,
+      prompt: options.prompt,
+      yolo: options.yolo,
+      yellow: options.yellow,
+      plan: options.plan,
+      passthrough,
+      cwd,
+      env: process.env,
+    });
+    if (harness === "claude" && process.env.CLAUDE_CODE_MAX_OUTPUT_TOKENS === undefined) {
+      plan.envSet.CLAUDE_CODE_MAX_OUTPUT_TOKENS = DEFAULT_GAMMA_CLAUDE_MAX_OUTPUT_TOKENS;
+    }
+
+    writeNote(`${gammaStartupLine(AGENT_LABELS[harness], client.signer.address, balance?.remaining_usd)}\n`);
+
+    if (options.dryRun) {
+      const env = Object.fromEntries(
+        Object.entries(plan.envSet).map(([k, v]) => [k, v === DRY_RUN_GAMMA_TOKEN ? "<session-token>" : v]),
+      );
+      process.stdout.write(
+        `${JSON.stringify(
+          {
+            harness,
+            command: plan.command,
+            args: plan.args,
+            env,
+            unsetEnv: plan.envUnset,
+            cwd,
+            sessionId,
+            toolSurface: "none",
+            inference: "gamma",
+            remoteControl: false,
+            gamma: {
+              hotkey: maskHotkey(client.signer.address),
+              scheme: client.signer.scheme,
+              apiBase: client.discovery.apiBase,
+              receiver: maskHotkey(client.discovery.receiver),
+              balanceUsd: formatBalanceUsd(balance?.remaining_usd) ?? null,
+            },
+          },
+          null,
+          2,
+        )}\n`,
+      );
+      return;
+    }
+
+    const explicitLaunchTitle = options.name?.trim() || record?.explicitLaunchTitle;
+    nextRecord = {
+      id: sessionId,
+      harness,
+      endpointId: "gamma",
+      endpointSlug: "gamma",
+      harnessSessionId,
+      cwd: record?.cwd ?? (transcript ? cwd : process.cwd()),
+      worktree: worktreePath,
+      model,
+      createdAt: record?.createdAt ?? now,
+      lastLaunchedAt: now,
+      launches: (record?.launches ?? 0) + 1,
+      ...(explicitLaunchTitle ? { explicitLaunchTitle } : {}),
+    };
+    await writeSession(nextRecord);
+
+    exitCode = await runInTerminal(plan, cwd);
+  } finally {
+    await gammaProxy?.close();
+    if (nextRecord) {
+      await writeSession({ ...nextRecord, endedAt: new Date().toISOString(), exitCode }).catch(() => {});
+    }
+  }
+  process.exitCode = exitCode ?? 1;
+}
+
 /** Launches a coding harness against a Ditto inference endpoint with a temporary key. */
 export async function launchHarness(harness: Harness, rawArgs: string[], options: LaunchOptions): Promise<void> {
   // An explicit empty value (often an unset shell variable) still requests
@@ -656,6 +853,12 @@ export async function launchHarness(harness: Harness, rawArgs: string[], options
     if (!record.harnessSessionId) resumeLast = true;
   }
 
+  const credential = await resolveCredential();
+  if (credential.kind === "hotkey") {
+    await launchHotkeyHarness(harness, credential.stored, probe.command, passthrough, options, record, transcript, resumeLast);
+    return;
+  }
+
   options = {
     ...options,
     cliproxy: options.cliproxy ?? (options.mcpOnly !== undefined ? false : record?.cliproxy),
@@ -710,34 +913,7 @@ export async function launchHarness(harness: Harness, rawArgs: string[], options
   // never guessed. grok has no version-specific prompts.
   const harnessVersionProbe = harness === "grok" || MCP_ONLY_HARNESSES.includes(harness) ? Promise.resolve(undefined) : readHarnessVersion(probe.command);
 
-  let cwd = process.cwd();
-  let worktreePath: string | undefined;
-  if (options.cwd) {
-    // An explicit directory wins over the saved session's; rebind the record
-    // so later plain `--resume` runs follow the session to its new home.
-    cwd = path.resolve(options.cwd);
-    if (!(await isDirectory(cwd))) throw new Error(`cwd ${cwd} does not exist`);
-    if (record) {
-      record.cwd = cwd;
-      delete record.worktree;
-    }
-  } else if (transcript && (await transcriptCwd(transcript))) {
-    // `claude --resume <id>` only finds a session from the directory it ran in.
-    cwd = (await transcriptCwd(transcript)) as string;
-    if (record?.worktree && canonicalCwd(record.worktree) === canonicalCwd(cwd)) worktreePath = record.worktree;
-    if (canonicalCwd(cwd) !== canonicalCwd(process.cwd())) log(`resuming in ${c("bold", cwd)}, where this session ran`);
-  } else if (record) ({ cwd, worktree: worktreePath } = await resolveResumeCwd(record));
-  if (options.worktree !== undefined && options.worktree !== false) {
-    const name = typeof options.worktree === "string" ? options.worktree : defaultWorktreeName(harness);
-    if (options.dryRun) {
-      log(`would create worktree .worktrees/${name}`);
-    } else {
-      const wt = await ensureWorktree(process.cwd(), name);
-      log(`${wt.created ? "created" : "reusing"} worktree ${c("bold", wt.path)} ${c("dim", `(branch ${wt.branch})`)}`);
-      cwd = wt.path;
-      worktreePath = wt.path;
-    }
-  }
+  const { cwd, worktreePath } = await resolveLaunchCwd(harness, options, record, transcript);
 
   // With no --endpoint (and no resumed session's endpoint), a repository that
   // declares `repository.default_endpoint` in .ditto/config.toml picks the

@@ -129,7 +129,7 @@ export function registerGammaCommands(program: Command, addExamples: (cmd: Comma
   addExamples(gamma, `  heyditto gamma info                               # your hotkey, Ditto's publisher hotkey, how to fund it
   heyditto gamma balance
   heyditto gamma models --wallet my_wallet --hotkey ditto_pay
-  heyditto login --hotkey my_wallet/ditto_pay        # then: heyditto chat, search, fetch
+  heyditto login --hotkey my_wallet/ditto_pay        # then: heyditto chat, claude, codex, search, fetch
 
 The hotkey is the account: spend gamma at Ditto's publisher hotkey with btcli
 and the signing hotkey is credited in USD (1 gamma = 1 USD). Every request is
