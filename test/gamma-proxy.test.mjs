@@ -13,8 +13,10 @@ import { verifyRequest } from "../dist/gamma/btauth.js";
 import { discover, UntrustedOriginError } from "../dist/gamma/client.js";
 import { loadHotkey } from "../dist/gamma/hotkey.js";
 import {
+  adaptiveClaudeMaxOutputTokens,
   EMPTY_BALANCE_MESSAGE,
   formatBalanceUsd,
+  formatInsufficientBalanceMessage,
   gammaStartupLine,
   maskHotkey,
   startGammaProxy,
@@ -71,6 +73,8 @@ async function startMockGammaRouter({
   receiver = BOB_SR,
   balanceUsd = "1.47",
   force402 = false,
+  body402 = undefined,
+  pricingModels = undefined,
   streamDelayMs = 0,
 } = {}) {
   const seen = new Set();
@@ -91,7 +95,13 @@ async function startMockGammaRouter({
         publishers: [{ netuid: 118, hotkey: receiver }],
         payments: [{ type: "gamma", signature: "btauth/1", balance: `${base}/balance` }],
         services: [{ type: "openapi", endpoint: `${base}/openapi.json` }],
+        ...(pricingModels ? { pricing: `${base}/pricing.json` } : {}),
       }));
+      return;
+    }
+    if (url.pathname === "/pricing.json") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ default_model: "openai/gpt-6-luna", models: pricingModels ?? [] }));
       return;
     }
     if (url.pathname === "/openapi.json") {
@@ -145,7 +155,7 @@ async function startMockGammaRouter({
 
     if (force402 && url.pathname !== "/v1/models") {
       res.writeHead(402, { "content-type": "application/json" });
-      res.end(JSON.stringify({ error: "insufficient_balance", message: "This hotkey's Ditto balance is used up." }));
+      res.end(JSON.stringify(body402 ?? { error: "insufficient_balance", message: "This hotkey's Ditto balance is used up." }));
       return;
     }
 
@@ -765,6 +775,141 @@ console.log(JSON.stringify({ base, status: res.status, hasOk: text.includes('"de
       "/v1/responses",
     ]);
     assert.ok(router.requests.every((r) => r.verified.hotkey === ALICE_SR));
+  } finally {
+    await router.close();
+  }
+});
+
+test("adaptiveClaudeMaxOutputTokens scales cap with balance and model price", () => {
+  const pricing = {
+    default_model: "openai/gpt-6-luna",
+    models: [
+      { id: "anthropic/claude-opus-5.5", input_usd: 4.6, output_usd: 23 },
+      { id: "anthropic/claude-sonnet-5.5", input_usd: 2.3, output_usd: 11.5 },
+      { id: "anthropic/claude-haiku-5.5", input_usd: 0.115, output_usd: 0.575 },
+      { id: "anthropic/claude-mythos-5", input_usd: 11.5, output_usd: 57.5 },
+    ],
+  };
+  assert.equal(adaptiveClaudeMaxOutputTokens("2.00", undefined, pricing), 16384);
+  assert.equal(adaptiveClaudeMaxOutputTokens("1.47", undefined, pricing), 16384);
+  assert.equal(adaptiveClaudeMaxOutputTokens("0.94", undefined, pricing), 11264);
+  assert.equal(adaptiveClaudeMaxOutputTokens("0.50", undefined, pricing), 6144);
+  assert.equal(adaptiveClaudeMaxOutputTokens("0.20", undefined, pricing), 2048);
+  assert.equal(adaptiveClaudeMaxOutputTokens("0.05", undefined, pricing), 1024);
+  assert.equal(adaptiveClaudeMaxOutputTokens("0.50", "claude-sonnet-5-5", pricing), 12288);
+  assert.equal(adaptiveClaudeMaxOutputTokens("0.50", "claude-haiku-5-5", pricing), 16384);
+  assert.equal(adaptiveClaudeMaxOutputTokens("1.32", "anthropic/claude-mythos-5", pricing), 6144);
+  assert.equal(adaptiveClaudeMaxOutputTokens(undefined, undefined, pricing), 16384);
+  assert.equal(adaptiveClaudeMaxOutputTokens("0.50", undefined, undefined), 6144);
+});
+
+test("formatInsufficientBalanceMessage maps hold refusals accurately and never mislabels funded hotkeys as empty", async () => {
+  // Truly empty balance keeps fallback empty message.
+  assert.equal(
+    formatInsufficientBalanceMessage(JSON.stringify({ error: "insufficient_balance", message: "used up", balance_usd: "0", available_usd: "0", required_usd: "0.50", model: "anthropic/claude-opus-5.5" })),
+    EMPTY_BALANCE_MESSAGE,
+  );
+  // Funded hotkey below hold surfaces exact floor balance, ceil hold, model, and smaller-model hint.
+  assert.equal(
+    formatInsufficientBalanceMessage(JSON.stringify({ error: "insufficient_balance", message: "below", balance_usd: "1.321", available_usd: "1.321", required_usd: "1.324", model: "anthropic/claude-opus-5.5" })),
+    "balance $1.32 is below this request's hold of $1.33 (anthropic/claude-opus-5.5). Fund more with `heyditto gamma fund`, or use a smaller model with -m claude-sonnet-5-5",
+  );
+  // Sub-cent positive balance prints <$0.01 instead of $0.00.
+  assert.equal(
+    formatInsufficientBalanceMessage(JSON.stringify({ error: "insufficient_balance", message: "below", balance_usd: "0.004", available_usd: "0.004", required_usd: "0.02", model: "anthropic/claude-sonnet-5.5" })),
+    "balance <$0.01 is below this request's hold of $0.02 (anthropic/claude-sonnet-5.5). Fund more with `heyditto gamma fund`, or use a smaller model with -m claude-haiku-5-5",
+  );
+  // Haiku omits smaller-model suggestion.
+  assert.equal(
+    formatInsufficientBalanceMessage(JSON.stringify({ error: "insufficient_balance", message: "below", balance_usd: "0.01", available_usd: "0.01", required_usd: "0.03", model: "anthropic/claude-haiku-5.5" })),
+    "balance $0.01 is below this request's hold of $0.03 (anthropic/claude-haiku-5.5). Fund more with `heyditto gamma fund`",
+  );
+  // In-flight hold refusal explains available vs held clearly.
+  assert.match(
+    formatInsufficientBalanceMessage(JSON.stringify({ error: "insufficient_balance", message: "held", balance_usd: "1.00", available_usd: "0.40", held_usd: "0.60", required_usd: "0.55", model: "anthropic/claude-opus-5.5" })),
+    /available balance \$0\.40 \(\$0\.60 held by in-flight requests\) is below this request's hold of \$0\.55 \(anthropic\/claude-opus-5\.5\)/,
+  );
+
+  // End-to-end through startGammaProxy on both Anthropic and OpenAI wires.
+  const router = await startMockGammaRouter({
+    balanceUsd: "1.32",
+    force402: true,
+    body402: {
+      error: "insufficient_balance",
+      message: "This hotkey's balance ($1.32) is below this request's hold of $1.45 (anthropic/claude-opus-5.5).",
+      balance_usd: "1.32",
+      available_usd: "1.32",
+      required_usd: "1.45",
+      model: "anthropic/claude-opus-5.5",
+    },
+  });
+  try {
+    const alice = await loadHotkey({ hotkeyUri: "//Alice" }, true);
+    const discovery = await discover({ servicesUrl: router.servicesUrl, allowUntrustedOrigin: true });
+    const proxy = await startGammaProxy({
+      client: { discovery, signer: alice.signer, hotkeyName: "alice" },
+    });
+    try {
+      const claudeRes = await fetch(`${proxy.baseUrl}/v1/messages`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${proxy.token}`, "content-type": "application/json" },
+        body: JSON.stringify({ model: "claude-opus-5-5", max_tokens: 16384, messages: [{ role: "user", content: "hi" }] }),
+      });
+      assert.equal(claudeRes.status, 402);
+      const claudeErr = await claudeRes.json();
+      assert.equal(
+        claudeErr.error.message,
+        "balance $1.32 is below this request's hold of $1.45 (anthropic/claude-opus-5.5). Fund more with `heyditto gamma fund`, or use a smaller model with -m claude-sonnet-5-5",
+      );
+
+      const codexRes = await fetch(`${proxy.baseUrl}/v1/responses`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${proxy.token}`, "content-type": "application/json" },
+        body: JSON.stringify({ model: "gpt-6.3-astra", input: [] }),
+      });
+      assert.equal(codexRes.status, 402);
+      const codexErr = await codexRes.json();
+      assert.match(codexErr.error.message, /balance \$1\.32 is below this request's hold of \$1\.45/);
+    } finally {
+      await proxy.close();
+    }
+  } finally {
+    await router.close();
+  }
+});
+
+test("heyditto claude --dry-run sets adaptive CLAUDE_CODE_MAX_OUTPUT_TOKENS for small balances and respects caller overrides", async () => {
+  const router = await startMockGammaRouter({
+    balanceUsd: "0.50",
+    pricingModels: [
+      { id: "anthropic/claude-opus-5.5", input_usd: 4.6, output_usd: 23 },
+      { id: "anthropic/claude-sonnet-5.5", input_usd: 2.3, output_usd: 11.5 },
+    ],
+  });
+  const home = tmpdir("heyditto-gamma-adaptive-");
+  const configDir = path.join(home, ".heyditto");
+  const wallets = path.join(home, ".bittensor", "wallets");
+  writeWallet(wallets, "w", "h", { secretPhrase: `${DEV_PHRASE}//Alice`, ss58Address: ALICE_SR });
+  try {
+    const env = { HOME: home, DITTO_CONFIG_DIR: configDir, CLAUDE_CONFIG_DIR: path.join(home, ".claude") };
+    const login = await runCLI([
+      "login", "--hotkey", "w/h", "--wallet-path", wallets,
+      "--services", router.servicesUrl, "--allow-untrusted-origin",
+      "--no-bind", "--accept-terms",
+    ], env);
+    assert.equal(login.status, 0, login.stderr);
+
+    const opusDry = await runCLI(["claude", "--dry-run", "--session", "adapt-1"], env);
+    assert.equal(opusDry.status, 0, opusDry.stderr);
+    assert.equal(JSON.parse(opusDry.stdout).env.CLAUDE_CODE_MAX_OUTPUT_TOKENS, "6144");
+
+    const sonnetDry = await runCLI(["claude", "--dry-run", "--session", "adapt-2", "-m", "claude-sonnet-5-5"], env);
+    assert.equal(sonnetDry.status, 0, sonnetDry.stderr);
+    assert.equal(JSON.parse(sonnetDry.stdout).env.CLAUDE_CODE_MAX_OUTPUT_TOKENS, "12288");
+
+    const explicitDry = await runCLI(["claude", "--dry-run", "--session", "adapt-3"], { ...env, CLAUDE_CODE_MAX_OUTPUT_TOKENS: "4096" });
+    assert.equal(explicitDry.status, 0, explicitDry.stderr);
+    assert.equal(JSON.parse(explicitDry.stdout).env.CLAUDE_CODE_MAX_OUTPUT_TOKENS, undefined);
   } finally {
     await router.close();
   }

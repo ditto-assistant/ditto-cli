@@ -244,12 +244,19 @@ export async function signedFetch(c: SignedClient, method: string, url: URL, bod
   return { status: res.status, headers: res.headers, text: "", body: res };
 }
 
-function parseError(text: string): { code?: string; message?: string } {
+function parseError(text: string): { code?: string; message?: string; balanceUsd?: number; availableUsd?: number } {
   try {
-    const j = JSON.parse(text) as { error?: unknown; message?: unknown; code?: unknown };
-    if (typeof j.error === "string") return { code: j.error, message: typeof j.message === "string" ? j.message : undefined };
+    const j = JSON.parse(text) as { error?: unknown; message?: unknown; code?: unknown; balance_usd?: unknown; available_usd?: unknown };
+    const num = (v: unknown): number | undefined => {
+      if (typeof v !== "string" && typeof v !== "number") return undefined;
+      const n = Number(v);
+      return Number.isFinite(n) && n >= 0 ? n : undefined;
+    };
+    const balanceUsd = num(j.balance_usd);
+    const availableUsd = num(j.available_usd);
+    if (typeof j.error === "string") return { code: j.error, message: typeof j.message === "string" ? j.message : undefined, balanceUsd, availableUsd };
     // Ditto's generic API errors: {"message": "...", "code": "..."}.
-    if (j.error == null && typeof j.code === "string") return { code: j.code, message: typeof j.message === "string" ? j.message : undefined };
+    if (j.error == null && typeof j.code === "string") return { code: j.code, message: typeof j.message === "string" ? j.message : undefined, balanceUsd, availableUsd };
     if (j.error && typeof j.error === "object") {
       const e = j.error as { code?: unknown; type?: unknown; message?: unknown };
       return { code: typeof e.code === "string" ? e.code : typeof e.type === "string" ? e.type : undefined, message: typeof e.message === "string" ? e.message : undefined };
@@ -261,8 +268,12 @@ function parseError(text: string): { code?: string; message?: string } {
 function insufficient(c: SignedClient, text: string): InsufficientBalanceError {
   const e = parseError(text);
   const server = e.message ?? "insufficient_balance";
+  const hasFunds = (e.balanceUsd ?? e.availableUsd ?? 0) > 0;
+  const headline = hasFunds
+    ? `This hotkey (${c.signer.address}) does not have enough available Ditto balance to pay for this request (HTTP 402 insufficient_balance).`
+    : `This hotkey (${c.signer.address}) has no Ditto balance to pay for this request (HTTP 402 insufficient_balance).`;
   return new InsufficientBalanceError([
-    `This hotkey (${c.signer.address}) has no Ditto balance to pay for this request (HTTP 402 insufficient_balance).`,
+    headline,
     `Ditto said: ${server}`,
     "Mint gamma and spend it at Ditto's publisher hotkey, then wait about 10 finalized blocks:",
     fundingHelp(c.discovery, c.hotkeyName),
@@ -337,13 +348,48 @@ export async function listModels(c: SignedClient): Promise<{ raw: unknown; ids: 
   return { raw, ids: (raw.data ?? []).map((m) => m.id).filter((id): id is string => typeof id === "string") };
 }
 
+export interface GammaModelPrice {
+  id: string;
+  input_usd: number;
+  output_usd: number;
+  cached_input_usd?: number;
+}
+
+export interface GammaPricingDocument {
+  default_model?: string;
+  models: GammaModelPrice[];
+}
+
+/** Fetches GET <pricingUrl> (public, no signature needed). Returns undefined on failure. */
+export async function fetchPricing(d: Discovery): Promise<GammaPricingDocument | undefined> {
+  if (!d.pricingUrl) return undefined;
+  let url: URL;
+  try { url = new URL(d.pricingUrl); } catch { return undefined; }
+  if (!isTrustedOrigin(url) && !d.allowUntrustedOrigin) return undefined;
+  try {
+    const doc = await getJSON(url, "pricing document") as { default_model?: unknown; models?: unknown };
+    const models = Array.isArray(doc?.models)
+      ? doc.models.filter((m): m is GammaModelPrice =>
+          Boolean(m) &&
+          typeof (m as GammaModelPrice).id === "string" &&
+          typeof (m as GammaModelPrice).input_usd === "number" &&
+          Number.isFinite((m as GammaModelPrice).input_usd) &&
+          typeof (m as GammaModelPrice).output_usd === "number" &&
+          Number.isFinite((m as GammaModelPrice).output_usd))
+      : [];
+    return {
+      default_model: typeof doc?.default_model === "string" && doc.default_model ? doc.default_model : undefined,
+      models,
+    };
+  } catch {
+    return undefined;
+  }
+}
+
 /** The pricing document's default model, the model a request should name when the user named none. */
 export async function defaultModel(d: Discovery): Promise<string | undefined> {
-  if (!d.pricingUrl) return undefined;
-  try {
-    const p = await getJSON(new URL(d.pricingUrl), "pricing document") as { default_model?: unknown };
-    return typeof p.default_model === "string" && p.default_model ? p.default_model : undefined;
-  } catch { return undefined; }
+  const p = await fetchPricing(d);
+  return p?.default_model;
 }
 
 export function validSessionId(id: string): boolean { return SESSION_PATTERN.test(id); }

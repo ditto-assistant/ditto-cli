@@ -648,9 +648,10 @@ async function launchHotkeyHarness(
   if (options.keepKey) throw new Error("--keep-key applies to a Ditto API-key login; hotkey launches use a local signing proxy and mint no API key");
   if (options.remoteTransport === "channels") throw new Error("MCP Channels requires a Ditto API-key login (run `heyditto login`)");
 
-  const [{ storedHotkeyClient }, { fetchBalance }, {
+  const [{ storedHotkeyClient }, { fetchBalance, fetchPricing }, {
     DRY_RUN_GAMMA_PROXY_URL,
     DRY_RUN_GAMMA_TOKEN,
+    adaptiveClaudeMaxOutputTokens,
     formatBalanceUsd,
     gammaStartupLine,
     maskHotkey,
@@ -662,8 +663,10 @@ async function launchHotkeyHarness(
   ]);
 
   const client = await storedHotkeyClient(stored);
-  const [balance, harnessVersion] = await Promise.all([
+  const needsAdaptiveOutput = harness === "claude" && process.env.CLAUDE_CODE_MAX_OUTPUT_TOKENS === undefined;
+  const [balance, pricing, harnessVersion] = await Promise.all([
     fetchBalance(client.discovery, client.signer.address).catch(() => undefined),
+    needsAdaptiveOutput ? fetchPricing(client.discovery).catch(() => undefined) : Promise.resolve(undefined),
     readHarnessVersion(probeCommand),
   ]);
 
@@ -707,7 +710,9 @@ async function launchHotkeyHarness(
       env: process.env,
     });
     if (harness === "claude" && process.env.CLAUDE_CODE_MAX_OUTPUT_TOKENS === undefined) {
-      plan.envSet.CLAUDE_CODE_MAX_OUTPUT_TOKENS = DEFAULT_GAMMA_CLAUDE_MAX_OUTPUT_TOKENS;
+      plan.envSet.CLAUDE_CODE_MAX_OUTPUT_TOKENS = String(
+        adaptiveClaudeMaxOutputTokens(balance?.remaining_usd, model, pricing),
+      );
     }
 
     writeNote(`${gammaStartupLine(AGENT_LABELS[harness], client.signer.address, balance?.remaining_usd)}\n`);

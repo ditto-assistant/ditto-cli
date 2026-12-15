@@ -12,7 +12,7 @@ import { randomBytes, timingSafeEqual } from "node:crypto";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { HEADER_CRYPTO, HEADER_HOTKEY, HEADER_NONCE, HEADER_RECEIVER, HEADER_SIGNATURE, HEADER_VERSION, signRequest } from "./btauth.js";
-import { apiURL, isTrustedOrigin, type SignedClient, UntrustedOriginError } from "./client.js";
+import { apiURL, type GammaPricingDocument, isTrustedOrigin, type SignedClient, UntrustedOriginError } from "./client.js";
 
 export const DRY_RUN_GAMMA_PROXY_URL = "http://127.0.0.1:<gamma-proxy>";
 export const DRY_RUN_GAMMA_TOKEN = "<gamma-session-token>";
@@ -97,6 +97,132 @@ export function formatBalanceUsd(raw: string | undefined): string | undefined {
   const n = Number(raw);
   if (!Number.isFinite(n) || n < 0) return undefined;
   return `$${n.toFixed(2)}`;
+}
+
+/** Adaptive CLAUDE_CODE_MAX_OUTPUT_TOKENS bounds for hotkey launches. */
+export const MIN_GAMMA_CLAUDE_MAX_OUTPUT_TOKENS = 1024;
+export const MAX_GAMMA_CLAUDE_MAX_OUTPUT_TOKENS = 16384;
+const ADAPTIVE_OUTPUT_BALANCE_SHARE = 0.3;
+const ADAPTIVE_OUTPUT_STEP = 1024;
+const DEFAULT_CLAUDE_MODEL_SLUG = "anthropic/claude-opus-5.5";
+
+function normalizeModelSlug(model: string | undefined): string {
+  const raw = model?.trim().toLowerCase() ?? "";
+  if (!raw) return DEFAULT_CLAUDE_MODEL_SLUG;
+  if (raw === "opus") return "anthropic/claude-opus-5.5";
+  if (raw === "sonnet") return "anthropic/claude-sonnet-5.5";
+  if (raw === "haiku") return "anthropic/claude-haiku-5.5";
+  const stripped = raw.replace(/-(\d{8}|\d{4}-\d{2}-\d{2})$/, "");
+  if (stripped.includes("/")) return stripped;
+  if (stripped.startsWith("claude-")) {
+    return `anthropic/${stripped.replace(/(\d)-(\d)/g, "$1.$2")}`;
+  }
+  return stripped;
+}
+
+function outputUsdPerMillionFor(model: string | undefined, pricing?: GammaPricingDocument): number {
+  const slug = normalizeModelSlug(model);
+  if (pricing?.models?.length) {
+    const exact = pricing.models.find((m) => m.id.toLowerCase() === slug);
+    if (exact && exact.output_usd > 0) return exact.output_usd;
+    const base = slug.split(":", 1)[0]!;
+    const byBase = pricing.models.find((m) => m.id.toLowerCase() === base);
+    if (byBase && byBase.output_usd > 0) return byBase.output_usd;
+  }
+  if (slug.includes("haiku")) return 1.0;
+  if (slug.includes("sonnet")) return 11.5;
+  if (slug.includes("mythos") || slug.includes("fable")) return 57.5;
+  return 23.0;
+}
+
+/**
+ * Picks CLAUDE_CODE_MAX_OUTPUT_TOKENS for a hotkey launch from the current USD
+ * balance and model output price so the output hold stays a modest share of
+ * the balance while leaving room for prompt input and multi-turn work.
+ */
+export function adaptiveClaudeMaxOutputTokens(
+  remainingUsd: string | undefined,
+  model: string | undefined,
+  pricing?: GammaPricingDocument,
+): number {
+  if (remainingUsd === undefined || remainingUsd.trim() === "") return MAX_GAMMA_CLAUDE_MAX_OUTPUT_TOKENS;
+  const balance = Number(remainingUsd);
+  if (!Number.isFinite(balance) || balance < 0) return MAX_GAMMA_CLAUDE_MAX_OUTPUT_TOKENS;
+  const outputPrice = outputUsdPerMillionFor(model, pricing);
+  if (!Number.isFinite(outputPrice) || outputPrice <= 0) return MAX_GAMMA_CLAUDE_MAX_OUTPUT_TOKENS;
+  const rawTokens = Math.floor(((balance * ADAPTIVE_OUTPUT_BALANCE_SHARE) / outputPrice) * 1_000_000);
+  const stepped = Math.floor(rawTokens / ADAPTIVE_OUTPUT_STEP) * ADAPTIVE_OUTPUT_STEP;
+  return Math.max(MIN_GAMMA_CLAUDE_MAX_OUTPUT_TOKENS, Math.min(MAX_GAMMA_CLAUDE_MAX_OUTPUT_TOKENS, stepped));
+}
+
+function parseNonNegNumber(raw: unknown): number | undefined {
+  if (typeof raw !== "string" && typeof raw !== "number") return undefined;
+  if (typeof raw === "string" && raw.trim() === "") return undefined;
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 0 ? n : undefined;
+}
+
+function formatFloorUsd(n: number): string {
+  const cents = Math.floor(n * 100 + 1e-9);
+  if (n > 0 && cents === 0) return "<$0.01";
+  return `$${(cents / 100).toFixed(2)}`;
+}
+
+function formatCeilUsd(n: number): string {
+  if (n <= 0) return "$0.00";
+  const cents = Math.ceil(n * 100 - 1e-9);
+  return `$${(cents / 100).toFixed(2)}`;
+}
+
+function smallerModelHint(model: string | undefined): string {
+  const lower = (model ?? "").toLowerCase();
+  if (lower.includes("haiku") || lower.includes("luna") || lower.includes("flash") || lower.includes("mini")) {
+    return "";
+  }
+  if (lower.includes("sonnet")) {
+    return ", or use a smaller model with -m claude-haiku-5-5";
+  }
+  return ", or use a smaller model with -m claude-sonnet-5-5";
+}
+
+/**
+ * Turns Ditto Router's HTTP 402 insufficient_balance response body into an
+ * accurate user-facing error message. Only reports an empty balance when the
+ * balance is actually empty (or unknown); when the hotkey has funds that are
+ * below this request's hold, surfaces the exact balance, hold, and model.
+ */
+export function formatInsufficientBalanceMessage(rawBody: string, fallbackEmptyMessage = EMPTY_BALANCE_MESSAGE): string {
+  let parsed: Record<string, unknown> | undefined;
+  try {
+    const v = JSON.parse(rawBody);
+    if (v && typeof v === "object") parsed = v as Record<string, unknown>;
+  } catch {
+    return fallbackEmptyMessage;
+  }
+  if (!parsed) return fallbackEmptyMessage;
+
+  const balance = parseNonNegNumber(parsed.balance_usd);
+  const available = parseNonNegNumber(parsed.available_usd) ?? balance;
+  const held = parseNonNegNumber(parsed.held_usd) ?? 0;
+  const required = parseNonNegNumber(parsed.required_usd);
+  const model = typeof parsed.model === "string" && parsed.model.trim() ? parsed.model.trim() : undefined;
+
+  if (required !== undefined && required > 0 && available !== undefined) {
+    const total = balance ?? available;
+    if (total === 0 && held === 0) return fallbackEmptyMessage;
+    const modelPart = model ? ` (${model})` : "";
+    const alt = smallerModelHint(model);
+    if (held > 0 && balance !== undefined && balance >= required) {
+      return `available balance ${formatFloorUsd(available)} (${formatCeilUsd(held)} held by in-flight requests) is below this request's hold of ${formatCeilUsd(required)}${modelPart}. Wait for running requests to finish, fund more with \`heyditto gamma fund\`${alt}`;
+    }
+    return `balance ${formatFloorUsd(available)} is below this request's hold of ${formatCeilUsd(required)}${modelPart}. Fund more with \`heyditto gamma fund\`${alt}`;
+  }
+
+  const serverMessage = typeof parsed.message === "string" ? parsed.message.trim() : "";
+  if (serverMessage && /below\b|hold\b/i.test(serverMessage)) {
+    return `${serverMessage} Fund more with \`heyditto gamma fund\`.`;
+  }
+  return fallbackEmptyMessage;
 }
 
 /** One tidy startup line for hotkey-billed harness launches (never prints a full SS58). */
@@ -345,10 +471,10 @@ export async function startGammaProxy(config: GammaProxyConfig): Promise<GammaPr
       });
 
       if (upstream.status === 402) {
-        // Consume upstream body so keep-alive sockets stay clean.
-        await upstream.arrayBuffer().catch(() => {});
+        const raw402 = Buffer.from(await upstream.arrayBuffer().catch(() => new ArrayBuffer(0))).toString("utf8");
         const type = isAnthropicPath(pathname) ? "api_error" : "insufficient_balance";
-        writeProxyError(res, pathname, 402, type, emptyBalanceMessage);
+        const message = formatInsufficientBalanceMessage(raw402, emptyBalanceMessage);
+        writeProxyError(res, pathname, 402, type, message);
         return;
       }
 
