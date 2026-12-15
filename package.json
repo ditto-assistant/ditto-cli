@@ -1,6 +1,6 @@
 {
   "name": "@heyditto/cli",
-  "version": "3.56.1",
+  "version": "3.57.0",
   "description": "HeyDitto (Ditto AI Memory) CLI: save, search, and explore your HeyDitto memory graph from the command line.",
   "type": "module",
   "bin": {
