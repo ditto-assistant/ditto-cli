@@ -22,10 +22,11 @@ import crypto from "node:crypto";
 import { readFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import type { KeyringPair } from "@polkadot/keyring/types";
 import { hexToU8a, isHex, u8aToHex } from "@polkadot/util";
 import { cryptoWaitReady, naclDecrypt, signatureVerify } from "@polkadot/util-crypto";
 import type { BtauthScheme } from "./btauth.js";
-import { isAddress, isSafeKeyName, normalizeAddress, signerFromKeyfile } from "./hotkey.js";
+import { isAddress, isSafeKeyName, keypairFromKeyfile, normalizeAddress } from "./hotkey.js";
 import { shellQuote } from "../terminal-text.js";
 
 /** What `POST /v1/gamma/account/bind-challenges` answers. */
@@ -92,8 +93,8 @@ export async function verifyColdkeySignature(message: string, signature: string,
 }
 
 /** A btcli wallet's directory, from its name and the wallets directory. */
-export function coldkeyWalletDir(wallet: string, walletPath: string | undefined, env: NodeJS.ProcessEnv = process.env): string {
-  if (!isSafeKeyName(wallet)) throw new Error("--coldkey-wallet is a btcli wallet name, not a path");
+export function coldkeyWalletDir(wallet: string, walletPath: string | undefined, env: NodeJS.ProcessEnv = process.env, flagName = "--coldkey-wallet"): string {
+  if (!isSafeKeyName(wallet)) throw new Error(`${flagName} is a btcli wallet name, not a path`);
   const root = (walletPath || env.BT_WALLET_PATH || path.join(os.homedir(), ".bittensor", "wallets")).replace(/^~(?=$|[\\/])/, os.homedir());
   return path.join(path.resolve(root), wallet);
 }
@@ -130,10 +131,10 @@ export function canDecryptColdkey(): boolean {
 export class WrongColdkeyPasswordError extends Error {}
 
 /** The NaCl-encrypted coldkey file's JSON, or a refusal naming the next step. Never quotes the file. */
-async function openColdkeyFile(data: Buffer, label: string, password: () => Promise<string>): Promise<Buffer> {
+async function openColdkeyFile(data: Buffer, label: string, password: () => Promise<string>, fallbackHint = "sign the message with `btcli wallet sign` and pass --coldkey-signature instead"): Promise<Buffer> {
   const head = data.subarray(0, 16).toString("latin1");
   if (head.startsWith("$ANSIBLE_VAULT") || head.startsWith("gAAAAA")) {
-    throw new Error(`${label} uses an old btcli encryption format that heyditto cannot read. Sign the message with \`btcli wallet sign\` and pass --coldkey-signature instead`);
+    throw new Error(`${label} uses an old btcli encryption format that heyditto cannot read. ${fallbackHint[0]!.toUpperCase()}${fallbackHint.slice(1)}`);
   }
   if (!head.startsWith(NACL_PREFIX)) {
     // An unencrypted coldkey (btcli --no-use-password) is plain JSON.
@@ -141,7 +142,7 @@ async function openColdkeyFile(data: Buffer, label: string, password: () => Prom
     throw new Error(`${label} is not a btcli coldkey file`);
   }
   if (!canDecryptColdkey()) {
-    throw new Error(`decrypting ${label} needs Node.js 24.7 or newer (for argon2); sign the message with \`btcli wallet sign\` and pass --coldkey-signature instead`);
+    throw new Error(`decrypting ${label} needs Node.js 24.7 or newer (for argon2); ${fallbackHint}`);
   }
   const body = data.subarray(NACL_PREFIX.length);
   if (body.length <= 24 + 16) throw new Error(`${label} is too short to be an encrypted btcli coldkey`);
@@ -164,6 +165,51 @@ async function openColdkeyFile(data: Buffer, label: string, password: () => Prom
   }
 }
 
+/**
+ * Loads the wallet's coldkey file as a Polkadot KeyringPair for one operation,
+ * verifying it matches `expected`, and zeroes the decrypted plaintext buffer
+ * before invoking `fn`. Supports both `$NACL`-encrypted and unencrypted JSON
+ * btcli coldkey files.
+ */
+export async function withColdkeyPair<T>(
+  walletDir: string,
+  expected: string,
+  password: () => Promise<string>,
+  fn: (pair: KeyringPair, scheme: BtauthScheme, address: string) => Promise<T>,
+  fallbackHint?: string,
+): Promise<T> {
+  const file = path.join(walletDir, "coldkey");
+  let data: Buffer;
+  try { data = await readFile(file); } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    throw new Error(code === "ENOENT" ? `no btcli coldkey file at ${file}` : `could not read ${file} (${code ?? "error"})`);
+  }
+  const plain = await openColdkeyFile(data, file, password, fallbackHint);
+  let pair: KeyringPair;
+  let scheme: BtauthScheme;
+  let address: string;
+  try {
+    let loaded;
+    try { loaded = await keypairFromKeyfile(plain, file); } catch (error) {
+      // keypairFromKeyfile's wording is about hotkeys; keep only that it failed.
+      throw new Error(`${file} could not be used to sign (${error instanceof Error ? error.message.replace(file, "the decrypted key").replace(/hotkey/g, "key") : "unreadable"})`);
+    }
+    if (normalizeAddress(loaded.signer.address) !== normalizeAddress(expected)) {
+      throw new Error(`${file} holds a different coldkey than expected; refusing to sign`);
+    }
+    pair = loaded.pair;
+    scheme = loaded.signer.scheme;
+    address = loaded.signer.address;
+  } finally {
+    plain.fill(0);
+  }
+  try {
+    return await fn(pair, scheme, address);
+  } finally {
+    try { pair.lock(); } catch { /* ignore */ }
+  }
+}
+
 export interface ColdkeySignature { signature: string; cryptoType: BtauthScheme; address: string }
 
 /**
@@ -173,27 +219,11 @@ export interface ColdkeySignature { signature: string; cryptoType: BtauthScheme;
  */
 export async function signWithColdkeyFile(walletDir: string, expected: string, message: string, password: () => Promise<string>): Promise<ColdkeySignature> {
   const file = path.join(walletDir, "coldkey");
-  let data: Buffer;
-  try { data = await readFile(file); } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    throw new Error(code === "ENOENT" ? `no btcli coldkey file at ${file}` : `could not read ${file} (${code ?? "error"})`);
-  }
-  const plain = await openColdkeyFile(data, file, password);
-  try {
-    let signer;
-    try { ({ signer } = await signerFromKeyfile(plain, file)); } catch (error) {
-      // signerFromKeyfile's wording is about hotkeys; keep only that it failed.
-      throw new Error(`${file} could not be used to sign (${error instanceof Error ? error.message.replace(file, "the decrypted key").replace(/hotkey/g, "key") : "unreadable"})`);
-    }
-    if (normalizeAddress(signer.address) !== normalizeAddress(expected)) {
-      throw new Error(`${file} holds coldkey ${signer.address}, not ${expected}; refusing to sign`);
-    }
-    const signature = u8aToHex(signer.sign(new TextEncoder().encode(message)));
-    if (await verifyColdkeySignature(message, signature, signer.address) !== signer.scheme) {
+  return withColdkeyPair(walletDir, expected, password, async (pair, scheme, address) => {
+    const signature = u8aToHex(pair.sign(new TextEncoder().encode(message)));
+    if (await verifyColdkeySignature(message, signature, address) !== scheme) {
       throw new Error(`${file}: the coldkey's signature failed its self-check`);
     }
-    return { signature, cryptoType: signer.scheme, address: signer.address };
-  } finally {
-    plain.fill(0);
-  }
+    return { signature, cryptoType: scheme, address };
+  });
 }

@@ -46,6 +46,7 @@
   "bugs": "https://github.com/ditto-assistant/ditto-cli/issues",
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.29.0",
+    "@polkadot/api": "17.0.2",
     "@polkadot/keyring": "14.0.3",
     "@polkadot/util": "14.0.3",
     "@polkadot/util-crypto": "14.0.3",

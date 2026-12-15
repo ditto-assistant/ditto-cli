@@ -38,8 +38,14 @@ heyditto init --name "NAME_OF_AGENT" --json
 # Or supply a key via environment
 export DITTO_API_KEY=ditto_mcp_...
 
-# Bittensor: log in with a btcli hotkey that spent SN118 gamma (btauth/1; the
-# wallet reference is saved, never the key). Then search, fetch and chat work.
+# Bittensor: fund a hotkey with SN118 gamma and log in with one command
+# (mints only the shortfall if the on-chain deposit is short, spends at Ditto,
+# waits for credit, and saves the wallet reference, never the key).
+heyditto gamma fund 2 --wallet my_wallet --hotkey my_hotkey
+heyditto gamma fund 2 --wallet my_wallet --hotkey my_hotkey --dry-run
+
+# Or log in directly with a btcli hotkey that already spent SN118 gamma
+# (btauth/1; then search, fetch, chat, and claude work).
 heyditto login --hotkey my_wallet/my_hotkey      # asks to bind to its coldkey, shows the terms
 heyditto chat "hello"
 
