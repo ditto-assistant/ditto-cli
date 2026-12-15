@@ -221,6 +221,7 @@ async function mockDittoServer(t, opts = {}) {
     balanceSequence = [{ credited_usd: "0.00", used_usd: "0.00", remaining_usd: "0.00" }],
     termsAccepted = false,
     coldkeyProof = "owner",
+    accountError = null,
   } = opts;
 
   let balanceIdx = 0;
@@ -277,7 +278,12 @@ async function mockDittoServer(t, opts = {}) {
         balanceUsd: "2.00",
         terms: { accepted: state.accepted, tosVersion: state.accepted ? TERMS.tosVersion : null, aiConsentVersion: state.accepted ? "v4" : null },
       });
-      if (u.pathname === "/v1/gamma/account" && req.method === "GET") return json(200, account());
+      if (u.pathname === "/v1/gamma/account" && req.method === "GET") {
+        if (accountError) {
+          return json(accountError.status, { error: { code: accountError.code, message: accountError.message } });
+        }
+        return json(200, account());
+      }
       if (u.pathname === "/v1/gamma/account/bind-challenges" && req.method === "POST") {
         const b = JSON.parse(text);
         const challengeId = `ch-${state.challenges.size + 1}`;
@@ -1748,6 +1754,283 @@ test("cmdGammaFund prints summary and exits 1 when saving the hotkey login throw
     } finally {
       process.exitCode = prevExit;
     }
+  }
+});
+
+test("cmdGammaFund reports login.saved: false when the account route returns an HTTP error before saving", async (t) => {
+  await cryptoWaitReady();
+
+  // 1. Text mode: GET /v1/gamma/account returns HTTP 503 (GammaHTTPError with exitCode = 1) before saveHotkeyLogin.
+  {
+    const root = tmpdir();
+    const cfgDir = withTempConfigDir(t, root);
+    const wallets = makeWallet(root);
+    const server = await mockDittoServer(t, {
+      routes: true,
+      accountError: { status: 503, code: "unavailable", message: `account store offline for ${BOB_SR}` },
+      balanceSequence: [
+        { credited_usd: "0.00", used_usd: "0.00", remaining_usd: "0.00" },
+        { credited_usd: "2.00", used_usd: "0.00", remaining_usd: "2.00" },
+      ],
+    });
+    const m = mockChain();
+    const cap = captureIO({ isTTY: false });
+    const prevExit = process.exitCode;
+    try {
+      process.exitCode = undefined;
+      await cmdGammaFund("2", {
+        wallet: "demo", hotkey: "ditto", walletPath: wallets, services: server.services,
+        allowUntrustedOrigin: true, yes: true,
+      }, cap.io, {}, { connectChain: async () => m.chain, pollIntervalMs: 1 });
+      assert.equal(process.exitCode, 1);
+      assert.match(cap.stdout, new RegExp(truncateHash(MINT_TX)));
+      assert.match(cap.stdout, new RegExp(truncateHash(SPEND_TX)));
+      assert.match(cap.stdout, /Balance: \$2\.00/);
+      assert.match(cap.stderr, /funding succeeded, but saving the hotkey login failed/);
+      assert.match(cap.stderr, /HTTP 503/);
+      assert.equal(existsSync(path.join(cfgDir, "config.json")), false, "login must not be saved when account fetch fails");
+      assertNoFullSS58(cap.stdout);
+      assertNoFullSS58(cap.stderr);
+    } finally {
+      process.exitCode = prevExit;
+    }
+  }
+
+  // 2. JSON mode: account route HTTP error before saving sets login.saved: false and records failure note.
+  {
+    const root = tmpdir();
+    const cfgDir = withTempConfigDir(t, root);
+    const wallets = makeWallet(root);
+    const server = await mockDittoServer(t, {
+      routes: true,
+      accountError: { status: 503, code: "unavailable", message: "account store offline" },
+      balanceSequence: [
+        { credited_usd: "0.00", used_usd: "0.00", remaining_usd: "0.00" },
+        { credited_usd: "2.00", used_usd: "0.00", remaining_usd: "2.00" },
+      ],
+    });
+    const m = mockChain();
+    const cap = captureIO({ isTTY: false });
+    const prevExit = process.exitCode;
+    try {
+      process.exitCode = undefined;
+      await cmdGammaFund("2", {
+        wallet: "demo", hotkey: "ditto", walletPath: wallets, services: server.services,
+        allowUntrustedOrigin: true, yes: true, output: "json",
+      }, cap.io, {}, { connectChain: async () => m.chain, pollIntervalMs: 1 });
+      assert.equal(process.exitCode, 1);
+      assert.equal(cap.stderr, "");
+      const parsed = JSON.parse(cap.stdout);
+      assert.equal(parsed.mint.txHash, MINT_TX);
+      assert.equal(parsed.spend.txHash, SPEND_TX);
+      assert.equal(parsed.balance.remaining_usd, "2.00");
+      assert.equal(parsed.login.saved, false);
+      assert.equal(parsed.login.hotkeyAccountsEnabled, false);
+      assert.equal(parsed.login.notes.length, 1);
+      assert.match(parsed.login.notes[0], /funding succeeded, but saving the hotkey login failed/);
+      assert.match(parsed.login.notes[0], /HTTP 503/);
+      assert.equal(existsSync(path.join(cfgDir, "config.json")), false, "login must not be saved when account fetch fails");
+    } finally {
+      process.exitCode = prevExit;
+    }
+  }
+
+  // 3. Post-save structured exit (terms not accepted -> exit 2) still reports login.saved: true in JSON.
+  {
+    const root = tmpdir();
+    const cfgDir = withTempConfigDir(t, root);
+    const wallets = makeWallet(root);
+    const server = await mockDittoServer(t, {
+      routes: true,
+      termsAccepted: false,
+      balanceSequence: [
+        { credited_usd: "0.00", used_usd: "0.00", remaining_usd: "0.00" },
+        { credited_usd: "2.00", used_usd: "0.00", remaining_usd: "2.00" },
+      ],
+    });
+    const m = mockChain();
+    const cap = captureIO({ isTTY: false });
+    const prevExit = process.exitCode;
+    try {
+      process.exitCode = undefined;
+      await cmdGammaFund("2", {
+        wallet: "demo", hotkey: "ditto", walletPath: wallets, services: server.services,
+        allowUntrustedOrigin: true, yes: true, output: "json",
+      }, cap.io, {}, { connectChain: async () => m.chain, pollIntervalMs: 1 });
+      assert.equal(process.exitCode, 2);
+      assert.equal(cap.stderr, "");
+      const parsed = JSON.parse(cap.stdout);
+      assert.equal(parsed.login.saved, true);
+      assert.equal(parsed.login.hotkeyAccountsEnabled, true);
+      assert.equal(existsSync(path.join(cfgDir, "config.json")), true);
+    } finally {
+      process.exitCode = prevExit;
+    }
+  }
+});
+
+test("cmdGammaFund rejects malformed or nonpositive pending journal amounts instead of substituting the current request", async (t) => {
+  await cryptoWaitReady();
+  const clock = 1_700_000_000_000;
+  const createdAt = new Date(clock).toISOString();
+
+  const writePending = (cfgDir, entry) => {
+    mkdirSync(cfgDir, { recursive: true });
+    writeFileSync(
+      path.join(cfgDir, "gamma-pending.json"),
+      JSON.stringify({ version: 1, pending: [entry] }, null, 2),
+    );
+  };
+
+  // Case A: spend_gamma with nonnumeric amountUnits must NOT fall back to current spendGammaUnits even when GammaSpent rose.
+  {
+    const root = tmpdir();
+    const cfgDir = withTempConfigDir(t, root);
+    const wallets = makeWallet(root);
+    const server = await mockDittoServer(t);
+    writePending(cfgDir, {
+      version: 1,
+      kind: "spend_gamma",
+      network: FINNEY_ENDPOINT,
+      netuid: 118,
+      hotkey: BOB_SR,
+      publisher: ALICE_SR,
+      amountUnits: "not-a-number",
+      txHash: SPEND_TX,
+      gammaSpentBeforeUnits: "0",
+      createdAt,
+    });
+    const m = mockChain({
+      gammaSpent: 2n * GAMMA_UNIT,
+      findExtrinsicOutcomeFn: async () => ({ status: "pending", finalizedBlockNumber: 9729486, scannedUpToBlockNumber: 9729486, completeRange: false }),
+    });
+    await assert.rejects(cmdGammaFund("2", {
+      wallet: "demo", hotkey: "ditto", walletPath: wallets, services: server.services,
+      allowUntrustedOrigin: true, yes: true,
+    }, captureIO().io, {}, { connectChain: async () => m.chain, now: () => clock }), /pending spend_gamma entry has an invalid amount; verify it on chain before retrying/);
+    assert.equal(m.calls.findExtrinsicOutcome.length, 0);
+    assert.equal(m.calls.getGammaSpent.length, 0);
+    assert.equal(m.calls.submitMintGamma.length, 0);
+    assert.equal(m.calls.submitSpendGamma.length, 0);
+    const pendingAfter = await readPendingGammaTxs(() => clock);
+    assert.equal(pendingAfter.length, 1);
+    assert.equal(pendingAfter[0].reconciledStatus, undefined, "malformed entry must not be marked landed");
+  }
+
+  // Case B: spend_gamma with zero amountUnits is rejected.
+  {
+    const root = tmpdir();
+    const cfgDir = withTempConfigDir(t, root);
+    const wallets = makeWallet(root);
+    const server = await mockDittoServer(t);
+    writePending(cfgDir, {
+      version: 1,
+      kind: "spend_gamma",
+      network: FINNEY_ENDPOINT,
+      netuid: 118,
+      hotkey: BOB_SR,
+      publisher: ALICE_SR,
+      amountUnits: "0",
+      txHash: SPEND_TX,
+      gammaSpentBeforeUnits: "0",
+      createdAt,
+    });
+    const m = mockChain({ gammaSpent: 2n * GAMMA_UNIT });
+    await assert.rejects(cmdGammaFund("2", {
+      wallet: "demo", hotkey: "ditto", walletPath: wallets, services: server.services,
+      allowUntrustedOrigin: true, yes: true,
+    }, captureIO().io, {}, { connectChain: async () => m.chain, now: () => clock }), /pending spend_gamma entry has an invalid amount; verify it on chain before retrying/);
+    assert.equal(m.calls.findExtrinsicOutcome.length, 0);
+    assert.equal(m.calls.getGammaSpent.length, 0);
+    assert.equal(m.calls.submitSpendGamma.length, 0);
+  }
+
+  // Case C: mint_gamma with invalid amountUnits or invalid/nonpositive minGammaOutUnits is rejected.
+  for (const badFields of [
+    { amountUnits: "bad" },
+    { amountUnits: "0" },
+    { amountUnits: (2n * GAMMA_UNIT).toString(), minGammaOutUnits: "bad" },
+    { amountUnits: (2n * GAMMA_UNIT).toString(), minGammaOutUnits: "0" },
+  ]) {
+    const root = tmpdir();
+    const cfgDir = withTempConfigDir(t, root);
+    const wallets = makeWallet(root);
+    const server = await mockDittoServer(t);
+    writePending(cfgDir, {
+      version: 1,
+      kind: "mint_gamma",
+      network: FINNEY_ENDPOINT,
+      netuid: 118,
+      hotkey: BOB_SR,
+      publisher: ALICE_SR,
+      txHash: MINT_TX,
+      depositBalanceBeforeUnits: "0",
+      createdAt,
+      ...badFields,
+    });
+    const m = mockChain({
+      deposit: { netuid: 118, hotkey: BOB_SR, coldkey: CHARLIE_SR, balanceUnits: 5n * GAMMA_UNIT, dailySpendCapUnits: null, spendableUnits: 5n * GAMMA_UNIT },
+    });
+    await assert.rejects(cmdGammaFund("2", {
+      wallet: "demo", hotkey: "ditto", walletPath: wallets, services: server.services,
+      allowUntrustedOrigin: true, yes: true,
+    }, captureIO().io, {}, { connectChain: async () => m.chain, now: () => clock }), /pending mint_gamma entry has an invalid amount; verify it on chain before retrying/);
+    assert.equal(m.calls.findExtrinsicOutcome.length, 0);
+    assert.equal(m.calls.submitMintGamma.length, 0);
+    assert.equal(m.calls.submitSpendGamma.length, 0);
+  }
+
+  // Case D: mint_gamma with valid amountUnits and absent minGammaOutUnits falls back to amountUnits (not the current request).
+  {
+    const root = tmpdir();
+    const cfgDir = withTempConfigDir(t, root);
+    const wallets = makeWallet(root);
+    const server = await mockDittoServer(t, {
+      routes: false,
+      balanceSequence: [
+        { credited_usd: "0.00", used_usd: "0.00", remaining_usd: "0.00" },
+        { credited_usd: "0.50", used_usd: "0.00", remaining_usd: "0.50" },
+      ],
+    });
+    writePending(cfgDir, {
+      version: 1,
+      kind: "mint_gamma",
+      network: FINNEY_ENDPOINT,
+      netuid: 118,
+      hotkey: BOB_SR,
+      publisher: ALICE_SR,
+      amountUnits: (2n * GAMMA_UNIT).toString(),
+      txHash: MINT_TX,
+      depositBalanceBeforeUnits: "0",
+      createdAt,
+    });
+
+    // Deposit increased by only 1 gamma: less than pending amountUnits (2 gamma), even though > current request (0.5 gamma) -> stays unknown.
+    const mSmallDelta = mockChain({
+      deposit: { netuid: 118, hotkey: BOB_SR, coldkey: CHARLIE_SR, balanceUnits: 1n * GAMMA_UNIT, dailySpendCapUnits: null, spendableUnits: 1n * GAMMA_UNIT },
+      findExtrinsicOutcomeFn: async () => ({ status: "pending", finalizedBlockNumber: 9729486, scannedUpToBlockNumber: 9729486, completeRange: false }),
+    });
+    await assert.rejects(cmdGammaFund("0.5", {
+      wallet: "demo", hotkey: "ditto", walletPath: wallets, services: server.services,
+      allowUntrustedOrigin: true, yes: true,
+    }, captureIO().io, {}, { connectChain: async () => mSmallDelta.chain, now: () => clock }), /unreconciled/);
+    assert.equal(mSmallDelta.calls.submitMintGamma.length, 0);
+    assert.equal(mSmallDelta.calls.submitSpendGamma.length, 0);
+
+    // Once deposit reaches pending amountUnits (2 gamma), fallback to amountUnits reconciles mint as landed and proceeds to spend.
+    const mFullDelta = mockChain({
+      deposit: { netuid: 118, hotkey: BOB_SR, coldkey: CHARLIE_SR, balanceUnits: 2n * GAMMA_UNIT, dailySpendCapUnits: null, spendableUnits: 2n * GAMMA_UNIT },
+      findExtrinsicOutcomeFn: async () => ({ status: "pending", finalizedBlockNumber: 9729487, scannedUpToBlockNumber: 9729487, completeRange: false }),
+    });
+    const cap = captureIO();
+    await cmdGammaFund("0.5", {
+      wallet: "demo", hotkey: "ditto", walletPath: wallets, services: server.services,
+      allowUntrustedOrigin: true, yes: true,
+    }, cap.io, {}, { connectChain: async () => mFullDelta.chain, pollIntervalMs: 1, now: () => clock });
+    assert.match(cap.stderr, /Reconciled previous mint_gamma.*landed/);
+    assert.equal(mFullDelta.calls.submitMintGamma.length, 0);
+    assert.equal(mFullDelta.calls.submitSpendGamma.length, 1);
+    assert.equal((await readPendingGammaTxs(() => clock)).length, 0);
   }
 });
 

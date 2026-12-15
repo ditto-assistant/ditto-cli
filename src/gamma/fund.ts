@@ -173,7 +173,7 @@ function pendingTxKey(entry: Pick<PendingGammaTx, "network" | "netuid" | "hotkey
 }
 
 function parseOptionalBigInt(raw: string | undefined): bigint | undefined {
-  if (raw === undefined || !/^\d+$/.test(raw)) return undefined;
+  if (typeof raw !== "string" || !/^\d+$/.test(raw)) return undefined;
   return BigInt(raw);
 }
 
@@ -1217,7 +1217,7 @@ async function saveLoginStep(
   } catch (error) {
     const exitCode = (error as { exitCode?: unknown } | null)?.exitCode;
     const rawMessage = error instanceof Error ? error.message : String(error);
-    if (typeof exitCode === "number" && Number.isInteger(exitCode) && exitCode > 0) {
+    if (saved && typeof exitCode === "number" && Number.isInteger(exitCode) && exitCode > 0) {
       return {
         saved: true,
         bound,
@@ -1430,9 +1430,19 @@ export async function cmdGammaFund(
             );
           }
 
-          const pendingAmount = parseOptionalBigInt(pending.amountUnits) ?? spendGammaUnits;
+          const pendingAmount = parseOptionalBigInt(pending.amountUnits);
+          const pendingMinGammaOut = parseOptionalBigInt(pending.minGammaOutUnits);
+          if (
+            pendingAmount === undefined ||
+            pendingAmount <= 0n ||
+            (pending.kind === "mint_gamma" &&
+              pending.minGammaOutUnits !== undefined &&
+              (pendingMinGammaOut === undefined || pendingMinGammaOut <= 0n))
+          ) {
+            throw new Error(`pending ${pending.kind} entry has an invalid amount; verify it on chain before retrying`);
+          }
           const pendingExpected = pending.kind === "mint_gamma"
-            ? (parseOptionalBigInt(pending.minGammaOutUnits) ?? pendingAmount)
+            ? (pendingMinGammaOut ?? pendingAmount)
             : pendingAmount;
           const reconciled = await reconcileSubmission({
             kind: pending.kind,
