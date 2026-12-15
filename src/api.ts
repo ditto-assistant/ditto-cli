@@ -576,7 +576,30 @@ export interface DeviceCode {
   interval: number;
 }
 
-export async function requestDeviceCode(input: { intent: DeviceIntent }): Promise<DeviceCode> {
+/**
+ * Permissions a CLI sign-in may ask for. The browser's consent screen lists
+ * them and the person approves each one; only approved ones are granted, and
+ * only to the key this sign-in mints.
+ */
+export const CLI_PERMISSIONS = ["files:trash"] as const;
+export type CLIPermission = (typeof CLI_PERMISSIONS)[number];
+
+/** Validates --permission values against the permissions the CLI knows. */
+export function parseCLIPermissions(raw: string[] | undefined): CLIPermission[] | undefined {
+  if (!raw?.length) return undefined;
+  const out = new Set<CLIPermission>();
+  for (const value of raw) {
+    const id = value.trim().toLowerCase();
+    if (!(CLI_PERMISSIONS as readonly string[]).includes(id)) {
+      throw new Error(`unknown --permission ${JSON.stringify(value)}; known: ${CLI_PERMISSIONS.join(", ")}`);
+    }
+    out.add(id as CLIPermission);
+  }
+  return [...out];
+}
+
+
+export async function requestDeviceCode(input: { intent: DeviceIntent; permissions?: CLIPermission[] }): Promise<DeviceCode> {
   const res = await apiFetch<DeviceCode>("/api/v2/mcp/device-code", {
     method: "POST",
     body: {
@@ -584,6 +607,7 @@ export async function requestDeviceCode(input: { intent: DeviceIntent }): Promis
       client_version: packageVersion,
       intent: input.intent,
       hostname: os.hostname().slice(0, 128),
+      ...(input.permissions?.length ? { permissions: input.permissions } : {}),
     },
     auth: false,
   });

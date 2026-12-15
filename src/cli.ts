@@ -32,7 +32,7 @@ import {
   registerSessionCommands,
 } from "./commands.js";
 import { type ActiveSession, markSessionUsed, resolveActiveSession, sessionHeaders } from "./mcp-session.js";
-import { NO_KEY_MESSAGE } from "./api.js";
+import { CLI_PERMISSIONS, NO_KEY_MESSAGE, parseCLIPermissions } from "./api.js";
 import { openInBrowser } from "./browser.js";
 import { runConsent } from "./consent.js";
 import { registerOrgCommands } from "./org-commands.js";
@@ -181,6 +181,7 @@ interface LoginOptions extends CommonOptions, HotkeyLoginOptions {
   stdin?: boolean;
   /** Approve key access too (device intent "keys"). */
   keys?: boolean;
+  permission?: string[];
   /** A browser login code to approve with the current login. */
   approve?: string;
   yes?: boolean;
@@ -480,6 +481,9 @@ async function cmdLogin(keyArg: string | undefined, options: LoginOptions): Prom
 
   const hotkeyFlags = options.hotkey !== undefined || options.hotkeyFile !== undefined || options.hotkeyEnv === true;
   const hotkeyOnly = options.bind !== undefined || options.coldkey !== undefined || options.coldkeyWallet !== undefined || options.coldkeySignature !== undefined || options.bindChallenge !== undefined || options.coldkeyCrypto !== undefined || options.acceptTerms || options.walletPath !== undefined || options.services !== undefined || options.receiver !== undefined || options.crypto !== undefined || options.allowUntrustedOrigin === true;
+  if (options.permission?.length && (options.approve !== undefined || hotkeyFlags)) {
+    throw new Error("--permission goes with a browser sign-in ('heyditto login --permission files:trash'); drop --approve and the hotkey options");
+  }
   if (options.approve !== undefined) {
     if (keyArg || hotkeyFlags || hotkeyOnly || options.paste || options.stdin || options.keys) {
       throw new Error("--approve approves a browser code with the login you already have; drop the other login options");
@@ -502,6 +506,9 @@ async function cmdLogin(keyArg: string | undefined, options: LoginOptions): Prom
   let defaultEndpoint: string | undefined;
   let pickedEndpoint: string | undefined;
 
+  if (options.permission?.length && (key || options.stdin || options.paste)) {
+    throw new Error("--permission signs in through the browser, where you approve it; drop the key, --stdin and --paste");
+  }
   if (options.keys && (key || options.stdin || options.paste)) {
     throw new Error("--keys signs in through the browser; drop the key, --stdin and --paste");
   }
@@ -516,6 +523,7 @@ async function cmdLogin(keyArg: string | undefined, options: LoginOptions): Prom
     // (or creates the account) and hands the key back to this process.
     const result = await deviceLogin({
       intent: options.keys ? "keys" : "login",
+      permissions: parseCLIPermissions(options.permission),
       onCode: (userCode, url) => {
         process.stderr.write(
           `\nSign in to Ditto in your browser${options.keys ? " (with access to your provider keys)" : ""}:\n\n` +
@@ -1495,6 +1503,7 @@ your own workspace or an app workspace.`,
     .option("--paste", "open the key creation page and paste a key instead of the device flow")
     .option("--stdin", "read the API key from stdin")
     .option("--keys", "also let this sign-in manage your provider keys ('heyditto keys')")
+    .option("--permission <id>", `ask for an extra permission on the consent screen; repeatable (${CLI_PERMISSIONS.join(", ")})`, (v: string, prev: string[] = []) => [...prev, v])
     .option("--hotkey <wallet/hotkey>", "log in with a Bittensor hotkey from a btcli wallet (saves the wallet reference, never the key)")
     .option("--hotkey-file <path>", "log in with an unencrypted btcli hotkey file")
     .option("--hotkey-env", "log in with the hotkey in DITTO_HOTKEY_MNEMONIC or DITTO_HOTKEY_SEED (read again on every command)")
