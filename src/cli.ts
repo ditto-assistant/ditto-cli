@@ -63,6 +63,7 @@ import { registerAccountCommands, cmdApproveLoginCode, cmdHotkeyLogin, revokeAll
 import { registerLocalSlackCommands } from "./local-slack/commands.js";
 import { apiKeyOnlyMessage, resolveCredential } from "./gamma/credential.js";
 import { addProfileOption, installProfileHook, registerProfileCommands, selectedProfile } from "./profiles.js";
+import { installNodeWarningFilter } from "./node-warnings.js";
 
 type OutputFormat = "json" | "text" | "markdown" | "raw";
 const OUTPUT_FORMATS: readonly OutputFormat[] = ["json", "text", "markdown", "raw"];
@@ -1783,6 +1784,7 @@ claimed first, 1 error or the link expired.`,
 }
 
 async function main(): Promise<void> {
+  installNodeWarningFilter();
   const argv = [...process.argv];
   const args = argv.slice(2);
   if (
