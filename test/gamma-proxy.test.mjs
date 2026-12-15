@@ -498,6 +498,7 @@ test("startGammaProxy maps upstream 402 insufficient_balance to clear wire-nativ
       const claudeErr = await claudeRes.json();
       assert.equal(claudeErr.type, "error");
       assert.equal(claudeErr.error.message, EMPTY_BALANCE_MESSAGE);
+      assert.match(claudeErr.error.message, /heyditto gamma fund <amount> --wallet <wallet> --hotkey <hotkey>/);
 
       const codexRes = await fetch(`${proxy.baseUrl}/v1/responses`, {
         method: "POST",

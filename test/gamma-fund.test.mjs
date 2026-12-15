@@ -13,14 +13,19 @@ import { cryptoWaitReady, signatureVerify } from "@polkadot/util-crypto";
 import { verifyRequest } from "../dist/gamma/btauth.js";
 import {
   ChainDispatchError,
+  ChainPoolRejectionError,
+  ChainSubmissionUncertainError,
   FINNEY_ENDPOINT,
   GAMMA_UNIT,
   LOCAL_ENDPOINT,
   TAO_UNIT,
   TESTNET_ENDPOINT,
+  findExtrinsicOutcomeOnApi,
   formatUnits,
+  isExplicitPoolRejectionError,
   parseDecimalUnits,
   resolveNetworkEndpoint,
+  submitExtrinsicAndWait,
 } from "../dist/gamma/chain.js";
 import { canDecryptColdkey } from "../dist/gamma/coldkey.js";
 import {
@@ -38,6 +43,7 @@ import {
   parseRateTolerance,
   parseWaitTimeoutSeconds,
   quoteMintForGamma,
+  readPendingGammaTxs,
   redactSS58InText,
   truncateHash,
   truncateSS58,
@@ -90,6 +96,9 @@ function mockChain(opts = {}) {
   const {
     endpoint = FINNEY_ENDPOINT,
     deposit = null,
+    getDepositFn = null,
+    gammaSpent = 0n,
+    getGammaSpentFn = null,
     hasService = true,
     hotkeyOwner = null,
     taoUsdPriceScaled = 144_000_000_000n, // $144/TAO
@@ -97,7 +106,11 @@ function mockChain(opts = {}) {
     feeRao = 663_046n,
     minTaoRaoForSim = 700_000n, // below ~0.1 gamma -> AmountTooLow
     simError = null,
+    mintError = null,
+    mintBroadcastInfo = null,
     spendError = null,
+    spendBroadcastInfo = null,
+    findExtrinsicOutcomeFn = null,
     slippageBpsPerTao = 0n,
   } = opts;
 
@@ -106,6 +119,8 @@ function mockChain(opts = {}) {
     estimateMintFeeRao: [],
     submitMintGamma: [],
     submitSpendGamma: [],
+    findExtrinsicOutcome: [],
+    getGammaSpent: [],
     disconnected: 0,
   };
 
@@ -113,7 +128,15 @@ function mockChain(opts = {}) {
     calls,
     chain: {
       endpoint,
-      async getDeposit() { return deposit; },
+      async getDeposit(netuid, hotkey, queryOpts) {
+        if (getDepositFn) return getDepositFn(netuid, hotkey, queryOpts);
+        return deposit;
+      },
+      async getGammaSpent(netuid, serviceHotkey, hotkey, queryOpts) {
+        calls.getGammaSpent.push({ netuid, serviceHotkey, hotkey, queryOpts });
+        if (getGammaSpentFn) return getGammaSpentFn(netuid, serviceHotkey, hotkey, queryOpts);
+        return gammaSpent;
+      },
       async hasService() { return hasService; },
       async getHotkeyOwner() { return hotkeyOwner; },
       async getTaoUsdPriceScaled() { return taoUsdPriceScaled; },
@@ -147,6 +170,8 @@ function mockChain(opts = {}) {
           taoRao: params.taoRao,
           minGammaOut: params.minGammaOut,
         });
+        if (mintBroadcastInfo && params.onBroadcast) await params.onBroadcast(mintBroadcastInfo);
+        if (mintError) throw typeof mintError === "function" ? mintError(params) : mintError;
         const q = await this.simMintGamma(params.netuid, params.taoRao);
         return {
           txHash: MINT_TX,
@@ -167,13 +192,19 @@ function mockChain(opts = {}) {
           netuid: params.netuid,
           gammaUnits: params.gammaUnits,
         });
-        if (spendError) throw spendError;
+        if (spendBroadcastInfo && params.onBroadcast) await params.onBroadcast(spendBroadcastInfo);
+        if (spendError) throw typeof spendError === "function" ? spendError(params) : spendError;
         return {
           txHash: SPEND_TX,
           blockHash: SPEND_BLOCK,
           blockNumber: 9729483,
           spent: { gammaUnits: params.gammaUnits },
         };
+      },
+      async findExtrinsicOutcome(params) {
+        calls.findExtrinsicOutcome.push(params);
+        if (findExtrinsicOutcomeFn) return findExtrinsicOutcomeFn(params);
+        return { status: "pending", finalizedBlockNumber: 9729485, scannedUpToBlockNumber: 9729485, completeRange: true };
       },
       async disconnect() {
         calls.disconnected += 1;
@@ -971,25 +1002,667 @@ test("cmdGammaFund forwards --accept-terms and --bind, and prints summary even w
   }
 });
 
-test("cmdGammaFund reports mint tx hash when spend_gamma fails after mint_gamma succeeds", async (t) => {
+test("cmdGammaFund reports mint tx hash and allows rerun ONLY when spend_gamma is proven rejected or reverted", async (t) => {
   const root = tmpdir();
   withTempConfigDir(t, root);
   const wallets = makeWallet(root);
   const server = await mockDittoServer(t, {
     balanceSequence: [{ credited_usd: "0.00", used_usd: "0.00", remaining_usd: "0.00" }],
   });
-  const { chain } = mockChain({ spendError: new Error("pool rejected") });
-  const cap = captureIO();
 
+  // 1. Pre-broadcast pool rejection proves nothing was spent.
+  const mPool = mockChain({
+    spendError: new ChainPoolRejectionError("spend_gamma was rejected by the transaction pool (1010: Invalid Transaction)", "rpc_pool_rejected"),
+  });
+  const cap1 = captureIO();
   await assert.rejects(cmdGammaFund("2", {
     wallet: "demo", hotkey: "ditto", walletPath: wallets, services: server.services,
     allowUntrustedOrigin: true, yes: true,
-  }, cap.io, {}, { connectChain: async () => chain }), (e) => {
-    assert.match(e.message, /spend_gamma failed after mint_gamma succeeded/);
+  }, cap1.io, {}, { connectChain: async () => mPool.chain }), (e) => {
+    assert.match(e.message, /spend_gamma did not land after mint_gamma succeeded/);
     assert.ok(e.message.includes(MINT_TX));
     assert.match(e.message, /rerun `heyditto gamma fund 2`/);
     return true;
   });
+  assert.equal(mPool.calls.findExtrinsicOutcome.length, 0);
+  assert.equal((await readPendingGammaTxs()).length, 0);
+
+  // 2. On-chain dispatch failure proves nothing was spent.
+  const mDispatch = mockChain({
+    spendError: new ChainDispatchError("InsufficientGammaDeposit", `spend_gamma failed on chain (subtensorModule.InsufficientGammaDeposit; tx ${SPEND_TX})`, SPEND_TX, SPEND_BLOCK),
+  });
+  const cap2 = captureIO();
+  await assert.rejects(cmdGammaFund("2", {
+    wallet: "demo", hotkey: "ditto", walletPath: wallets, services: server.services,
+    allowUntrustedOrigin: true, yes: true,
+  }, cap2.io, {}, { connectChain: async () => mDispatch.chain }), (e) => {
+    assert.match(e.message, /spend_gamma did not land after mint_gamma succeeded/);
+    assert.ok(e.message.includes(MINT_TX));
+    assert.match(e.message, /rerun `heyditto gamma fund 2`/);
+    return true;
+  });
+  assert.equal(mDispatch.calls.findExtrinsicOutcome.length, 0);
+  assert.equal((await readPendingGammaTxs()).length, 0);
+});
+
+test("cmdGammaFund reconciles spend_gamma timeout/disconnect after broadcast: landed, did not land, and unknown + rerun guard", async (t) => {
+  await cryptoWaitReady();
+
+  // Case A: connection drops after spend_gamma broadcast; reconnect + finalized block scan proves it LANDED -> finishes without second spend.
+  {
+    const root = tmpdir();
+    withTempConfigDir(t, root);
+    const wallets = makeWallet(root);
+    const server = await mockDittoServer(t, {
+      routes: false,
+      balanceSequence: [
+        { credited_usd: "0.00", used_usd: "0.00", remaining_usd: "0.00" },
+        { credited_usd: "2.00", used_usd: "0.00", remaining_usd: "2.00" },
+      ],
+    });
+    let connectCount = 0;
+    const dropped = mockChain({
+      spendBroadcastInfo: { label: "spend_gamma", txHash: SPEND_TX, signerAddress: BOB_SR, nonce: 1n, startBlockNumber: 9729482, deathBlockNumber: 9729546, broadcast: false },
+      spendError: new ChainSubmissionUncertainError(
+        { label: "spend_gamma", txHash: SPEND_TX, signerAddress: BOB_SR, nonce: 1n, startBlockNumber: 9729482, deathBlockNumber: 9729546, broadcast: true },
+        `spend_gamma lost chain connection while waiting for confirmation (tx ${SPEND_TX})`,
+      ),
+      findExtrinsicOutcomeFn: async () => { throw new Error("socket closed"); },
+    });
+    const reconnected = mockChain({
+      findExtrinsicOutcomeFn: async (params) => {
+        assert.equal(params.txHash, SPEND_TX);
+        return {
+          status: "landed",
+          finalizedBlockNumber: 9729483,
+          submission: { txHash: SPEND_TX, blockHash: SPEND_BLOCK, blockNumber: 9729483, spent: { gammaUnits: 2n * GAMMA_UNIT } },
+        };
+      },
+    });
+    const cap = captureIO();
+    await cmdGammaFund("2", {
+      wallet: "demo", hotkey: "ditto", walletPath: wallets, services: server.services,
+      allowUntrustedOrigin: true, yes: true,
+    }, cap.io, {}, {
+      connectChain: async () => (++connectCount === 1 ? dropped.chain : reconnected.chain),
+      pollIntervalMs: 1,
+      reconcileTimeoutMs: 50,
+      reconcilePollIntervalMs: 5,
+    });
+
+    assert.equal(connectCount, 2);
+    assert.equal(dropped.calls.submitSpendGamma.length, 1);
+    assert.equal(reconnected.calls.submitSpendGamma.length, 0);
+    assert.match(cap.stderr, /Reconciled spend_gamma 0x8afaab…dd60: landed \(#9729483\)/);
+    assert.match(cap.stdout, /Balance: \$2\.00/);
+    assertNoFullSS58(cap.stdout);
+    assertNoFullSS58(cap.stderr);
+    assert.equal((await readPendingGammaTxs()).length, 0);
+  }
+
+  // Case B: timeout after broadcast; block scan returns pending (pruned), but finalized GammaSpent delta proves it LANDED.
+  {
+    const root = tmpdir();
+    withTempConfigDir(t, root);
+    const wallets = makeWallet(root);
+    const server = await mockDittoServer(t, {
+      routes: false,
+      balanceSequence: [
+        { credited_usd: "0.00", used_usd: "0.00", remaining_usd: "0.00" },
+        { credited_usd: "2.00", used_usd: "0.00", remaining_usd: "2.00" },
+      ],
+    });
+    let spentCounter = 0n;
+    const m = mockChain({
+      deposit: { netuid: 118, hotkey: BOB_SR, coldkey: CHARLIE_SR, balanceUnits: 5n * GAMMA_UNIT, dailySpendCapUnits: null, spendableUnits: 5n * GAMMA_UNIT },
+      getGammaSpentFn: async () => spentCounter,
+      spendError: () => {
+        spentCounter = 2n * GAMMA_UNIT;
+        return new ChainSubmissionUncertainError(
+          { label: "spend_gamma", txHash: SPEND_TX, signerAddress: BOB_SR, nonce: 1n, startBlockNumber: 9729482, broadcast: true },
+          `spend_gamma timed out after 120s waiting for block inclusion (tx ${SPEND_TX})`,
+        );
+      },
+      findExtrinsicOutcomeFn: async () => ({ status: "pending", finalizedBlockNumber: 9729484, scannedUpToBlockNumber: 9729481, completeRange: false }),
+    });
+    const cap = captureIO();
+    await cmdGammaFund("2", {
+      wallet: "demo", hotkey: "ditto", walletPath: wallets, services: server.services,
+      allowUntrustedOrigin: true, yes: true,
+    }, cap.io, {}, {
+      connectChain: async () => m.chain,
+      pollIntervalMs: 1,
+      reconcileTimeoutMs: 50,
+      reconcilePollIntervalMs: 5,
+    });
+    assert.equal(m.calls.submitSpendGamma.length, 1);
+    assert.match(cap.stderr, /Reconciled spend_gamma 0x8afaab…dd60: landed/);
+    assert.match(cap.stdout, /Balance: \$2\.00/);
+    assert.equal((await readPendingGammaTxs()).length, 0);
+  }
+
+  // Case C: timeout after broadcast; finalized reconciliation proves it DID NOT LAND (mortality expired, GammaSpent unchanged).
+  {
+    const root = tmpdir();
+    withTempConfigDir(t, root);
+    const wallets = makeWallet(root);
+    const server = await mockDittoServer(t, {
+      balanceSequence: [{ credited_usd: "0.00", used_usd: "0.00", remaining_usd: "0.00" }],
+    });
+    const m = mockChain({
+      spendError: new ChainSubmissionUncertainError(
+        { label: "spend_gamma", txHash: SPEND_TX, signerAddress: BOB_SR, nonce: 1n, startBlockNumber: 9729482, deathBlockNumber: 9729546, broadcast: true },
+        `spend_gamma timed out (tx ${SPEND_TX})`,
+      ),
+      findExtrinsicOutcomeFn: async () => ({
+        status: "not_landed",
+        reason: "extrinsic mortality expired at finalized block #9729546 without inclusion",
+        finalizedBlockNumber: 9729546,
+      }),
+    });
+    const cap = captureIO();
+    await assert.rejects(cmdGammaFund("2", {
+      wallet: "demo", hotkey: "ditto", walletPath: wallets, services: server.services,
+      allowUntrustedOrigin: true, yes: true,
+    }, cap.io, {}, {
+      connectChain: async () => m.chain,
+      reconcileTimeoutMs: 50,
+      reconcilePollIntervalMs: 5,
+    }), (e) => {
+      assert.match(e.message, /spend_gamma did not land after mint_gamma succeeded/);
+      assert.ok(e.message.includes(SPEND_TX));
+      assert.ok(e.message.includes(MINT_TX));
+      return true;
+    });
+    assert.equal((await readPendingGammaTxs()).length, 0);
+  }
+
+  // Case D: timeout after broadcast and reconciliation remains UNKNOWN -> never advises blind rerun, blocks rerun until reconciled or --force.
+  {
+    const root = tmpdir();
+    withTempConfigDir(t, root);
+    const wallets = makeWallet(root);
+    const server = await mockDittoServer(t, {
+      routes: false,
+      balanceSequence: [
+        { credited_usd: "0.00", used_usd: "0.00", remaining_usd: "0.00" },
+        { credited_usd: "0.00", used_usd: "0.00", remaining_usd: "0.00" },
+        { credited_usd: "2.00", used_usd: "0.00", remaining_usd: "2.00" },
+      ],
+    });
+    let clock = 1_700_000_000_000;
+    const sleep = async (ms) => { clock += ms; };
+    const mUnknown = mockChain({
+      spendError: new ChainSubmissionUncertainError(
+        { label: "spend_gamma", txHash: SPEND_TX, signerAddress: BOB_SR, nonce: 1n, startBlockNumber: 9729482, deathBlockNumber: 9729546, broadcast: true },
+        `spend_gamma timed out after 120s waiting for block inclusion (tx ${SPEND_TX})`,
+      ),
+      findExtrinsicOutcomeFn: async () => ({ status: "pending", finalizedBlockNumber: 9729485, scannedUpToBlockNumber: 9729485, completeRange: true }),
+    });
+    const cap1 = captureIO();
+    await assert.rejects(cmdGammaFund("2", {
+      wallet: "demo", hotkey: "ditto", walletPath: wallets, services: server.services,
+      allowUntrustedOrigin: true, yes: true,
+    }, cap1.io, {}, {
+      connectChain: async () => mUnknown.chain,
+      reconcileTimeoutMs: 100,
+      reconcilePollIntervalMs: 50,
+      now: () => clock,
+      sleep,
+    }), (e) => {
+      assert.match(e.message, new RegExp(`unknown: check ${SPEND_TX} before retrying`));
+      assert.ok(e.message.includes(MINT_TX));
+      assert.equal(/rerun `heyditto gamma fund/.test(e.message), false, `must not advise blind rerun:\n${e.message}`);
+      assertNoFullSS58(e.message);
+      return true;
+    });
+    const pendingAfter = await readPendingGammaTxs(() => clock);
+    assert.equal(pendingAfter.length, 1);
+    assert.equal(pendingAfter[0].kind, "spend_gamma");
+    assert.equal(pendingAfter[0].txHash, SPEND_TX);
+
+    // Dry-run warns about the pending tx without failing or mutating it.
+    const capDry = captureIO();
+    await cmdGammaFund("2", {
+      wallet: "demo", hotkey: "ditto", walletPath: wallets, services: server.services,
+      allowUntrustedOrigin: true, dryRun: true,
+    }, capDry.io, {}, { connectChain: async () => mUnknown.chain, now: () => clock });
+    assert.match(capDry.stdout, new RegExp(`Warning: recent unreconciled spend_gamma.*${SPEND_TX}`));
+
+    // Rerun #1 while still unknown -> refuses without --force and submits nothing.
+    const mRetryStillUnknown = mockChain({
+      findExtrinsicOutcomeFn: async () => ({ status: "pending", finalizedBlockNumber: 9729486, scannedUpToBlockNumber: 9729486, completeRange: true }),
+    });
+    await assert.rejects(cmdGammaFund("2", {
+      wallet: "demo", hotkey: "ditto", walletPath: wallets, services: server.services,
+      allowUntrustedOrigin: true, yes: true,
+    }, captureIO().io, {}, { connectChain: async () => mRetryStillUnknown.chain, now: () => clock, sleep }), (e) => {
+      assert.match(e.message, new RegExp(`unknown: check ${SPEND_TX} before retrying`));
+      assert.match(e.message, /--force/);
+      return true;
+    });
+    assert.equal(mRetryStillUnknown.calls.submitMintGamma.length, 0);
+    assert.equal(mRetryStillUnknown.calls.submitSpendGamma.length, 0);
+
+    // Rerun #2 once the original spend actually LANDED on chain -> refuses to double-spend!
+    const mRetryLanded = mockChain({
+      findExtrinsicOutcomeFn: async () => ({
+        status: "landed",
+        finalizedBlockNumber: 9729487,
+        submission: { txHash: SPEND_TX, blockHash: SPEND_BLOCK, blockNumber: 9729487, spent: { gammaUnits: 2n * GAMMA_UNIT } },
+      }),
+    });
+    await assert.rejects(cmdGammaFund("2", {
+      wallet: "demo", hotkey: "ditto", walletPath: wallets, services: server.services,
+      allowUntrustedOrigin: true, yes: true,
+    }, captureIO().io, {}, { connectChain: async () => mRetryLanded.chain, now: () => clock, sleep }), (e) => {
+      assert.match(e.message, /previous spend_gamma.*landed on chain \(#9729487\)/);
+      assert.match(e.message, /Refusing to spend again without --force/);
+      return true;
+    });
+    assert.equal(mRetryLanded.calls.submitMintGamma.length, 0);
+    assert.equal(mRetryLanded.calls.submitSpendGamma.length, 0);
+
+    // Rerun #3 (repeated retry without --force) STILL refuses to double-spend!
+    const mRetryAgain = mockChain();
+    await assert.rejects(cmdGammaFund("2", {
+      wallet: "demo", hotkey: "ditto", walletPath: wallets, services: server.services,
+      allowUntrustedOrigin: true, yes: true,
+    }, captureIO().io, {}, { connectChain: async () => mRetryAgain.chain, now: () => clock, sleep }), /Refusing to spend again without --force/);
+    assert.equal(mRetryAgain.calls.submitSpendGamma.length, 0);
+
+    // Rerun #4 with --force explicitly clears the guard and proceeds.
+    const mForced = mockChain({
+      deposit: { netuid: 118, hotkey: BOB_SR, coldkey: CHARLIE_SR, balanceUnits: 5n * GAMMA_UNIT, dailySpendCapUnits: null, spendableUnits: 5n * GAMMA_UNIT },
+    });
+    await cmdGammaFund("2", {
+      wallet: "demo", hotkey: "ditto", walletPath: wallets, services: server.services,
+      allowUntrustedOrigin: true, yes: true, force: true,
+    }, captureIO().io, {}, { connectChain: async () => mForced.chain, pollIntervalMs: 1, now: () => clock, sleep });
+    assert.equal(mForced.calls.submitSpendGamma.length, 1);
+    assert.equal((await readPendingGammaTxs(() => clock)).length, 0);
+  }
+});
+
+test("cmdGammaFund reconciles mint_gamma timeout/disconnect after broadcast without double-minting", async (t) => {
+  await cryptoWaitReady();
+
+  // Case A: mint_gamma disconnects after broadcast -> reconciles as landed -> proceeds to spend_gamma without minting again.
+  {
+    const root = tmpdir();
+    withTempConfigDir(t, root);
+    const wallets = makeWallet(root);
+    const server = await mockDittoServer(t, {
+      routes: false,
+      balanceSequence: [
+        { credited_usd: "0.00", used_usd: "0.00", remaining_usd: "0.00" },
+        { credited_usd: "2.00", used_usd: "0.00", remaining_usd: "2.00" },
+      ],
+    });
+    let connectCount = 0;
+    const m1 = mockChain({
+      mintError: new ChainSubmissionUncertainError(
+        { label: "mint_gamma", txHash: MINT_TX, signerAddress: CHARLIE_SR, nonce: 4n, startBlockNumber: 9729480, deathBlockNumber: 9729544, broadcast: true },
+        `mint_gamma lost chain connection (tx ${MINT_TX})`,
+      ),
+      findExtrinsicOutcomeFn: async () => { throw new Error("socket closed"); },
+    });
+    const m2 = mockChain({
+      findExtrinsicOutcomeFn: async (params) => {
+        assert.equal(params.txHash, MINT_TX);
+        return {
+          status: "landed",
+          finalizedBlockNumber: 9729482,
+          submission: {
+            txHash: MINT_TX,
+            blockHash: MINT_BLOCK,
+            blockNumber: 9729482,
+            minted: { taoRao: 14_000_000n, alphaRao: 1n, valueRao: 14_000_000n, gammaUnits: 2_020_000_000n },
+          },
+        };
+      },
+    });
+    const cap = captureIO();
+    await cmdGammaFund("2", {
+      wallet: "demo", hotkey: "ditto", walletPath: wallets, services: server.services,
+      allowUntrustedOrigin: true, yes: true,
+    }, cap.io, {}, {
+      connectChain: async () => (++connectCount === 1 ? m1.chain : m2.chain),
+      pollIntervalMs: 1,
+      reconcileTimeoutMs: 50,
+      reconcilePollIntervalMs: 5,
+    });
+    assert.equal(m1.calls.submitMintGamma.length, 1);
+    assert.equal(m2.calls.submitMintGamma.length, 0);
+    assert.equal(m2.calls.submitSpendGamma.length, 1);
+    assert.match(cap.stderr, /Reconciled mint_gamma 0xabf348…dc30: landed \(#9729482\)/);
+    assert.match(cap.stdout, /Balance: \$2\.00/);
+  }
+
+  // Case B: mint_gamma times out and remains unknown -> does NOT call spend_gamma, reports unknown + hash, blocks rerun without --force.
+  {
+    const root = tmpdir();
+    withTempConfigDir(t, root);
+    const wallets = makeWallet(root);
+    const server = await mockDittoServer(t);
+    let clock = 1_700_000_000_000;
+    const sleep = async (ms) => { clock += ms; };
+    const m = mockChain({
+      mintError: new ChainSubmissionUncertainError(
+        { label: "mint_gamma", txHash: MINT_TX, signerAddress: CHARLIE_SR, nonce: 4n, startBlockNumber: 9729480, deathBlockNumber: 9729544, broadcast: true },
+        `mint_gamma timed out (tx ${MINT_TX})`,
+      ),
+      findExtrinsicOutcomeFn: async () => ({ status: "pending", finalizedBlockNumber: 9729481, scannedUpToBlockNumber: 9729481, completeRange: true }),
+    });
+    await assert.rejects(cmdGammaFund("2", {
+      wallet: "demo", hotkey: "ditto", walletPath: wallets, services: server.services,
+      allowUntrustedOrigin: true, yes: true,
+    }, captureIO().io, {}, {
+      connectChain: async () => m.chain,
+      reconcileTimeoutMs: 100,
+      reconcilePollIntervalMs: 50,
+      now: () => clock,
+      sleep,
+    }), (e) => {
+      assert.match(e.message, new RegExp(`mint_gamma outcome is unknown: check ${MINT_TX} before retrying`));
+      assert.equal(/rerun `heyditto gamma fund/.test(e.message), false);
+      return true;
+    });
+    assert.equal(m.calls.submitSpendGamma.length, 0);
+    assert.equal((await readPendingGammaTxs(() => clock)).length, 1);
+
+    // On rerun when previous mint_gamma is proved not_landed, pending guard clears cleanly and allows funding to proceed.
+    const server2 = await mockDittoServer(t, {
+      routes: false,
+      balanceSequence: [
+        { credited_usd: "0.00", used_usd: "0.00", remaining_usd: "0.00" },
+        { credited_usd: "2.00", used_usd: "0.00", remaining_usd: "2.00" },
+      ],
+    });
+    const mCleared = mockChain({
+      findExtrinsicOutcomeFn: async () => ({
+        status: "not_landed",
+        reason: "extrinsic mortality expired at finalized block #9729544 without inclusion",
+        finalizedBlockNumber: 9729544,
+      }),
+    });
+    const capClear = captureIO();
+    await cmdGammaFund("2", {
+      wallet: "demo", hotkey: "ditto", walletPath: wallets, services: server2.services,
+      allowUntrustedOrigin: true, yes: true,
+    }, capClear.io, {}, { connectChain: async () => mCleared.chain, pollIntervalMs: 1, now: () => clock, sleep });
+    assert.match(capClear.stderr, /Reconciled previous mint_gamma.*did not land; proceeding/);
+    assert.equal(mCleared.calls.submitMintGamma.length, 1);
+    assert.equal(mCleared.calls.submitSpendGamma.length, 1);
+    assert.equal((await readPendingGammaTxs(() => clock)).length, 0);
+  }
+});
+
+test("submitExtrinsicAndWait separates pre-broadcast pool rejections, dispatch errors, and post-broadcast disconnects/timeouts", async () => {
+  const makeApi = () => {
+    const listeners = new Map();
+    return {
+      listeners,
+      emit(event) {
+        for (const fn of [...(listeners.get(event) ?? [])]) fn();
+      },
+      api: {
+        registry: {
+          findMetaError: () => ({ section: "subtensorModule", name: "AmountTooLow", docs: ["Too low."] }),
+        },
+        rpc: {
+          chain: {
+            async getFinalizedHead() { return { toHex: () => MINT_BLOCK }; },
+            async getHeader() { return { number: { toNumber: () => 100 } }; },
+          },
+        },
+        on(event, fn) {
+          if (!listeners.has(event)) listeners.set(event, new Set());
+          listeners.get(event).add(fn);
+        },
+        off(event, fn) {
+          listeners.get(event)?.delete(fn);
+        },
+      },
+    };
+  };
+
+  const makeSignedTx = (sendImpl, signImpl) => {
+    const tx = {
+      hash: { toHex: () => SPEND_TX },
+      nonce: 7n,
+      era: { isMortalEra: true, asMortalEra: { death: (cur) => cur + 64 } },
+      async signAsync() {
+        if (signImpl) return signImpl();
+        return tx;
+      },
+      send: sendImpl,
+    };
+    return tx;
+  };
+  const fakePair = { address: BOB_SR };
+
+  // 1. Pre-broadcast signAsync failure -> ChainPoolRejectionError.
+  await assert.rejects(
+    submitExtrinsicAndWait(makeApi().api, makeSignedTx(async () => () => {}, async () => { throw new Error("nonce fetch failed"); }), fakePair, "spend_gamma"),
+    (e) => e instanceof ChainPoolRejectionError && /before broadcast/.test(e.message),
+  );
+
+  // 2. Explicit Substrate pool RPC rejection (1010) -> ChainPoolRejectionError.
+  const rpc1010 = Object.assign(new Error("1010: Invalid Transaction: Payment"), { name: "RpcError", code: 1010 });
+  assert.equal(isExplicitPoolRejectionError(rpc1010), true);
+  await assert.rejects(
+    submitExtrinsicAndWait(makeApi().api, makeSignedTx(async () => { throw rpc1010; }), fakePair, "spend_gamma"),
+    (e) => e instanceof ChainPoolRejectionError,
+  );
+
+  // 3. RPC 1013 (Already Imported) is NOT a pre-broadcast rejection -> ChainSubmissionUncertainError with signed hash.
+  const rpc1013 = Object.assign(new Error("1013: Transaction Already Imported"), { name: "RpcError", code: 1013 });
+  assert.equal(isExplicitPoolRejectionError(rpc1013), false);
+  await assert.rejects(
+    submitExtrinsicAndWait(makeApi().api, makeSignedTx(async () => { throw rpc1013; }), fakePair, "spend_gamma"),
+    (e) => e instanceof ChainSubmissionUncertainError && e.info.txHash === SPEND_TX && e.info.nonce === 7n && e.info.deathBlockNumber === 164,
+  );
+
+  // 4. WebSocket disconnect after broadcast -> ChainSubmissionUncertainError immediately with exact signed hash.
+  const env = makeApi();
+  let broadcastCaptured = null;
+  const disconnectPromise = submitExtrinsicAndWait(
+    env.api,
+    makeSignedTx(async (cb) => {
+      cb({ status: { isBroadcast: true, type: "Broadcast" } });
+      queueMicrotask(() => env.emit("disconnected"));
+      return () => {};
+    }),
+    fakePair,
+    "spend_gamma",
+    { onBroadcast: (info) => { broadcastCaptured = info; }, timeoutMs: 5000 },
+  );
+  await assert.rejects(disconnectPromise, (e) => {
+    assert.ok(e instanceof ChainSubmissionUncertainError);
+    assert.equal(e.info.txHash, SPEND_TX);
+    assert.equal(e.info.startBlockNumber, 100);
+    assert.equal(e.info.deathBlockNumber, 164);
+    assert.equal(e.info.broadcast, true);
+    return true;
+  });
+  assert.equal(broadcastCaptured?.txHash, SPEND_TX);
+
+  // 5. Timeout after broadcast -> ChainSubmissionUncertainError with tx hash.
+  await assert.rejects(
+    submitExtrinsicAndWait(
+      makeApi().api,
+      makeSignedTx(async (cb) => {
+        cb({ status: { isBroadcast: true, type: "Broadcast" } });
+        return () => {};
+      }),
+      fakePair,
+      "spend_gamma",
+      { timeoutMs: 15 },
+    ),
+    (e) => e instanceof ChainSubmissionUncertainError && e.info.txHash === SPEND_TX && /timed out/.test(e.message),
+  );
+
+  // 6. Status isDropped AFTER broadcast -> ChainSubmissionUncertainError (must reconcile, not assume unlanded).
+  await assert.rejects(
+    submitExtrinsicAndWait(
+      makeApi().api,
+      makeSignedTx(async (cb) => {
+        cb({ status: { isBroadcast: true, type: "Broadcast" } });
+        cb({ status: { isDropped: true, type: "Dropped" }, isError: true });
+        return () => {};
+      }),
+      fakePair,
+      "spend_gamma",
+    ),
+    (e) => e instanceof ChainSubmissionUncertainError && e.info.txHash === SPEND_TX,
+  );
+
+  // 7. InBlock with internalError (reading events failed) -> ChainSubmissionUncertainError, NOT false success.
+  await assert.rejects(
+    submitExtrinsicAndWait(
+      makeApi().api,
+      makeSignedTx(async (cb) => {
+        cb({ status: { isInBlock: true, asInBlock: { toHex: () => SPEND_BLOCK } }, internalError: new Error("events RPC failed") });
+        return () => {};
+      }),
+      fakePair,
+      "spend_gamma",
+    ),
+    (e) => e instanceof ChainSubmissionUncertainError && e.info.txHash === SPEND_TX,
+  );
+
+  // 8. InBlock with dispatchError -> ChainDispatchError with txHash and blockHash.
+  await assert.rejects(
+    submitExtrinsicAndWait(
+      makeApi().api,
+      makeSignedTx(async (cb) => {
+        cb({ status: { isInBlock: true, asInBlock: { toHex: () => SPEND_BLOCK } }, dispatchError: { isModule: true, asModule: {} } });
+        return () => {};
+      }),
+      fakePair,
+      "spend_gamma",
+    ),
+    (e) => e instanceof ChainDispatchError && e.errorName === "AmountTooLow" && e.txHash === SPEND_TX && e.blockHash === SPEND_BLOCK,
+  );
+});
+
+test("findExtrinsicOutcomeOnApi detects landed, reverted, expired, superseded-nonce, and pruned-gap states", async () => {
+  const makeLookupApi = ({ finNum, blocks, nonceAtFin = 1n }) => ({
+    registry: {
+      findMetaError: () => ({ section: "subtensorModule", name: "InsufficientGammaDeposit", docs: ["Not enough gamma."] }),
+    },
+    rpc: {
+      chain: {
+        async getFinalizedHead() { return { toHex: () => `0xfin_${finNum}` }; },
+        async getHeader() { return { number: { toNumber: () => finNum } }; },
+        async getBlockHash(b) {
+          const entry = blocks[b];
+          if (!entry) throw new Error("pruned");
+          return { toHex: () => entry.hash };
+        },
+        async getBlock(hashObj) {
+          const entry = Object.values(blocks).find((e) => e.hash === hashObj.toHex());
+          return { block: { extrinsics: entry.extrinsics.map((h) => ({ hash: { toHex: () => h } })) } };
+        },
+      },
+    },
+    async at(hashObj) {
+      const hex = hashObj.toHex();
+      const entry = Object.values(blocks).find((e) => e.hash === hex);
+      return {
+        query: {
+          system: {
+            async events() { return entry?.events ?? []; },
+            async account() { return { nonce: nonceAtFin }; },
+          },
+        },
+      };
+    },
+  });
+
+  // 1. Landed with ExtrinsicSuccess + GammaSpent event.
+  const landedApi = makeLookupApi({
+    finNum: 102,
+    blocks: {
+      100: { hash: "0x" + "a".repeat(64), extrinsics: [], events: [] },
+      101: {
+        hash: SPEND_BLOCK,
+        extrinsics: ["0x" + "0".repeat(64), SPEND_TX],
+        events: [
+          { phase: { isApplyExtrinsic: true, asApplyExtrinsic: { toNumber: () => 1 } }, event: { section: "subtensorModule", method: "GammaSpent", data: [118, BOB_SR, ALICE_SR, 2n * GAMMA_UNIT] } },
+          { phase: { isApplyExtrinsic: true, asApplyExtrinsic: { toNumber: () => 1 } }, event: { section: "system", method: "ExtrinsicSuccess", data: [] } },
+        ],
+      },
+      102: { hash: "0x" + "b".repeat(64), extrinsics: [], events: [] },
+    },
+  });
+  const landed = await findExtrinsicOutcomeOnApi(landedApi, { label: "spend_gamma", txHash: SPEND_TX, startBlockNumber: 100 });
+  assert.equal(landed.status, "landed");
+  assert.equal(landed.submission.blockNumber, 101);
+  assert.equal(landed.submission.spent.gammaUnits, 2n * GAMMA_UNIT);
+
+  // 2. Included with ExtrinsicFailed -> failed.
+  const failedApi = makeLookupApi({
+    finNum: 101,
+    blocks: {
+      100: { hash: "0x" + "a".repeat(64), extrinsics: [], events: [] },
+      101: {
+        hash: SPEND_BLOCK,
+        extrinsics: [SPEND_TX],
+        events: [
+          { phase: { isApplyExtrinsic: true, asApplyExtrinsic: { toNumber: () => 0 } }, event: { section: "system", method: "ExtrinsicFailed", data: [{ isModule: true, asModule: {} }] } },
+        ],
+      },
+    },
+  });
+  const failed = await findExtrinsicOutcomeOnApi(failedApi, { label: "spend_gamma", txHash: SPEND_TX, startBlockNumber: 100 });
+  assert.equal(failed.status, "failed");
+  assert.equal(failed.dispatchError.errorName, "InsufficientGammaDeposit");
+
+  // 3. Complete range scanned, mortality expired -> not_landed.
+  const expiredApi = makeLookupApi({
+    finNum: 102,
+    blocks: {
+      100: { hash: "0x" + "a".repeat(64), extrinsics: [], events: [] },
+      101: { hash: "0x" + "b".repeat(64), extrinsics: [], events: [] },
+      102: { hash: "0x" + "c".repeat(64), extrinsics: [], events: [] },
+    },
+  });
+  const expired = await findExtrinsicOutcomeOnApi(expiredApi, { label: "spend_gamma", txHash: SPEND_TX, startBlockNumber: 100, deathBlockNumber: 102 });
+  assert.equal(expired.status, "not_landed");
+  assert.match(expired.reason, /mortality expired/);
+
+  // 4. Complete range scanned, signer finalized nonce superseded -> not_landed.
+  const supersededApi = makeLookupApi({
+    finNum: 101,
+    nonceAtFin: 8n,
+    blocks: {
+      100: { hash: "0x" + "a".repeat(64), extrinsics: [], events: [] },
+      101: { hash: "0x" + "b".repeat(64), extrinsics: [], events: [] },
+    },
+  });
+  const superseded = await findExtrinsicOutcomeOnApi(supersededApi, {
+    label: "spend_gamma", txHash: SPEND_TX, signerAddress: BOB_SR, nonce: 7n, startBlockNumber: 100, deathBlockNumber: 164,
+  });
+  assert.equal(superseded.status, "not_landed");
+  assert.match(superseded.reason, /nonce 7 was already consumed/);
+
+  // 5. Missing/pruned block in range -> stays pending (completeRange: false), NEVER falsely claims not_landed.
+  const gapApi = makeLookupApi({
+    finNum: 102,
+    nonceAtFin: 9n,
+    blocks: {
+      // block 100 missing (pruned)
+      101: { hash: "0x" + "b".repeat(64), extrinsics: [], events: [] },
+      102: { hash: "0x" + "c".repeat(64), extrinsics: [], events: [] },
+    },
+  });
+  const gap = await findExtrinsicOutcomeOnApi(gapApi, {
+    label: "spend_gamma", txHash: SPEND_TX, signerAddress: BOB_SR, nonce: 7n, startBlockNumber: 100, deathBlockNumber: 102,
+  });
+  assert.equal(gap.status, "pending");
+  assert.equal(gap.completeRange, false);
 });
 
 test("heyditto gamma fund --help and offline argument validation work without key or network", () => {
@@ -1000,7 +1673,7 @@ test("heyditto gamma fund --help and offline argument validation work without ke
   const res = runCli(["gamma", "fund", "--help"]);
   assert.equal(res.status, 0, res.stderr);
   assert.match(res.stdout, /Usage: heyditto gamma fund \[options\] <amount-gamma>/);
-  for (const flag of ["--wallet", "--hotkey", "--wallet-path", "--network", "--dry-run", "--yes", "--bind", "--accept-terms", "--output"]) {
+  for (const flag of ["--wallet", "--hotkey", "--wallet-path", "--network", "--dry-run", "--yes", "--force", "--bind", "--accept-terms", "--output"]) {
     assert.ok(res.stdout.includes(flag), `missing ${flag} in gamma fund --help`);
   }
   const zero = runCli(["gamma", "fund", "0"]);

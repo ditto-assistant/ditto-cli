@@ -18,7 +18,8 @@ export const DRY_RUN_GAMMA_PROXY_URL = "http://127.0.0.1:<gamma-proxy>";
 export const DRY_RUN_GAMMA_TOKEN = "<gamma-session-token>";
 
 /** User-facing message returned when Ditto Router answers HTTP 402. */
-export const EMPTY_BALANCE_MESSAGE = "hotkey balance is empty, fund it with heyditto gamma info";
+export const EMPTY_BALANCE_MESSAGE =
+  "hotkey balance is empty, fund it with heyditto gamma fund <amount> --wallet <wallet> --hotkey <hotkey>";
 
 /** Maximum request body buffered for hashing and signing (matches Router limit). */
 const MAX_REQUEST_BYTES = 16 * 1024 * 1024;

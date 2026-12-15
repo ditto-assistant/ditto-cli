@@ -15,11 +15,16 @@
  * 6. Prints a short, camera-friendly summary (truncating all SS58s in text
  *    output; full values in `--output json`).
  */
+import { chmod, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import path from "node:path";
 import type { KeyringPair } from "@polkadot/keyring/types";
+import { configDir } from "../config.js";
 import { terminalSafe } from "../terminal-text.js";
 import { cmdHotkeyLogin, processIO, type HotkeyLoginOptions, type PromptIO } from "./account-commands.js";
 import {
   ChainDispatchError,
+  ChainPoolRejectionError,
+  ChainSubmissionUncertainError,
   EXISTENTIAL_DEPOSIT_RAO,
   GAMMA_DECIMALS,
   MIN_GAMMA_UNITS,
@@ -29,10 +34,12 @@ import {
   formatUnitsFixed,
   parseDecimalUnits,
   resolveNetworkEndpoint,
+  type ExtrinsicLookupResult,
   type ExtrinsicSubmission,
   type GammaChain,
   type MintSimQuote,
   type OnChainDeposit,
+  type UncertainSubmissionInfo,
 } from "./chain.js";
 import { type Balance, type Discovery, UntrustedOriginError, discover, fetchBalance } from "./client.js";
 import { WrongColdkeyPasswordError, coldkeyAddress, coldkeyWalletDir, withColdkeyPair } from "./coldkey.js";
@@ -46,6 +53,12 @@ export const DEFAULT_MINT_MARGIN = 0.01;
 export const DEFAULT_WAIT_TIMEOUT_SECONDS = 240;
 /** Default interval between Ditto public balance polls. */
 export const DEFAULT_POLL_INTERVAL_MS = 3_000;
+/** Default bounded wait when reconciling an uncertain post-broadcast transaction (~3 Bittensor blocks). */
+export const DEFAULT_RECONCILE_TIMEOUT_MS = 36_000;
+/** Default interval between on-chain reconciliation polls. */
+export const DEFAULT_RECONCILE_POLL_INTERVAL_MS = 3_000;
+/** How long an unreconciled pending transaction blocks a blind rerun without --force. */
+const PENDING_TX_TTL_MS = 24 * 60 * 60 * 1000;
 
 const PASSWORD_MAX_TRIES = 3;
 const SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"] as const;
@@ -61,6 +74,7 @@ export interface GammaFundOptions extends HotkeyOptions {
   rateTolerance?: string;
   waitTimeout?: string;
   yes?: boolean;
+  force?: boolean;
   dryRun?: boolean;
   bind?: boolean;
   acceptTerms?: boolean;
@@ -102,8 +116,388 @@ export interface FundDependencies {
   hotkeyLogin?: typeof cmdHotkeyLogin;
   pollIntervalMs?: number;
   spinnerIntervalMs?: number;
+  reconcileTimeoutMs?: number;
+  reconcilePollIntervalMs?: number;
   now?: () => number;
   sleep?: (ms: number) => Promise<void>;
+}
+
+export interface PendingGammaTx {
+  version: 1;
+  kind: "mint_gamma" | "spend_gamma";
+  network: string;
+  netuid: number;
+  hotkey: string;
+  publisher: string;
+  amountUnits: string;
+  minGammaOutUnits?: string;
+  taoRao?: string;
+  txHash?: string;
+  signerAddress?: string;
+  nonce?: string;
+  startBlockNumber?: number;
+  deathBlockNumber?: number;
+  gammaSpentBeforeUnits?: string;
+  depositBalanceBeforeUnits?: string;
+  reconciledStatus?: "landed";
+  reconciledBlockNumber?: number;
+  createdAt: string;
+}
+
+export type ReconcileOutcome =
+  | {
+      status: "landed";
+      submission: ExtrinsicSubmission;
+      via: "extrinsic" | "gamma_spent_delta" | "deposit_delta";
+      chain: GammaChain;
+    }
+  | {
+      status: "not_landed";
+      reason: string;
+      dispatchError?: ChainDispatchError;
+      chain: GammaChain;
+    }
+  | {
+      status: "unknown";
+      reason: string;
+      txHash?: string;
+      chain: GammaChain;
+    };
+
+function pendingTxFilePath(): string {
+  return path.join(configDir(), "gamma-pending.json");
+}
+
+function pendingTxKey(entry: Pick<PendingGammaTx, "network" | "netuid" | "hotkey" | "kind">): string {
+  return `${entry.network}|${entry.netuid}|${normalizeAddress(entry.hotkey)}|${entry.kind}`;
+}
+
+function parseOptionalBigInt(raw: string | undefined): bigint | undefined {
+  if (raw === undefined || !/^\d+$/.test(raw)) return undefined;
+  return BigInt(raw);
+}
+
+/** Reads recent unreconciled gamma transactions from the CLI config directory (never stores secrets). */
+export async function readPendingGammaTxs(now: () => number = Date.now): Promise<PendingGammaTx[]> {
+  let raw: string;
+  try {
+    raw = await readFile(pendingTxFilePath(), "utf8");
+  } catch {
+    return [];
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return [];
+  }
+  const items = Array.isArray((parsed as { pending?: unknown } | null)?.pending)
+    ? ((parsed as { pending: unknown[] }).pending)
+    : [];
+  const cutoff = now() - PENDING_TX_TTL_MS;
+  const result: PendingGammaTx[] = [];
+  for (const item of items) {
+    if (!item || typeof item !== "object") continue;
+    const p = item as Partial<PendingGammaTx>;
+    if (
+      p.version !== 1 ||
+      (p.kind !== "mint_gamma" && p.kind !== "spend_gamma") ||
+      typeof p.network !== "string" ||
+      typeof p.netuid !== "number" ||
+      typeof p.hotkey !== "string" ||
+      !isAddress(p.hotkey) ||
+      typeof p.publisher !== "string" ||
+      typeof p.amountUnits !== "string" ||
+      typeof p.createdAt !== "string"
+    ) {
+      continue;
+    }
+    const createdMs = Date.parse(p.createdAt);
+    if (!Number.isFinite(createdMs) || createdMs < cutoff) continue;
+    result.push(p as PendingGammaTx);
+  }
+  return result;
+}
+
+async function writePendingGammaTxs(entries: PendingGammaTx[]): Promise<void> {
+  const file = pendingTxFilePath();
+  try {
+    if (entries.length === 0) {
+      await rm(file, { force: true });
+      return;
+    }
+    await mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
+    await writeFile(file, `${JSON.stringify({ version: 1, pending: entries }, null, 2)}\n`, { mode: 0o600 });
+    await chmod(file, 0o600);
+  } catch {
+    // Best-effort persistence: never fail a submission over a read-only config directory.
+  }
+}
+
+async function upsertPendingGammaTx(entry: PendingGammaTx, now: () => number = Date.now): Promise<void> {
+  const existing = await readPendingGammaTxs(now);
+  const key = pendingTxKey(entry);
+  const next = existing.filter((item) => pendingTxKey(item) !== key);
+  next.push(entry);
+  await writePendingGammaTxs(next);
+}
+
+async function clearPendingGammaTx(
+  match: { network: string; netuid: number; hotkey: string; kind?: "mint_gamma" | "spend_gamma" },
+  now: () => number = Date.now,
+): Promise<void> {
+  const existing = await readPendingGammaTxs(now);
+  if (existing.length === 0) return;
+  const targetHotkey = normalizeAddress(match.hotkey);
+  const next = existing.filter((item) => !(
+    item.network === match.network &&
+    item.netuid === match.netuid &&
+    normalizeAddress(item.hotkey) === targetHotkey &&
+    (match.kind === undefined || item.kind === match.kind)
+  ));
+  if (next.length !== existing.length) {
+    await writePendingGammaTxs(next);
+  }
+}
+
+async function safeGetGammaSpent(
+  chain: GammaChain,
+  netuid: number,
+  serviceHotkey: string,
+  hotkey: string,
+  opts?: { finalized?: boolean },
+): Promise<bigint | null> {
+  if (typeof chain.getGammaSpent !== "function") return null;
+  try {
+    return await chain.getGammaSpent(netuid, serviceHotkey, hotkey, opts);
+  } catch {
+    return null;
+  }
+}
+
+export interface ReconcileSubmissionParams {
+  kind: "mint_gamma" | "spend_gamma";
+  chain: GammaChain;
+  reconnectChain: () => Promise<GammaChain>;
+  netuid: number;
+  hotkeyAddress: string;
+  publisherAddress: string;
+  expectedAmountUnits: bigint;
+  expectedTaoRao?: bigint;
+  uncertain?: UncertainSubmissionInfo;
+  gammaSpentBefore?: bigint | null;
+  depositBalanceBefore?: bigint | null;
+  originalReason: string;
+  timeoutMs: number;
+  pollIntervalMs: number;
+  now: () => number;
+  sleep: (ms: number) => Promise<void>;
+}
+
+/**
+ * Reconciles an uncertain post-broadcast `mint_gamma` or `spend_gamma` against
+ * finalized blocks (extrinsic hash + events) and on-chain state deltas
+ * (`GammaSpent(netuid, service, hotkey)` or deposit balance) within a bounded
+ * wait. Reconnects if the original chain transport dropped.
+ */
+export async function reconcileSubmission(params: ReconcileSubmissionParams): Promise<ReconcileOutcome> {
+  const {
+    kind,
+    reconnectChain,
+    netuid,
+    hotkeyAddress,
+    publisherAddress,
+    expectedAmountUnits,
+    expectedTaoRao,
+    uncertain,
+    gammaSpentBefore,
+    depositBalanceBefore,
+    timeoutMs,
+    pollIntervalMs,
+    now,
+    sleep,
+  } = params;
+
+  let activeChain = params.chain;
+  const txHash = uncertain?.txHash;
+  let nextScanBlock = uncertain?.startBlockNumber;
+  let sawAnyScanGap = uncertain?.startBlockNumber === undefined;
+  let lastReason = params.originalReason;
+  const startedAt = now();
+
+  const withLiveChain = async <T>(fn: (c: GammaChain) => Promise<T>): Promise<{ ok: true; value: T } | { ok: false; error: string }> => {
+    try {
+      return { ok: true, value: await fn(activeChain) };
+    } catch (firstErr) {
+      const firstMsg = firstErr instanceof Error ? firstErr.message : String(firstErr);
+      try {
+        activeChain = await reconnectChain();
+      } catch (reconnErr) {
+        const reconnMsg = reconnErr instanceof Error ? reconnErr.message : String(reconnErr);
+        return { ok: false, error: `${firstMsg}; reconnect failed: ${reconnMsg}` };
+      }
+      try {
+        return { ok: true, value: await fn(activeChain) };
+      } catch (secondErr) {
+        const secondMsg = secondErr instanceof Error ? secondErr.message : String(secondErr);
+        return { ok: false, error: secondMsg };
+      }
+    }
+  };
+
+  const runLookup = async (): Promise<ExtrinsicLookupResult | undefined> => {
+    if (!txHash || typeof activeChain.findExtrinsicOutcome !== "function") return undefined;
+    const res = await withLiveChain((c) => c.findExtrinsicOutcome({
+      label: kind,
+      txHash,
+      signerAddress: uncertain?.signerAddress,
+      nonce: uncertain?.nonce,
+      startBlockNumber: nextScanBlock,
+      deathBlockNumber: uncertain?.deathBlockNumber,
+    }));
+    if (!res.ok) {
+      lastReason = res.error;
+      return undefined;
+    }
+    return res.value;
+  };
+
+  for (;;) {
+    let lookup = await runLookup();
+    if (lookup?.status === "landed") {
+      return { status: "landed", submission: lookup.submission, via: "extrinsic", chain: activeChain };
+    }
+    if (lookup?.status === "failed") {
+      return {
+        status: "not_landed",
+        reason: lookup.dispatchError.message,
+        dispatchError: lookup.dispatchError,
+        chain: activeChain,
+      };
+    }
+    if (lookup?.status === "pending") {
+      if (!lookup.completeRange) {
+        sawAnyScanGap = true;
+      } else if (nextScanBlock !== undefined && lookup.scannedUpToBlockNumber >= nextScanBlock) {
+        nextScanBlock = lookup.scannedUpToBlockNumber + 1;
+      }
+    }
+
+    // Secondary on-chain state check: finalized GammaSpent (for spend) or deposit balance (for mint).
+    if (kind === "spend_gamma" && gammaSpentBefore !== null && gammaSpentBefore !== undefined && typeof activeChain.getGammaSpent === "function") {
+      const spentRes = await withLiveChain((c) => c.getGammaSpent(netuid, publisherAddress, hotkeyAddress, { finalized: true }));
+      if (!spentRes.ok) {
+        lastReason = spentRes.error;
+      } else if (spentRes.value >= gammaSpentBefore + expectedAmountUnits) {
+        if (lookup?.status === "not_landed") {
+          return {
+            status: "unknown",
+            reason: "extrinsic was not found in finalized blocks, but on-chain GammaSpent increased concurrently",
+            txHash,
+            chain: activeChain,
+          };
+        }
+        // Re-check finalized blocks once in case the block finalized between the two RPC calls.
+        if (lookup?.status === "pending") {
+          const retry = await runLookup();
+          if (retry?.status === "landed") {
+            return { status: "landed", submission: retry.submission, via: "extrinsic", chain: activeChain };
+          }
+          if (retry?.status === "failed") {
+            return {
+              status: "not_landed",
+              reason: retry.dispatchError.message,
+              dispatchError: retry.dispatchError,
+              chain: activeChain,
+            };
+          }
+          if (retry?.status === "not_landed") {
+            return {
+              status: "unknown",
+              reason: "extrinsic was not found in finalized blocks, but on-chain GammaSpent increased concurrently",
+              txHash,
+              chain: activeChain,
+            };
+          }
+          lookup = retry ?? lookup;
+        }
+        return {
+          status: "landed",
+          submission: {
+            txHash: txHash ?? "",
+            blockHash: "",
+            blockNumber: lookup?.finalizedBlockNumber ?? 0,
+            spent: { gammaUnits: expectedAmountUnits },
+          },
+          via: "gamma_spent_delta",
+          chain: activeChain,
+        };
+      }
+    } else if (kind === "mint_gamma" && depositBalanceBefore !== null && depositBalanceBefore !== undefined) {
+      const depRes = await withLiveChain((c) => c.getDeposit(netuid, hotkeyAddress, { finalized: true }));
+      if (!depRes.ok) {
+        lastReason = depRes.error;
+      } else if (depRes.value && depRes.value.balanceUnits >= depositBalanceBefore + expectedAmountUnits) {
+        if (lookup?.status === "not_landed") {
+          return {
+            status: "unknown",
+            reason: "extrinsic was not found in finalized blocks, but the on-chain deposit balance increased concurrently",
+            txHash,
+            chain: activeChain,
+          };
+        }
+        if (lookup?.status === "pending") {
+          const retry = await runLookup();
+          if (retry?.status === "landed") {
+            return { status: "landed", submission: retry.submission, via: "extrinsic", chain: activeChain };
+          }
+          if (retry?.status === "failed") {
+            return {
+              status: "not_landed",
+              reason: retry.dispatchError.message,
+              dispatchError: retry.dispatchError,
+              chain: activeChain,
+            };
+          }
+          if (retry?.status === "not_landed") {
+            return {
+              status: "unknown",
+              reason: "extrinsic was not found in finalized blocks, but the on-chain deposit balance increased concurrently",
+              txHash,
+              chain: activeChain,
+            };
+          }
+          lookup = retry ?? lookup;
+        }
+        return {
+          status: "landed",
+          submission: {
+            txHash: txHash ?? "",
+            blockHash: "",
+            blockNumber: lookup?.finalizedBlockNumber ?? 0,
+            minted: {
+              taoRao: expectedTaoRao ?? 0n,
+              alphaRao: 0n,
+              valueRao: 0n,
+              gammaUnits: depRes.value.balanceUnits - depositBalanceBefore,
+            },
+          },
+          via: "deposit_delta",
+          chain: activeChain,
+        };
+      }
+    }
+
+    if (lookup?.status === "not_landed" && !sawAnyScanGap) {
+      return { status: "not_landed", reason: lookup.reason, chain: activeChain };
+    }
+
+    const elapsed = now() - startedAt;
+    if (elapsed >= timeoutMs) {
+      return { status: "unknown", reason: lastReason, txHash, chain: activeChain };
+    }
+    await sleep(Math.min(pollIntervalMs, Math.max(1, timeoutMs - elapsed)));
+  }
 }
 
 /** Truncates an SS58 address to `5Abcde…wxyz` (6 prefix chars + ellipsis + 4 suffix chars). */
@@ -537,10 +931,17 @@ export interface FundSummaryData {
  */
 export function formatFundSummaryText(data: FundSummaryData): string {
   const spendText = formatUnits(data.spend.gammaUnits, GAMMA_DECIMALS);
-  const spendRef = `${truncateHash(data.spend.txHash)}${data.spend.blockNumber ? ` (#${data.spend.blockNumber})` : ""}`;
+  const spendRef = data.spend.txHash
+    ? `${truncateHash(data.spend.txHash)}${data.spend.blockNumber ? ` (#${data.spend.blockNumber})` : ""}`
+    : (data.spend.blockNumber ? `block #${data.spend.blockNumber}` : "reconciled on chain");
+  const mintRef = data.mint.skipped
+    ? ""
+    : data.mint.txHash
+      ? ` · ${truncateHash(data.mint.txHash)}${data.mint.blockNumber ? ` (#${data.mint.blockNumber})` : ""}`
+      : (data.mint.blockNumber ? ` · block #${data.mint.blockNumber}` : "");
   const mintLine = data.mint.skipped
     ? `Mint:    skipped (on-chain deposit had ${formatUnits(data.depositBeforeSpendableUnits, GAMMA_DECIMALS)} gamma)`
-    : `Mint:    ${formatGammaApprox(data.mint.gammaUnits)} gamma for τ${formatTaoShort(data.mint.taoRao)} (fee τ${formatTaoShort(data.mint.feeRao)}) · ${truncateHash(data.mint.txHash)}${data.mint.blockNumber ? ` (#${data.mint.blockNumber})` : ""}`;
+    : `Mint:    ${formatGammaApprox(data.mint.gammaUnits)} gamma for τ${formatTaoShort(data.mint.taoRao)} (fee τ${formatTaoShort(data.mint.feeRao)})${mintRef}`;
 
   const lines = [
     `Hotkey:  ${truncateSS58(data.hotkeyAddress)}${data.walletLabel ? ` (${data.walletLabel})` : ""}`,
@@ -706,12 +1107,13 @@ export async function waitForCredit(params: WaitForCreditParams): Promise<Balanc
       if (elapsed >= timeoutMs) {
         const txParts = [
           ...(mintTxHash ? [`mint tx: ${mintTxHash}`] : []),
-          `spend tx: ${spendTxHash}`,
+          ...(spendTxHash ? [`spend tx: ${spendTxHash}`] : []),
         ];
         const currentText = lastBalance ? formatUsd(lastBalance.credited_usd) : "unknown";
+        const txSuffix = txParts.length > 0 ? `; ${txParts.join(", ")}` : "";
         throw new Error(
           `timed out after ${formatElapsed(elapsed)} waiting for Ditto to credit ${formatUnits(expectedIncreaseUnits)} gamma ` +
-          `(credited_usd is still ${currentText}; ${txParts.join(", ")}). ` +
+          `(credited_usd is still ${currentText}${txSuffix}). ` +
           `Your on-chain spend succeeded — credits usually arrive within ~10 finalized blocks. ` +
           `Check with \`heyditto gamma balance\` and then run \`heyditto login --hotkey <wallet>/<hotkey> --no-bind\`.`,
         );
@@ -846,6 +1248,10 @@ export async function cmdGammaFund(
   const fetchBalanceFn = deps.fetchBalance ?? fetchBalance;
   const connectChainFn = deps.connectChain ?? connectGammaChain;
   const hotkeyLoginFn = deps.hotkeyLogin ?? cmdHotkeyLogin;
+  const nowFn = deps.now ?? Date.now;
+  const sleepFn = deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  const reconcileTimeoutMs = deps.reconcileTimeoutMs ?? DEFAULT_RECONCILE_TIMEOUT_MS;
+  const reconcilePollIntervalMs = deps.reconcilePollIntervalMs ?? DEFAULT_RECONCILE_POLL_INTERVAL_MS;
 
   // Load hotkey: read-only in --dry-run (even bare SS58 works), full KeyringPair when submitting.
   let key: LoadedHotkey;
@@ -869,6 +1275,7 @@ export async function cmdGammaFund(
   // Determine the coldkey wallet name & directory (needed if a mint is required).
   const coldkeyWalletName = o.coldkeyWallet ?? key.btcliName?.wallet ?? o.wallet ?? env.BT_WALLET_NAME ?? "default";
   const walletLabel = key.btcliName ? `${key.btcliName.wallet}/${key.btcliName.hotkey}` : undefined;
+  const loginHint = walletLabel ?? "<wallet>/<hotkey>";
   let coldkeyDir: string | undefined;
   let ckAddress: string | null = null;
   let coldkeyDirError: string | undefined;
@@ -884,12 +1291,18 @@ export async function cmdGammaFund(
     coldkeyDirError = error instanceof Error ? error.message : String(error);
   }
 
-  const chain = await connectChainFn(network, env);
+  let chain = await connectChainFn(network, env);
   let disconnected = false;
   const closeChain = async () => {
     if (disconnected) return;
     disconnected = true;
-    await chain.disconnect();
+    await chain.disconnect().catch(() => {});
+  };
+  const reconnectChain = async (): Promise<GammaChain> => {
+    await closeChain();
+    chain = await connectChainFn(network, env);
+    disconnected = false;
+    return chain;
   };
 
   let plan: FundPlan;
@@ -898,6 +1311,109 @@ export async function cmdGammaFund(
   let baselineBalance: Balance;
 
   try {
+    // Check for any recent unreconciled mint/spend for this hotkey before planning or submitting.
+    const allPending = await readPendingGammaTxs(nowFn);
+    const matchingPending = allPending.filter((p) => (
+      p.network === chain.endpoint &&
+      p.netuid === discovery.netuid &&
+      normalizeAddress(p.hotkey) === normalizeAddress(key.address)
+    ));
+    if (!dryRun && matchingPending.length > 0) {
+      if (o.force) {
+        await clearPendingGammaTx({ network: chain.endpoint, netuid: discovery.netuid, hotkey: key.address }, nowFn);
+      } else {
+        // Reconcile spend_gamma entries first so a landed spend stops before any mint or second spend.
+        const ordered = [...matchingPending].sort((a, b) => (a.kind === "spend_gamma" ? -1 : b.kind === "spend_gamma" ? 1 : 0));
+        for (const pending of ordered) {
+          if (pending.kind === "spend_gamma" && pending.reconciledStatus === "landed") {
+            const blockSuffix = pending.reconciledBlockNumber ? ` (#${pending.reconciledBlockNumber})` : "";
+            const hashRef = pending.txHash ? `tx ${pending.txHash}` : "previous spend";
+            throw new Error(
+              `previous spend_gamma (${hashRef}) landed on chain${blockSuffix}. ` +
+              `Refusing to spend again without --force — check \`heyditto gamma balance\` and run \`heyditto login --hotkey ${loginHint} --no-bind\`.`,
+            );
+          }
+
+          const pendingAmount = parseOptionalBigInt(pending.amountUnits) ?? spendGammaUnits;
+          const pendingExpected = pending.kind === "mint_gamma"
+            ? (parseOptionalBigInt(pending.minGammaOutUnits) ?? pendingAmount)
+            : pendingAmount;
+          const reconciled = await reconcileSubmission({
+            kind: pending.kind,
+            chain,
+            reconnectChain,
+            netuid: pending.netuid,
+            hotkeyAddress: key.address,
+            publisherAddress: pending.publisher,
+            expectedAmountUnits: pendingExpected,
+            expectedTaoRao: parseOptionalBigInt(pending.taoRao),
+            uncertain: pending.txHash
+              ? {
+                  label: pending.kind,
+                  txHash: pending.txHash,
+                  signerAddress: pending.signerAddress ?? key.address,
+                  nonce: parseOptionalBigInt(pending.nonce),
+                  startBlockNumber: pending.startBlockNumber,
+                  deathBlockNumber: pending.deathBlockNumber,
+                  broadcast: true,
+                }
+              : undefined,
+            gammaSpentBefore: parseOptionalBigInt(pending.gammaSpentBeforeUnits) ?? null,
+            depositBalanceBefore: parseOptionalBigInt(pending.depositBalanceBeforeUnits) ?? null,
+            originalReason: "previous submission was not confirmed",
+            timeoutMs: 0,
+            pollIntervalMs: reconcilePollIntervalMs,
+            now: nowFn,
+            sleep: sleepFn,
+          });
+          chain = reconciled.chain;
+
+          if (reconciled.status === "landed") {
+            if (pending.kind === "spend_gamma") {
+              await upsertPendingGammaTx({
+                ...pending,
+                reconciledStatus: "landed",
+                reconciledBlockNumber: reconciled.submission.blockNumber || undefined,
+              }, nowFn);
+              const blockSuffix = reconciled.submission.blockNumber ? ` (#${reconciled.submission.blockNumber})` : "";
+              const hashRef = pending.txHash ? `tx ${pending.txHash}` : "previous spend";
+              throw new Error(
+                `previous spend_gamma (${hashRef}) landed on chain${blockSuffix}. ` +
+                `Refusing to spend again without --force — check \`heyditto gamma balance\` and run \`heyditto login --hotkey ${loginHint} --no-bind\`.`,
+              );
+            }
+            await clearPendingGammaTx({
+              network: pending.network,
+              netuid: pending.netuid,
+              hotkey: pending.hotkey,
+              kind: pending.kind,
+            }, nowFn);
+            if (!asJson) {
+              const ref = pending.txHash ? ` (${truncateHash(pending.txHash)})` : "";
+              io.err(`Reconciled previous mint_gamma${ref}: landed; checking updated deposit.\n`);
+            }
+          } else if (reconciled.status === "not_landed") {
+            await clearPendingGammaTx({
+              network: pending.network,
+              netuid: pending.netuid,
+              hotkey: pending.hotkey,
+              kind: pending.kind,
+            }, nowFn);
+            if (!asJson) {
+              const ref = pending.txHash ? ` (${truncateHash(pending.txHash)})` : "";
+              io.err(`Reconciled previous ${pending.kind}${ref}: did not land; proceeding.\n`);
+            }
+          } else {
+            const checkTarget = pending.txHash ?? (pending.kind === "spend_gamma" ? "on-chain GammaSpent" : "your on-chain deposit");
+            throw new Error(
+              `refusing to submit while a recent ${pending.kind} for this hotkey is unreconciled ` +
+              `(unknown: check ${checkTarget} before retrying). Pass --force only after confirming it did not land.`,
+            );
+          }
+        }
+      }
+    }
+
     plan = await computeFundPlan({
       chain,
       netuid: discovery.netuid,
@@ -910,6 +1426,14 @@ export async function cmdGammaFund(
     });
 
     if (dryRun) {
+      for (const pending of matchingPending) {
+        if (pending.kind === "spend_gamma" && pending.reconciledStatus === "landed") {
+          plan.warnings.push(`recent spend_gamma (${pending.txHash ?? "previous spend"}) already landed on chain; check \`heyditto gamma balance\` or pass --force to spend again`);
+        } else {
+          const checkTarget = pending.txHash ?? (pending.kind === "spend_gamma" ? "on-chain GammaSpent" : "on-chain deposit");
+          plan.warnings.push(`recent unreconciled ${pending.kind} (unknown: check ${checkTarget} before retrying)`);
+        }
+      }
       await closeChain();
       if (asJson) io.out(`${JSON.stringify(formatDryRunJson(plan), null, 2)}\n`);
       else io.out(formatDryRunText(plan, walletLabel));
@@ -947,46 +1471,234 @@ export async function cmdGammaFund(
     // Step 2: submit coldkey-signed mint_gamma when the deposit is short.
     if (plan.mint && coldkeyDir && ckAddress) {
       const mintPlan = plan.mint;
-      mintResult = await unlockColdkeyAndRun({
-        walletDir: coldkeyDir,
-        walletName: coldkeyWalletName,
-        expectedColdkey: ckAddress,
-        io,
-        env,
-        fn: async (coldkeyPair) => {
-          if (!asJson) io.err(`Minting ≈${formatGammaApprox(mintPlan.quotedGammaUnits)} gamma on chain…\n`);
-          return chain.submitMintGamma({
-            coldkeyPair,
-            hotkey: key.address,
-            netuid: discovery.netuid,
-            taoRao: mintPlan.taoRao,
-            minGammaOut: mintPlan.minGammaOutUnits,
-          });
-        },
+      const finalizedDepositBefore = await chain.getDeposit(discovery.netuid, key.address, { finalized: true }).catch(() => null);
+      const bestBalanceBefore = plan.deposit?.balanceUnits ?? 0n;
+      const finBalanceBefore = finalizedDepositBefore?.balanceUnits ?? 0n;
+      const depositBalanceBefore = finBalanceBefore > bestBalanceBefore ? finBalanceBefore : bestBalanceBefore;
+      let mintBroadcastInfo: UncertainSubmissionInfo | undefined;
+      let mintSubmitEntered = false;
+      const makeMintPending = (info?: UncertainSubmissionInfo): PendingGammaTx => ({
+        version: 1,
+        kind: "mint_gamma",
+        network: chain.endpoint,
+        netuid: discovery.netuid,
+        hotkey: key.address,
+        publisher: discovery.receiver,
+        amountUnits: mintPlan.quotedGammaUnits.toString(),
+        minGammaOutUnits: mintPlan.minGammaOutUnits.toString(),
+        taoRao: mintPlan.taoRao.toString(),
+        txHash: info?.txHash,
+        signerAddress: info?.signerAddress ?? ckAddress,
+        nonce: info?.nonce !== undefined ? info.nonce.toString() : undefined,
+        startBlockNumber: info?.startBlockNumber,
+        deathBlockNumber: info?.deathBlockNumber,
+        depositBalanceBeforeUnits: depositBalanceBefore.toString(),
+        createdAt: new Date(nowFn()).toISOString(),
       });
+
+      try {
+        mintResult = await unlockColdkeyAndRun({
+          walletDir: coldkeyDir,
+          walletName: coldkeyWalletName,
+          expectedColdkey: ckAddress,
+          io,
+          env,
+          fn: async (coldkeyPair) => {
+            if (!asJson) io.err(`Minting ≈${formatGammaApprox(mintPlan.quotedGammaUnits)} gamma on chain…\n`);
+            mintSubmitEntered = true;
+            return chain.submitMintGamma({
+              coldkeyPair,
+              hotkey: key.address,
+              netuid: discovery.netuid,
+              taoRao: mintPlan.taoRao,
+              minGammaOut: mintPlan.minGammaOutUnits,
+              onBroadcast: async (info) => {
+                mintBroadcastInfo = info;
+                await upsertPendingGammaTx(makeMintPending(info), nowFn);
+              },
+            });
+          },
+        });
+        await clearPendingGammaTx({ network: chain.endpoint, netuid: discovery.netuid, hotkey: key.address, kind: "mint_gamma" }, nowFn);
+      } catch (error) {
+        // Coldkey unlock errors (before submitMintGamma was entered), explicit
+        // pool rejections, and on-chain dispatch failures prove nothing was minted.
+        if (
+          !mintSubmitEntered ||
+          error instanceof WrongColdkeyPasswordError ||
+          error instanceof ChainPoolRejectionError ||
+          error instanceof ChainDispatchError
+        ) {
+          await clearPendingGammaTx({ network: chain.endpoint, netuid: discovery.netuid, hotkey: key.address, kind: "mint_gamma" }, nowFn);
+          if (error instanceof ChainPoolRejectionError || error instanceof ChainDispatchError) {
+            throw new Error(`mint_gamma did not land (${error.message}). Nothing was minted or spent.`);
+          }
+          throw error;
+        }
+
+        const uncertainInfo = error instanceof ChainSubmissionUncertainError ? error.info : mintBroadcastInfo;
+        const origMsg = error instanceof Error ? error.message : String(error);
+        if (!asJson) {
+          const ref = uncertainInfo?.txHash ? ` ${truncateHash(uncertainInfo.txHash)}` : "";
+          io.err(`Mint submission interrupted; reconciling mint_gamma${ref} on chain…\n`);
+        }
+
+        const reconciled = await reconcileSubmission({
+          kind: "mint_gamma",
+          chain,
+          reconnectChain,
+          netuid: discovery.netuid,
+          hotkeyAddress: key.address,
+          publisherAddress: discovery.receiver,
+          expectedAmountUnits: mintPlan.minGammaOutUnits,
+          expectedTaoRao: mintPlan.taoRao,
+          uncertain: uncertainInfo,
+          depositBalanceBefore,
+          originalReason: origMsg,
+          timeoutMs: reconcileTimeoutMs,
+          pollIntervalMs: reconcilePollIntervalMs,
+          now: nowFn,
+          sleep: sleepFn,
+        });
+        chain = reconciled.chain;
+
+        if (reconciled.status === "landed") {
+          await clearPendingGammaTx({ network: chain.endpoint, netuid: discovery.netuid, hotkey: key.address, kind: "mint_gamma" }, nowFn);
+          mintResult = reconciled.submission;
+          if (!asJson) {
+            const ref = mintResult.txHash ? ` ${truncateHash(mintResult.txHash)}` : "";
+            const blockRef = mintResult.blockNumber ? ` (#${mintResult.blockNumber})` : "";
+            io.err(`Reconciled mint_gamma${ref}: landed${blockRef}.\n`);
+          }
+        } else if (reconciled.status === "not_landed") {
+          await clearPendingGammaTx({ network: chain.endpoint, netuid: discovery.netuid, hotkey: key.address, kind: "mint_gamma" }, nowFn);
+          const hashRef = uncertainInfo?.txHash ? `tx ${uncertainInfo.txHash}; ` : "";
+          throw new Error(`mint_gamma did not land (${hashRef}${reconciled.reason}). Nothing was minted or spent.`);
+        } else {
+          await upsertPendingGammaTx(makeMintPending(uncertainInfo), nowFn);
+          const checkTarget = reconciled.txHash ?? "your on-chain deposit";
+          throw new Error(
+            `mint_gamma outcome is unknown: check ${checkTarget} before retrying (${reconciled.reason}). ` +
+            `Do not blindly rerun — verify on chain whether the mint landed first, and pass --force only after confirming.`,
+          );
+        }
+      }
     }
 
-    // Snapshot Ditto credited_usd right before spending so we detect the exact delta.
-    baselineBalance = await fetchBalanceFn(discovery, key.address);
+    // Snapshot Ditto credited_usd and on-chain GammaSpent right before spending so we detect the exact delta.
+    try {
+      baselineBalance = await fetchBalanceFn(discovery, key.address);
+    } catch (error) {
+      if (mintResult) {
+        const msg = error instanceof Error ? error.message : String(error);
+        throw new Error(
+          `could not read Ditto balance before spend_gamma after mint_gamma succeeded (${msg}). ` +
+          `Mint tx: ${mintResult.txHash}. Nothing was spent — your minted gamma is in the on-chain deposit; rerun \`heyditto gamma fund ${rawAmount}\` to spend it without minting again.`,
+        );
+      }
+      throw error;
+    }
+    const gammaSpentBefore = await safeGetGammaSpent(chain, discovery.netuid, discovery.receiver, key.address);
 
     // Step 3: submit hotkey-signed feeless spend_gamma.
     if (!asJson) io.err(`Spending ${formatUnits(plan.spendGammaUnits, GAMMA_DECIMALS)} gamma at Ditto…\n`);
+    let spendBroadcastInfo: UncertainSubmissionInfo | undefined;
+    const makeSpendPending = (info?: UncertainSubmissionInfo): PendingGammaTx => ({
+      version: 1,
+      kind: "spend_gamma",
+      network: chain.endpoint,
+      netuid: discovery.netuid,
+      hotkey: key.address,
+      publisher: discovery.receiver,
+      amountUnits: plan.spendGammaUnits.toString(),
+      txHash: info?.txHash,
+      signerAddress: info?.signerAddress ?? key.address,
+      nonce: info?.nonce !== undefined ? info.nonce.toString() : undefined,
+      startBlockNumber: info?.startBlockNumber,
+      deathBlockNumber: info?.deathBlockNumber,
+      gammaSpentBeforeUnits: gammaSpentBefore !== null ? gammaSpentBefore.toString() : undefined,
+      createdAt: new Date(nowFn()).toISOString(),
+    });
+
     try {
       spendResult = await chain.submitSpendGamma({
         hotkeyPair: hotkeyPair!,
         serviceHotkey: discovery.receiver,
         netuid: discovery.netuid,
         gammaUnits: plan.spendGammaUnits,
+        onBroadcast: async (info) => {
+          spendBroadcastInfo = info;
+          await upsertPendingGammaTx(makeSpendPending(info), nowFn);
+        },
       });
+      await clearPendingGammaTx({ network: chain.endpoint, netuid: discovery.netuid, hotkey: key.address, kind: "spend_gamma" }, nowFn);
     } catch (error) {
-      const msg = error instanceof Error ? error.message : String(error);
-      if (mintResult) {
+      // Pre-broadcast pool rejections and on-chain dispatch failures prove no spend occurred.
+      if (error instanceof ChainPoolRejectionError || error instanceof ChainDispatchError) {
+        await clearPendingGammaTx({ network: chain.endpoint, netuid: discovery.netuid, hotkey: key.address, kind: "spend_gamma" }, nowFn);
+        if (mintResult) {
+          throw new Error(
+            `spend_gamma did not land after mint_gamma succeeded (${error.message}). ` +
+            `Mint tx: ${mintResult.txHash}. Your minted gamma is still in the on-chain deposit — rerun \`heyditto gamma fund ${rawAmount}\` to spend it without minting again.`,
+          );
+        }
+        throw new Error(`spend_gamma did not land (${error.message}). Nothing was spent.`);
+      }
+
+      // Any other error after broadcast leaves the spend outcome unknown: reconcile on chain first.
+      const uncertainInfo = error instanceof ChainSubmissionUncertainError ? error.info : spendBroadcastInfo;
+      const origMsg = error instanceof Error ? error.message : String(error);
+      if (!asJson) {
+        const ref = uncertainInfo?.txHash ? ` ${truncateHash(uncertainInfo.txHash)}` : "";
+        io.err(`Spend submission interrupted; reconciling spend_gamma${ref} on chain…\n`);
+      }
+
+      const reconciled = await reconcileSubmission({
+        kind: "spend_gamma",
+        chain,
+        reconnectChain,
+        netuid: discovery.netuid,
+        hotkeyAddress: key.address,
+        publisherAddress: discovery.receiver,
+        expectedAmountUnits: plan.spendGammaUnits,
+        uncertain: uncertainInfo,
+        gammaSpentBefore,
+        originalReason: origMsg,
+        timeoutMs: reconcileTimeoutMs,
+        pollIntervalMs: reconcilePollIntervalMs,
+        now: nowFn,
+        sleep: sleepFn,
+      });
+      chain = reconciled.chain;
+
+      if (reconciled.status === "landed") {
+        await clearPendingGammaTx({ network: chain.endpoint, netuid: discovery.netuid, hotkey: key.address, kind: "spend_gamma" }, nowFn);
+        spendResult = reconciled.submission;
+        if (!asJson) {
+          const ref = spendResult.txHash ? ` ${truncateHash(spendResult.txHash)}` : "";
+          const blockRef = spendResult.blockNumber ? ` (#${spendResult.blockNumber})` : "";
+          io.err(`Reconciled spend_gamma${ref}: landed${blockRef}.\n`);
+        }
+      } else if (reconciled.status === "not_landed") {
+        await clearPendingGammaTx({ network: chain.endpoint, netuid: discovery.netuid, hotkey: key.address, kind: "spend_gamma" }, nowFn);
+        const hashRef = uncertainInfo?.txHash ? `tx ${uncertainInfo.txHash}; ` : "";
+        if (mintResult) {
+          throw new Error(
+            `spend_gamma did not land after mint_gamma succeeded (${hashRef}${reconciled.reason}). ` +
+            `Mint tx: ${mintResult.txHash}. Your minted gamma is still in the on-chain deposit — rerun \`heyditto gamma fund ${rawAmount}\` to spend it without minting again.`,
+          );
+        }
+        throw new Error(`spend_gamma did not land (${hashRef}${reconciled.reason}). Nothing was spent.`);
+      } else {
+        await upsertPendingGammaTx(makeSpendPending(uncertainInfo), nowFn);
+        const checkTarget = reconciled.txHash ?? "on-chain GammaSpent";
+        const mintNote = mintResult ? ` Mint tx: ${mintResult.txHash}.` : "";
         throw new Error(
-          `spend_gamma failed after mint_gamma succeeded (${msg}). ` +
-          `Mint tx: ${mintResult.txHash}. Your minted gamma is in the on-chain deposit — rerun \`heyditto gamma fund ${rawAmount}\` to spend it without minting again.`,
+          `spend_gamma outcome is unknown: check ${checkTarget} before retrying (${reconciled.reason}).${mintNote} ` +
+          `Do not blindly rerun — if the spend lands, check \`heyditto gamma balance\` and run \`heyditto login --hotkey ${loginHint} --no-bind\`; ` +
+          `pass --force only after confirming ${checkTarget} did not land.`,
         );
       }
-      throw error;
     }
   } finally {
     await closeChain();
@@ -1027,7 +1739,7 @@ export async function cmdGammaFund(
     mint: mintResult && plan.mint
       ? {
           skipped: false,
-          taoRao: mintResult.minted?.taoRao ?? plan.mint.taoRao,
+          taoRao: mintResult.minted && mintResult.minted.taoRao > 0n ? mintResult.minted.taoRao : plan.mint.taoRao,
           feeRao: mintResult.actualFeeRao ?? plan.mint.feeRao,
           gammaUnits: mintResult.minted?.gammaUnits ?? plan.mint.quotedGammaUnits,
           txHash: mintResult.txHash,
