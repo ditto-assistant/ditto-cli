@@ -215,9 +215,13 @@ function denyRules(profile: string, value: unknown): string[] {
  * points at ~/.ssh or a credentials file would otherwise pass a lexical check
  * and send that file's contents to the endpoint as its system prompt.
  */
+const PROMPT_INCLUDE_RE = /\{\{\s*include:\s*([^}\n]+?)\s*\}\}/g;
+const MAX_PROMPT_INCLUDE_DEPTH = 8;
+
 async function readPromptFile(profile: string, harness: string, profileDir: string, rel: string): Promise<string> {
   const field = `endpoints.${profile}.settings.${harness}_prompt.file`;
-  const r = await resolveDittoFile(path.resolve(profileDir, ".."), profileDir, rel);
+  const dittoDir = path.resolve(profileDir, "..");
+  const r = await resolveDittoFile(dittoDir, profileDir, rel);
   if ("problem" in r) {
     switch (r.problem.kind) {
       case "ditto-escapes-repo":
@@ -230,7 +234,51 @@ async function readPromptFile(profile: string, harness: string, profileDir: stri
         throw new ProfileError(`${field} is not a regular file: ${rel}`);
     }
   }
-  return readFile(r.file, "utf8");
+  const raw = await readFile(r.file, "utf8");
+  return expandPromptIncludes(profile, harness, dittoDir, path.dirname(r.file), raw, new Set([r.file]), 0);
+}
+
+async function expandPromptIncludes(
+  profile: string,
+  harness: string,
+  dittoDir: string,
+  currentDir: string,
+  content: string,
+  includeStack: Set<string>,
+  depth: number,
+): Promise<string> {
+  if (depth > MAX_PROMPT_INCLUDE_DEPTH) {
+    throw new ProfileError(`endpoints.${profile}.settings.${harness}_prompt: prompt include nesting exceeds ${MAX_PROMPT_INCLUDE_DEPTH} levels`);
+  }
+  const resolvedDitto = path.resolve(dittoDir);
+  let out = "";
+  let cursor = 0;
+  let match: RegExpExecArray | null;
+  PROMPT_INCLUDE_RE.lastIndex = 0;
+  while ((match = PROMPT_INCLUDE_RE.exec(content)) !== null) {
+    out += content.slice(cursor, match.index);
+    const rel = match[1].trim();
+    const target = path.resolve(currentDir, rel);
+    const relToDitto = path.relative(resolvedDitto, target);
+    if (!relToDitto || relToDitto.startsWith("..") || path.isAbsolute(relToDitto)) {
+      throw new ProfileError(`endpoints.${profile}.settings.${harness}_prompt: include must stay inside .ditto/: ${rel}`);
+    }
+    if (includeStack.has(target)) {
+      throw new ProfileError(`endpoints.${profile}.settings.${harness}_prompt: circular prompt include ${rel}`);
+    }
+    let snippet: string;
+    try {
+      snippet = await readFile(target, "utf8");
+    } catch (err) {
+      throw new ProfileError(`endpoints.${profile}: cannot read ${harness} prompt include ${rel}: ${(err as Error).message}`);
+    }
+    const nextStack = new Set(includeStack);
+    nextStack.add(target);
+    out += await expandPromptIncludes(profile, harness, dittoDir, path.dirname(target), snippet, nextStack, depth + 1);
+    cursor = match.index + match[0].length;
+  }
+  out += content.slice(cursor);
+  return out;
 }
 
 function summarise(field: string, v: unknown): unknown {

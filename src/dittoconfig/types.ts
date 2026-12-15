@@ -78,6 +78,7 @@ export interface EndpointDecl {
   name: string;
   slug?: string;
   description?: string;
+  extends?: string;
   model?: string;
   fallbacks?: string[];
   settings?: Record<string, unknown>;

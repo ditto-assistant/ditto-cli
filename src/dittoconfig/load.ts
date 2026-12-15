@@ -112,7 +112,7 @@ const KNOWN_KEYS: Record<string, Set<string>> = {
   ]),
 };
 
-const ENDPOINT_KEYS = new Set(["managed", "name", "slug", "description", "model", "fallbacks", "settings"]);
+const ENDPOINT_KEYS = new Set(["managed", "name", "slug", "description", "extends", "model", "fallbacks", "settings"]);
 
 /** Loads `.ditto/` for a repository with the same layering and validation as the backend. */
 export async function loadDittoConfig(repoDir: string, opts: LoadOptions = {}): Promise<EffectiveConfig> {
@@ -397,7 +397,51 @@ async function loadEndpoints(repoDir: string, sources: Record<string, Source>): 
     out[ep.name] = ep;
     sources[`endpoints.${ep.name}`] = { layer: "repo", path: file };
   }
+  resolveEndpointInheritance(out, sources);
   return out;
+}
+
+function resolveEndpointInheritance(endpoints: Record<string, EndpointDecl>, sources: Record<string, Source>): void {
+  const visiting = new Set<string>();
+  const resolved = new Set<string>();
+
+  const resolve = (name: string): void => {
+    if (resolved.has(name)) return;
+    const ep = endpoints[name];
+    const file = sources[`endpoints.${name}`]?.path;
+    if (ep.extends === undefined) {
+      resolved.add(name);
+      return;
+    }
+    if (typeof ep.extends !== "string" || !ep.extends.trim()) {
+      throw new DittoConfigError("must be a non-empty endpoint profile name", file, "extends");
+    }
+    const parentName = ep.extends.trim();
+    if (!Object.hasOwn(endpoints, parentName)) {
+      throw new DittoConfigError(`unknown base endpoint profile ${JSON.stringify(parentName)}`, file, "extends");
+    }
+    if (parentName === name || visiting.has(parentName)) {
+      throw new DittoConfigError(`circular endpoint extends reference involving ${JSON.stringify(parentName)}`, file, "extends");
+    }
+    visiting.add(name);
+    resolve(parentName);
+    visiting.delete(name);
+
+    const parent = endpoints[parentName];
+    const mergedSettings: Table = {};
+    if (isTable(ep.settings)) deepMerge(mergedSettings, structuredClone(ep.settings));
+    if (isTable(parent.settings)) deepMerge(mergedSettings, structuredClone(parent.settings));
+    if (Object.keys(mergedSettings).length > 0) ep.settings = mergedSettings;
+    if (parent.model !== undefined) ep.model = parent.model;
+    if (ep.fallbacks === undefined && parent.fallbacks !== undefined) ep.fallbacks = [...parent.fallbacks];
+    if (ep.description === undefined && parent.description !== undefined) ep.description = parent.description;
+    delete ep.extends;
+    resolved.add(name);
+  };
+
+  for (const name of Object.keys(endpoints)) {
+    resolve(name);
+  }
 }
 
 async function exists(p: string): Promise<boolean> {
