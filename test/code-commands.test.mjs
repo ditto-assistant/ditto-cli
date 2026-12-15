@@ -8,6 +8,8 @@ import { Command, Option } from "commander";
 import {
   buildFollowUpArgs,
   buildRunArgs,
+  buildSpawnArgs,
+  printCodingTaskResults,
   printJobProposal,
   registerCodeCommands,
 } from "../dist/code-commands.js";
@@ -147,6 +149,48 @@ test("heyditto code subcommands invoke the matching Ditto Code MCP tools", async
   assert.equal(calls[1].args.deploy, true);
   assert.deepEqual(calls[2].args, { job_id: "job-1" });
   assert.equal(calls[10].args.refresh, true);
+});
+
+test("heyditto code machines, spawn and tasks call the coding task MCP tools", async () => {
+  const calls = [];
+  const program = makeProgram(calls);
+  await program.parseAsync(["node", "heyditto", "code", "machines", "--json"]);
+  await program.parseAsync([
+    "node", "heyditto", "code", "spawn", "Fix", "the", "test",
+    "--on", "mac-mini,cloud", "--on", "studio", "--harness", "codex", "--worktree", "--repo", "https://github.com/o/r",
+  ]);
+  await program.parseAsync(["node", "heyditto", "code", "spawn", "Go", "--on", "mac-mini", "--worktree", "fix/x", "--endpoint", "local-subscriptions", "--inference", "native"]);
+  await program.parseAsync(["node", "heyditto", "code", "tasks", "--online"]);
+  assert.deepEqual(calls.map((c) => c.name), ["list_coding_machines", "start_coding_task", "start_coding_task", "list_coding_tasks"]);
+  assert.equal(calls[0].output, "json");
+  assert.deepEqual(calls[1].args, {
+    targets: ["mac-mini", "cloud", "studio"],
+    prompt: "Fix the test",
+    harness: "codex",
+    worktree: "true",
+    repo_url: "https://github.com/o/r",
+  });
+  assert.equal(calls[2].args.worktree, "fix/x");
+  assert.equal(calls[2].args.endpoint, "local-subscriptions");
+  assert.equal(calls[2].args.inference, "native");
+  assert.deepEqual(calls[3].args, { online_only: true });
+  assert.throws(() => buildSpawnArgs("x", {}), /--on is required/);
+});
+
+test("printCodingTaskResults exits non-zero when a target failed", () => {
+  const writes = [];
+  const orig = process.stdout.write;
+  process.stdout.write = (chunk) => { writes.push(String(chunk)); return true; };
+  try {
+    const ok = printCodingTaskResults({ results: [{ target: "mac-mini", status: "started", threadId: "t1", harness: "codex", project: "p" }, { target: "cloud", status: "awaiting_approval" }] });
+    const bad = printCodingTaskResults({ results: [{ target: "old", status: "failed", error: "This computer is offline." }] });
+    assert.equal(ok, 0);
+    assert.equal(bad, 1);
+  } finally {
+    process.stdout.write = orig;
+  }
+  assert.match(writes.join(""), /started  mac-mini  codex in p  thread t1/);
+  assert.match(writes.join(""), /failed   old  This computer is offline\./);
 });
 
 test("printJobProposal renders generic approval requirement and reason without approvalUrl", () => {
