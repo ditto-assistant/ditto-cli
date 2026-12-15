@@ -234,16 +234,18 @@ export async function spaceGraphID(call: McpCall, alias: string): Promise<string
 }
 
 /** Finds a file's agent and current revision by paging list_space_files. */
-async function findFile(call: McpCall, space: string, id: string): Promise<FileInfo> {
+const FIND_FILE_PAGES = 50;
+
+async function findFile(call: McpCall, space: string, id: string, agent?: string): Promise<FileInfo> {
   let cursor: string | undefined;
-  for (let page = 0; page < 50; page++) {
+  for (let page = 0; page < FIND_FILE_PAGES; page++) {
     const listed = await request<Page>(call, "list_space_files", { space, limit: 100, cursor });
-    const hit = (listed.items ?? []).find(f => f.id === id);
+    const hit = (listed.items ?? []).find(f => f.id === id && (agent === undefined || f.agent_id === agent));
     if (hit) return hit;
-    if (!listed.next_cursor) break;
+    if (!listed.next_cursor) throw new Error(`file ${id} not found in ${space}${agent === undefined ? "" : ` for agent ${agent}`}`);
     cursor = listed.next_cursor;
   }
-  throw new Error(`file ${id} not found in ${space}`);
+  throw new Error(`file ${id} not found in the first ${FIND_FILE_PAGES * 100} files of ${space}; pass --agent and --base-revision to skip the lookup`);
 }
 
 /** Moves one Space file to the trash (restorable from the Space). */
@@ -255,7 +257,7 @@ export async function trashFile(withMcp: WithMcp, id: string, options: { space: 
     if (options.agent !== undefined && options.baseRevision !== undefined) {
       return { kgID, agent: required(options.agent, "--agent"), revision: numberArg(options.baseRevision, "--base-revision") };
     }
-    const file = await findFile(call, space, fileID);
+    const file = await findFile(call, space, fileID, options.agent === undefined ? undefined : required(options.agent, "--agent"));
     return { kgID, agent: file.agent_id, revision: options.baseRevision !== undefined ? numberArg(options.baseRevision, "--base-revision") : file.revision };
   });
   try {

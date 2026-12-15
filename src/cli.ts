@@ -481,6 +481,9 @@ async function cmdLogin(keyArg: string | undefined, options: LoginOptions): Prom
 
   const hotkeyFlags = options.hotkey !== undefined || options.hotkeyFile !== undefined || options.hotkeyEnv === true;
   const hotkeyOnly = options.bind !== undefined || options.coldkey !== undefined || options.coldkeyWallet !== undefined || options.coldkeySignature !== undefined || options.bindChallenge !== undefined || options.coldkeyCrypto !== undefined || options.acceptTerms || options.walletPath !== undefined || options.services !== undefined || options.receiver !== undefined || options.crypto !== undefined || options.allowUntrustedOrigin === true;
+  if (options.permission?.length && (options.approve !== undefined || hotkeyFlags)) {
+    throw new Error("--permission goes with a browser sign-in ('heyditto login --permission files:trash'); drop --approve and the hotkey options");
+  }
   if (options.approve !== undefined) {
     if (keyArg || hotkeyFlags || hotkeyOnly || options.paste || options.stdin || options.keys) {
       throw new Error("--approve approves a browser code with the login you already have; drop the other login options");

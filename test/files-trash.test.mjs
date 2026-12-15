@@ -14,6 +14,7 @@ test("files trash resolves the Space and file, then posts to the permission-gate
   t.after(() => rm(dir, { recursive: true, force: true }));
   const rest = [];
   let allowed = true;
+  let endless = false;
   const server = createServer(async (req, res) => {
     res.setHeader("content-type", "application/json");
     let body = "";
@@ -32,6 +33,7 @@ test("files trash resolves the Space and file, then posts to the permission-gate
     const reply = data => send({ content: [{ type: "text", text: JSON.stringify(data) }] });
     const { name } = msg.params;
     if (name === "list_spaces") return reply({ spaces: [{ alias: "acme/course", kgId: "app_course_owner" }, { alias: "main" }] });
+    if (name === "list_space_files" && endless) return reply({ items: [{ id: "other", agent_id: "main", path: "b", title: "B", revision: 1, size_bytes: 1 }], next_cursor: "more" });
     if (name === "list_space_files") return reply({ items: [{ id: "f1", agent_id: "main", path: "a.mp3", title: "A", revision: 3, size_bytes: 1 }] });
     return reply({});
   });
@@ -62,7 +64,23 @@ test("files trash resolves the Space and file, then posts to the permission-gate
   const before = rest.length;
   assert.equal((await run(["files", "trash", "f1", "--space", "main"])).code, 1, "main is not a Space");
   assert.equal((await run(["files", "trash", "f1", "--space", "nope"])).code, 1, "unknown Space");
+  // --agent narrows the lookup instead of being ignored.
+  const wrongAgent = await run(["files", "trash", "f1", "--space", "acme/course", "--agent", "coach"]);
+  assert.equal(wrongAgent.code, 1);
+  assert.match(wrongAgent.err, /for agent coach/);
+  // A lookup that runs out of pages says so and how to skip it.
+  endless = true;
+  const capped = await run(["files", "trash", "f1", "--space", "acme/course"]);
+  assert.equal(capped.code, 1);
+  assert.match(capped.err, /first 5000 files.*--agent and --base-revision/);
   assert.equal(rest.length, before);
+
+  // --permission is refused where no browser consent screen is shown.
+  for (const args of [["login", "--approve", "AAAA-BBBB", "--permission", "files:trash"], ["login", "--hotkey-env", "--permission", "files:trash"]]) {
+    const r = await run(args);
+    assert.equal(r.code, 1, args.join(" "));
+    assert.match(r.err, /--permission goes with a browser sign-in/);
+  }
 });
 
 test("login --permission is validated and sent on the device-code request", async t => {
