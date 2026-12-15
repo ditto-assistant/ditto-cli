@@ -3,7 +3,7 @@
 // the well-known dev mnemonic): nothing here is or can hold real funds.
 import assert from "node:assert/strict";
 import http from "node:http";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { mkdtempSync, writeFileSync, mkdirSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -394,6 +394,39 @@ test("gamma info prints the hotkey, publisher, URLs and btcli funding steps with
     assert.equal(out.includes(u8aToHex(mnemonicToMiniSecret(DEV_PHRASE)).slice(2, 20)), false);
   }
   assertNoCredentials(m.requests);
+});
+
+test("gamma info shell-quotes wallet and hotkey names only when needed", async (t) => {
+  const m = await mockRouter(t);
+  const home = tmpdir();
+  const wallets = path.join(home, "wallets");
+  await cryptoWaitReady();
+  const addr = new Keyring({ type: "sr25519" }).addFromUri(DEV_PHRASE).address;
+
+  // Plain names stay unquoted.
+  writeWallet(wallets, "demo", "ditto", { secretPhrase: DEV_PHRASE, ss58Address: addr });
+  const plain = await run(["gamma", "info", "--wallet-path", wallets, "--wallet", "demo", "--hotkey", "ditto", "--services", m.services]);
+  assert.equal(plain.status, 0, plain.stderr);
+  assert.match(plain.stdout, /^  heyditto gamma fund 2 --wallet demo --hotkey ditto$/m);
+
+  // Names with whitespace, single quotes, and shell metacharacters are single-quoted and round-trip through /bin/sh.
+  const trickyWallet = "my wallet's $HOME; echo pwn";
+  const trickyHotkey = "ditto's $(uname) `id` key";
+  writeWallet(wallets, trickyWallet, trickyHotkey, { secretPhrase: DEV_PHRASE, ss58Address: addr });
+  const quoted = await run(["gamma", "info", "--wallet-path", wallets, "--wallet", trickyWallet, "--hotkey", trickyHotkey, "--services", m.services]);
+  assert.equal(quoted.status, 0, quoted.stderr);
+  const fundLine = quoted.stdout.split("\n").map((l) => l.trim()).find((l) => l.startsWith("heyditto gamma fund "));
+  assert.ok(fundLine, `expected suggested fund command in:\n${quoted.stdout}`);
+  assert.equal(
+    fundLine,
+    "heyditto gamma fund 2 --wallet 'my wallet'\\''s $HOME; echo pwn' --hotkey 'ditto'\\''s $(uname) `id` key'",
+  );
+  if (process.platform !== "win32") {
+    const parsed = spawnSync("/bin/sh", ["-c", `heyditto() { printf '%s\\0' "$@"; }; ${fundLine}`], { encoding: "utf8" });
+    assert.equal(parsed.status, 0, parsed.stderr);
+    const argv = parsed.stdout.split("\0").slice(0, -1);
+    assert.deepEqual(argv, ["gamma", "fund", "2", "--wallet", trickyWallet, "--hotkey", trickyHotkey]);
+  }
 });
 
 test("gamma --help works without any key or network", async () => {

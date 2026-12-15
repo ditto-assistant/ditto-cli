@@ -1160,7 +1160,9 @@ function loginOptionsFromFund(o: GammaFundOptions, key: LoadedHotkey, env: NodeJ
  * - stdout is never polluted (keeps `--output json` pure JSON and text output camera-friendly);
  * - full SS58s are redacted in text mode;
  * - important notes (such as hotkey accounts being off, DITTO_API_KEY override,
- *   terms notice/acceptance, bind confirmation) are preserved cleanly.
+ *   terms notice/acceptance, bind confirmation) are preserved cleanly;
+ * - any login failure (structured exit error or plain error) is returned in the
+ *   result rather than thrown, so the caller always prints the completed funding summary.
  */
 async function saveLoginStep(
   loginOpts: HotkeyLoginOptions | null,
@@ -1184,6 +1186,7 @@ async function saveLoginStep(
   const notes: string[] = [];
   let hotkeyAccountsEnabled = true;
   let bound = false;
+  let saved = false;
 
   const loginIO: PromptIO = {
     isTTY: io.isTTY,
@@ -1198,7 +1201,10 @@ async function saveLoginStep(
       if (/does not offer hotkey accounts yet/i.test(trimmed)) hotkeyAccountsEnabled = false;
       if (/^Bound to coldkey /i.test(trimmed)) bound = true;
       // Skip redundant lines already covered by the camera-friendly summary.
-      if (/^Logged in with hotkey /i.test(trimmed)) return;
+      if (/^Logged in with hotkey /i.test(trimmed)) {
+        saved = true;
+        return;
+      }
       if (/^Try: heyditto chat/i.test(trimmed)) return;
       notes.push(trimmed);
       if (!asJson) io.err(`${redactSS58InText(text)}`);
@@ -1210,18 +1216,108 @@ async function saveLoginStep(
     return { saved: true, bound, hotkeyAccountsEnabled, notes };
   } catch (error) {
     const exitCode = (error as { exitCode?: unknown } | null)?.exitCode;
+    const rawMessage = error instanceof Error ? error.message : String(error);
     if (typeof exitCode === "number" && Number.isInteger(exitCode) && exitCode > 0) {
-      const message = error instanceof Error ? error.message : String(error);
       return {
         saved: true,
         bound,
         hotkeyAccountsEnabled,
         notes,
-        exitError: { message: asJson ? message : redactSS58InText(message), exitCode },
+        exitError: { message: asJson ? rawMessage : redactSS58InText(rawMessage), exitCode },
       };
     }
+    const sanitized = terminalSafe(rawMessage, 500).replace(/\s+/g, " ").trim() || "unexpected login error";
+    const action = saved ? "completing the hotkey login" : "saving the hotkey login";
+    const note = `funding succeeded, but ${action} failed (${asJson ? sanitized : redactSS58InText(sanitized)}).`;
+    notes.push(note);
+    return {
+      saved,
+      bound,
+      hotkeyAccountsEnabled: saved ? hotkeyAccountsEnabled : false,
+      notes,
+      exitError: { message: note, exitCode: 1 },
+    };
+  }
+}
+
+interface SubmissionErrorContext {
+  kind: "mint_gamma" | "spend_gamma";
+  error: unknown;
+  broadcastInfo?: UncertainSubmissionInfo;
+  submitEntered?: boolean;
+  network: string;
+  netuid: number;
+  hotkeyAddress: string;
+  mintResult?: ExtrinsicSubmission;
+  rawAmount: string;
+  now: () => number;
+}
+
+/**
+ * Classifies an error caught around `submitMintGamma` or `submitSpendGamma`.
+ *
+ * When the error proves nothing was broadcast or nothing landed on chain
+ * (unlock error before submit, explicit pool rejection, on-chain dispatch
+ * revert, or an ordinary error thrown before `onBroadcast` with no broadcast
+ * record), clears any matching pending entry and throws a definite failure
+ * error stating nothing was minted/spent.
+ *
+ * Otherwise returns the `UncertainSubmissionInfo` so the caller reconciles on chain.
+ */
+async function resolveSubmissionErrorOrUncertain(ctx: SubmissionErrorContext): Promise<UncertainSubmissionInfo> {
+  const {
+    kind,
+    error,
+    broadcastInfo,
+    submitEntered = true,
+    network,
+    netuid,
+    hotkeyAddress,
+    mintResult,
+    rawAmount,
+    now,
+  } = ctx;
+
+  const isPreSubmitUnlock = !submitEntered || error instanceof WrongColdkeyPasswordError;
+  const isKnownNonLanded = error instanceof ChainPoolRejectionError || error instanceof ChainDispatchError;
+  const isUncertain = error instanceof ChainSubmissionUncertainError;
+  const isPreBroadcastFailure = !isUncertain && broadcastInfo === undefined;
+
+  if (!isPreSubmitUnlock && !isKnownNonLanded && !isPreBroadcastFailure) {
+    return isUncertain ? error.info : broadcastInfo!;
+  }
+
+  await clearPendingGammaTx({ network, netuid, hotkey: hotkeyAddress, kind }, now);
+
+  if (isPreSubmitUnlock) {
     throw error;
   }
+
+  const msg = error instanceof Error ? error.message : String(error);
+  if (kind === "mint_gamma") {
+    if (isKnownNonLanded) {
+      throw new Error(`mint_gamma did not land (${msg}). Nothing was minted or spent.`);
+    }
+    throw new Error(`mint_gamma was not submitted (${msg}). Nothing was minted or spent.`);
+  }
+
+  if (isKnownNonLanded) {
+    if (mintResult) {
+      throw new Error(
+        `spend_gamma did not land after mint_gamma succeeded (${msg}). ` +
+        `Mint tx: ${mintResult.txHash}. Your minted gamma is still in the on-chain deposit — rerun \`heyditto gamma fund ${rawAmount}\` to spend it without minting again.`,
+      );
+    }
+    throw new Error(`spend_gamma did not land (${msg}). Nothing was spent.`);
+  }
+
+  if (mintResult) {
+    throw new Error(
+      `spend_gamma was not submitted after mint_gamma succeeded (${msg}). ` +
+      `Mint tx: ${mintResult.txHash}. Nothing was spent — your minted gamma is still in the on-chain deposit; rerun \`heyditto gamma fund ${rawAmount}\` to spend it without minting again.`,
+    );
+  }
+  throw new Error(`spend_gamma was not submitted (${msg}). Nothing was spent.`);
 }
 
 /** Runs `heyditto gamma fund <amount-gamma>`. */
@@ -1521,25 +1617,20 @@ export async function cmdGammaFund(
         });
         await clearPendingGammaTx({ network: chain.endpoint, netuid: discovery.netuid, hotkey: key.address, kind: "mint_gamma" }, nowFn);
       } catch (error) {
-        // Coldkey unlock errors (before submitMintGamma was entered), explicit
-        // pool rejections, and on-chain dispatch failures prove nothing was minted.
-        if (
-          !mintSubmitEntered ||
-          error instanceof WrongColdkeyPasswordError ||
-          error instanceof ChainPoolRejectionError ||
-          error instanceof ChainDispatchError
-        ) {
-          await clearPendingGammaTx({ network: chain.endpoint, netuid: discovery.netuid, hotkey: key.address, kind: "mint_gamma" }, nowFn);
-          if (error instanceof ChainPoolRejectionError || error instanceof ChainDispatchError) {
-            throw new Error(`mint_gamma did not land (${error.message}). Nothing was minted or spent.`);
-          }
-          throw error;
-        }
-
-        const uncertainInfo = error instanceof ChainSubmissionUncertainError ? error.info : mintBroadcastInfo;
+        const uncertainInfo = await resolveSubmissionErrorOrUncertain({
+          kind: "mint_gamma",
+          error,
+          broadcastInfo: mintBroadcastInfo,
+          submitEntered: mintSubmitEntered,
+          network: chain.endpoint,
+          netuid: discovery.netuid,
+          hotkeyAddress: key.address,
+          rawAmount,
+          now: nowFn,
+        });
         const origMsg = error instanceof Error ? error.message : String(error);
         if (!asJson) {
-          const ref = uncertainInfo?.txHash ? ` ${truncateHash(uncertainInfo.txHash)}` : "";
+          const ref = uncertainInfo.txHash ? ` ${truncateHash(uncertainInfo.txHash)}` : "";
           io.err(`Mint submission interrupted; reconciling mint_gamma${ref} on chain…\n`);
         }
 
@@ -1633,23 +1724,20 @@ export async function cmdGammaFund(
       });
       await clearPendingGammaTx({ network: chain.endpoint, netuid: discovery.netuid, hotkey: key.address, kind: "spend_gamma" }, nowFn);
     } catch (error) {
-      // Pre-broadcast pool rejections and on-chain dispatch failures prove no spend occurred.
-      if (error instanceof ChainPoolRejectionError || error instanceof ChainDispatchError) {
-        await clearPendingGammaTx({ network: chain.endpoint, netuid: discovery.netuid, hotkey: key.address, kind: "spend_gamma" }, nowFn);
-        if (mintResult) {
-          throw new Error(
-            `spend_gamma did not land after mint_gamma succeeded (${error.message}). ` +
-            `Mint tx: ${mintResult.txHash}. Your minted gamma is still in the on-chain deposit — rerun \`heyditto gamma fund ${rawAmount}\` to spend it without minting again.`,
-          );
-        }
-        throw new Error(`spend_gamma did not land (${error.message}). Nothing was spent.`);
-      }
-
-      // Any other error after broadcast leaves the spend outcome unknown: reconcile on chain first.
-      const uncertainInfo = error instanceof ChainSubmissionUncertainError ? error.info : spendBroadcastInfo;
+      const uncertainInfo = await resolveSubmissionErrorOrUncertain({
+        kind: "spend_gamma",
+        error,
+        broadcastInfo: spendBroadcastInfo,
+        network: chain.endpoint,
+        netuid: discovery.netuid,
+        hotkeyAddress: key.address,
+        mintResult,
+        rawAmount,
+        now: nowFn,
+      });
       const origMsg = error instanceof Error ? error.message : String(error);
       if (!asJson) {
-        const ref = uncertainInfo?.txHash ? ` ${truncateHash(uncertainInfo.txHash)}` : "";
+        const ref = uncertainInfo.txHash ? ` ${truncateHash(uncertainInfo.txHash)}` : "";
         io.err(`Spend submission interrupted; reconciling spend_gamma${ref} on chain…\n`);
       }
 

@@ -7,6 +7,7 @@
  */
 import { randomUUID } from "node:crypto";
 import { Command, Option } from "commander";
+import { shellQuoteIfNeeded } from "../terminal-text.js";
 import type { LoadedHotkey, HotkeyOptions } from "./hotkey.js";
 import type { Discovery, SignedClient, StreamLimits } from "./client.js";
 import type { GammaFundOptions } from "./fund.js";
@@ -185,7 +186,9 @@ Exit status: 0 ok, 2 logged in but terms not accepted, 3 bind needs signature, 1
         return;
       }
       const name = hotkeyName(key);
-      const fundCmd = `heyditto gamma fund 2${d.netuid === 118 ? "" : ` --netuid ${d.netuid}`} --wallet ${key?.btcliName?.wallet ?? "<wallet>"} --hotkey ${name}`;
+      const fundWallet = key?.btcliName?.wallet !== undefined ? shellQuoteIfNeeded(key.btcliName.wallet) : "<wallet>";
+      const fundHotkey = key?.btcliName?.hotkey !== undefined ? shellQuoteIfNeeded(key.btcliName.hotkey) : name;
+      const fundCmd = `heyditto gamma fund 2${d.netuid === 118 ? "" : ` --netuid ${d.netuid}`} --wallet ${fundWallet} --hotkey ${fundHotkey}`;
       const lines = [
         key ? `Hotkey:            ${key.address} (${key.scheme}, from ${key.source})` : `Hotkey:            not loaded (${keyError})`,
         `Publisher hotkey:  ${d.receiver} (netuid ${d.netuid}; requests are signed for it)`,
@@ -200,8 +203,8 @@ Exit status: 0 ok, 2 logged in but terms not accepted, 3 bind needs signature, 1
         ...(key?.btcliName ? [] : [`  btcli wallet new-hotkey --hotkey ${name}`]),
         `  ${fundCmd}`,
         "Or manually with btcli:",
-        fundingHelp(d, name),
-        `  btcli gamma show --netuid ${d.netuid} --hotkey ${name}`,
+        fundingHelp(d, fundHotkey),
+        `  btcli gamma show --netuid ${d.netuid} --hotkey ${fundHotkey}`,
         "",
         "Then: heyditto claude, heyditto chat \"…\", or heyditto gamma balance.",
         key ? `Ditto Desktop uses the same btcli hotkey file; it should show ${key.address}.` : "Ditto Desktop uses the same btcli hotkey file, so both share one account.",

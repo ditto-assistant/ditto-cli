@@ -22,6 +22,7 @@ import {
   TESTNET_ENDPOINT,
   findExtrinsicOutcomeOnApi,
   formatUnits,
+  getHotkeyOwnerOnApi,
   isExplicitPoolRejectionError,
   parseDecimalUnits,
   resolveNetworkEndpoint,
@@ -1663,6 +1664,273 @@ test("findExtrinsicOutcomeOnApi detects landed, reverted, expired, superseded-no
   });
   assert.equal(gap.status, "pending");
   assert.equal(gap.completeRange, false);
+});
+
+test("cmdGammaFund prints summary and exits 1 when saving the hotkey login throws a plain error", async (t) => {
+  await cryptoWaitReady();
+  const root = tmpdir();
+  withTempConfigDir(t, root);
+  const wallets = makeWallet(root);
+
+  // 1. Text mode: funding + credit succeed, hotkeyLogin throws a plain Error with ESC + full SS58.
+  {
+    const server = await mockDittoServer(t, {
+      routes: false,
+      balanceSequence: [
+        { credited_usd: "0.00", used_usd: "0.00", remaining_usd: "0.00" },
+        { credited_usd: "2.00", used_usd: "0.00", remaining_usd: "2.00" },
+      ],
+    });
+    const m = mockChain();
+    const cap = captureIO({ isTTY: false });
+    const prevExit = process.exitCode;
+    try {
+      process.exitCode = undefined;
+      await cmdGammaFund("2", {
+        wallet: "demo", hotkey: "ditto", walletPath: wallets, services: server.services,
+        allowUntrustedOrigin: true, yes: true,
+      }, cap.io, {}, {
+        connectChain: async () => m.chain,
+        pollIntervalMs: 1,
+        hotkeyLogin: async () => {
+          throw new Error(`EACCES: cannot write auth.json for ${BOB_SR}\x1b[31m\nsecond line`);
+        },
+      });
+      assert.equal(process.exitCode, 1);
+      assert.match(cap.stdout, new RegExp(truncateHash(MINT_TX)));
+      assert.match(cap.stdout, new RegExp(truncateHash(SPEND_TX)));
+      assert.match(cap.stdout, /Balance: \$2\.00/);
+      assert.match(cap.stderr, /funding succeeded, but saving the hotkey login failed/);
+      assert.match(cap.stderr, /EACCES: cannot write auth\.json/);
+      assert.equal(cap.stderr.includes("\x1b"), false, "control characters must be sanitized");
+      assertNoFullSS58(cap.stdout);
+      assertNoFullSS58(cap.stderr);
+    } finally {
+      process.exitCode = prevExit;
+    }
+  }
+
+  // 2. JSON mode: full tx hashes and balance are emitted in JSON, login.saved is false with sanitized note, exitCode = 1.
+  {
+    const server = await mockDittoServer(t, {
+      routes: false,
+      balanceSequence: [
+        { credited_usd: "0.00", used_usd: "0.00", remaining_usd: "0.00" },
+        { credited_usd: "2.00", used_usd: "0.00", remaining_usd: "2.00" },
+      ],
+    });
+    const m = mockChain();
+    const cap = captureIO({ isTTY: false });
+    const prevExit = process.exitCode;
+    try {
+      process.exitCode = undefined;
+      await cmdGammaFund("2", {
+        wallet: "demo", hotkey: "ditto", walletPath: wallets, services: server.services,
+        allowUntrustedOrigin: true, yes: true, output: "json",
+      }, cap.io, {}, {
+        connectChain: async () => m.chain,
+        pollIntervalMs: 1,
+        hotkeyLogin: async () => {
+          throw new Error("discovery failed\x1b[31m");
+        },
+      });
+      assert.equal(process.exitCode, 1);
+      assert.equal(cap.stderr, "");
+      const parsed = JSON.parse(cap.stdout);
+      assert.equal(parsed.mint.skipped, false);
+      assert.equal(parsed.mint.txHash, MINT_TX);
+      assert.equal(parsed.spend.txHash, SPEND_TX);
+      assert.equal(parsed.balance.remaining_usd, "2.00");
+      assert.equal(parsed.login.saved, false);
+      assert.equal(parsed.login.notes.length, 1);
+      assert.match(parsed.login.notes[0], /funding succeeded, but saving the hotkey login failed \(discovery failed/);
+      assert.equal(parsed.login.notes[0].includes("\x1b"), false);
+    } finally {
+      process.exitCode = prevExit;
+    }
+  }
+});
+
+test("cmdGammaFund treats ordinary errors before onBroadcast as pre-broadcast failures for both mint and spend", async (t) => {
+  await cryptoWaitReady();
+
+  // Case A: mint_gamma throws an ordinary error before onBroadcast -> no pending tx recorded, rerun is not blocked.
+  {
+    const root = tmpdir();
+    withTempConfigDir(t, root);
+    const wallets = makeWallet(root);
+    const server = await mockDittoServer(t, {
+      routes: false,
+      balanceSequence: [
+        { credited_usd: "0.00", used_usd: "0.00", remaining_usd: "0.00" },
+        { credited_usd: "2.00", used_usd: "0.00", remaining_usd: "2.00" },
+      ],
+    });
+    const mFail = mockChain({
+      mintError: new Error("could not construct mint_gamma extrinsic"),
+    });
+    await assert.rejects(cmdGammaFund("2", {
+      wallet: "demo", hotkey: "ditto", walletPath: wallets, services: server.services,
+      allowUntrustedOrigin: true, yes: true,
+    }, captureIO().io, {}, { connectChain: async () => mFail.chain }), (e) => {
+      assert.match(e.message, /mint_gamma was not submitted/);
+      assert.match(e.message, /Nothing was minted or spent/);
+      assert.equal(/outcome is unknown/.test(e.message), false);
+      return true;
+    });
+    assert.equal(mFail.calls.findExtrinsicOutcome.length, 0);
+    assert.equal(mFail.calls.submitSpendGamma.length, 0);
+    assert.equal((await readPendingGammaTxs()).length, 0);
+
+    // Retry immediately without --force succeeds.
+    const mRetry = mockChain();
+    await cmdGammaFund("2", {
+      wallet: "demo", hotkey: "ditto", walletPath: wallets, services: server.services,
+      allowUntrustedOrigin: true, yes: true,
+    }, captureIO().io, {}, { connectChain: async () => mRetry.chain, pollIntervalMs: 1 });
+    assert.equal(mRetry.calls.submitMintGamma.length, 1);
+    assert.equal(mRetry.calls.submitSpendGamma.length, 1);
+  }
+
+  // Case B: spend_gamma throws an ordinary error before onBroadcast after mint_gamma succeeded -> no pending tx, rerun allowed.
+  {
+    const root = tmpdir();
+    withTempConfigDir(t, root);
+    const wallets = makeWallet(root);
+    const server = await mockDittoServer(t, {
+      routes: false,
+      balanceSequence: [
+        { credited_usd: "0.00", used_usd: "0.00", remaining_usd: "0.00" },
+        { credited_usd: "0.00", used_usd: "0.00", remaining_usd: "0.00" },
+        { credited_usd: "2.00", used_usd: "0.00", remaining_usd: "2.00" },
+      ],
+    });
+    const mFail = mockChain({
+      spendError: new Error("could not construct spend_gamma extrinsic"),
+    });
+    await assert.rejects(cmdGammaFund("2", {
+      wallet: "demo", hotkey: "ditto", walletPath: wallets, services: server.services,
+      allowUntrustedOrigin: true, yes: true,
+    }, captureIO().io, {}, { connectChain: async () => mFail.chain }), (e) => {
+      assert.match(e.message, /spend_gamma was not submitted after mint_gamma succeeded/);
+      assert.ok(e.message.includes(MINT_TX));
+      assert.match(e.message, /Nothing was spent/);
+      assert.match(e.message, /rerun `heyditto gamma fund 2`/);
+      assert.equal(/outcome is unknown/.test(e.message), false);
+      return true;
+    });
+    assert.equal(mFail.calls.findExtrinsicOutcome.length, 0);
+    assert.equal((await readPendingGammaTxs()).length, 0);
+
+    // Retry immediately without --force (now with deposit already present) succeeds cleanly.
+    const mRetry = mockChain({
+      deposit: { netuid: 118, hotkey: BOB_SR, coldkey: CHARLIE_SR, balanceUnits: 2n * GAMMA_UNIT, dailySpendCapUnits: null, spendableUnits: 2n * GAMMA_UNIT },
+    });
+    await cmdGammaFund("2", {
+      wallet: "demo", hotkey: "ditto", walletPath: wallets, services: server.services,
+      allowUntrustedOrigin: true, yes: true,
+    }, captureIO().io, {}, { connectChain: async () => mRetry.chain, pollIntervalMs: 1 });
+    assert.equal(mRetry.calls.submitMintGamma.length, 0);
+    assert.equal(mRetry.calls.submitSpendGamma.length, 1);
+  }
+
+  // Case C: spend_gamma throws an ordinary error before onBroadcast when mint was skipped -> no pending tx.
+  {
+    const root = tmpdir();
+    withTempConfigDir(t, root);
+    const wallets = makeWallet(root);
+    const server = await mockDittoServer(t, {
+      balanceSequence: [{ credited_usd: "0.00", used_usd: "0.00", remaining_usd: "0.00" }],
+    });
+    const mFail = mockChain({
+      deposit: { netuid: 118, hotkey: BOB_SR, coldkey: CHARLIE_SR, balanceUnits: 5n * GAMMA_UNIT, dailySpendCapUnits: null, spendableUnits: 5n * GAMMA_UNIT },
+      spendError: new Error("invalid spend_gamma call argument"),
+    });
+    await assert.rejects(cmdGammaFund("2", {
+      wallet: "demo", hotkey: "ditto", walletPath: wallets, services: server.services,
+      allowUntrustedOrigin: true, yes: true,
+    }, captureIO().io, {}, { connectChain: async () => mFail.chain }), (e) => {
+      assert.match(e.message, /spend_gamma was not submitted/);
+      assert.match(e.message, /Nothing was spent/);
+      return true;
+    });
+    assert.equal(mFail.calls.findExtrinsicOutcome.length, 0);
+    assert.equal((await readPendingGammaTxs()).length, 0);
+  }
+
+  // Case D: ordinary error thrown AFTER onBroadcast still triggers reconciliation (does not assume unsubmitted).
+  {
+    const root = tmpdir();
+    withTempConfigDir(t, root);
+    const wallets = makeWallet(root);
+    const server = await mockDittoServer(t, {
+      routes: false,
+      balanceSequence: [
+        { credited_usd: "0.00", used_usd: "0.00", remaining_usd: "0.00" },
+        { credited_usd: "2.00", used_usd: "0.00", remaining_usd: "2.00" },
+      ],
+    });
+    const mAfterBroadcast = mockChain({
+      deposit: { netuid: 118, hotkey: BOB_SR, coldkey: CHARLIE_SR, balanceUnits: 5n * GAMMA_UNIT, dailySpendCapUnits: null, spendableUnits: 5n * GAMMA_UNIT },
+      spendBroadcastInfo: { label: "spend_gamma", txHash: SPEND_TX, signerAddress: BOB_SR, nonce: 1n, startBlockNumber: 9729482, broadcast: false },
+      spendError: new Error("unexpected socket error after broadcast"),
+      findExtrinsicOutcomeFn: async () => ({
+        status: "landed",
+        finalizedBlockNumber: 9729483,
+        submission: { txHash: SPEND_TX, blockHash: SPEND_BLOCK, blockNumber: 9729483, spent: { gammaUnits: 2n * GAMMA_UNIT } },
+      }),
+    });
+    const cap = captureIO();
+    await cmdGammaFund("2", {
+      wallet: "demo", hotkey: "ditto", walletPath: wallets, services: server.services,
+      allowUntrustedOrigin: true, yes: true,
+    }, cap.io, {}, { connectChain: async () => mAfterBroadcast.chain, pollIntervalMs: 1, reconcileTimeoutMs: 50, reconcilePollIntervalMs: 5 });
+    assert.equal(mAfterBroadcast.calls.findExtrinsicOutcome.length, 1);
+    assert.match(cap.stdout, /Balance: \$2\.00/);
+  }
+});
+
+test("getHotkeyOwnerOnApi returns null when state.getStorage returns null, isNone, or isEmpty", async () => {
+  // 1. Absent storage key returns null from state.getStorage -> returns null without throwing or calling owner().
+  let ownerCalls = 0;
+  const ownerWithKey = Object.assign(
+    async () => {
+      ownerCalls += 1;
+      return { isEmpty: false, toString: () => CHARLIE_SR };
+    },
+    { key: (hk) => `0xowner:${hk}` },
+  );
+  for (const rawStorage of [null, undefined, { isNone: true }, { isEmpty: true }]) {
+    ownerCalls = 0;
+    const owner = await getHotkeyOwnerOnApi({
+      query: { subtensorModule: { owner: ownerWithKey } },
+      rpc: { state: { async getStorage() { return rawStorage; } } },
+    }, BOB_SR);
+    assert.equal(owner, null);
+    assert.equal(ownerCalls, 0);
+  }
+
+  // 2. Present storage key returns the decoded owner SS58.
+  ownerCalls = 0;
+  const present = await getHotkeyOwnerOnApi({
+    query: { subtensorModule: { owner: ownerWithKey } },
+    rpc: { state: { async getStorage() { return { isNone: false, isEmpty: false }; } } },
+  }, BOB_SR);
+  assert.equal(present, CHARLIE_SR);
+  assert.equal(ownerCalls, 1);
+
+  // 3. Fallback when owner.key is absent still handles empty and present owner results.
+  const noKeyEmpty = await getHotkeyOwnerOnApi({
+    query: { subtensorModule: { owner: async () => ({ isEmpty: true, toString: () => "" }) } },
+    rpc: { state: { async getStorage() { throw new Error("should not call getStorage"); } } },
+  }, BOB_SR);
+  assert.equal(noKeyEmpty, null);
+
+  const noKeyPresent = await getHotkeyOwnerOnApi({
+    query: { subtensorModule: { owner: async () => ({ isEmpty: false, toString: () => CHARLIE_SR }) } },
+    rpc: { state: { async getStorage() { throw new Error("should not call getStorage"); } } },
+  }, BOB_SR);
+  assert.equal(noKeyPresent, CHARLIE_SR);
 });
 
 test("heyditto gamma fund --help and offline argument validation work without key or network", () => {

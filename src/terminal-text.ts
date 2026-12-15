@@ -32,3 +32,8 @@ export function terminalSafeJSON(value: unknown): string {
 export function shellQuote(value: string): string {
   return `'${value.replace(/'/g, `'\\''`)}'`;
 }
+
+/** POSIX single-quoting only when value is empty or contains shell-unsafe characters. */
+export function shellQuoteIfNeeded(value: string): string {
+  return /^[A-Za-z0-9_][A-Za-z0-9_.-]*$/.test(value) ? value : shellQuote(value);
+}

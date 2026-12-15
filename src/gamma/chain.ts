@@ -818,6 +818,31 @@ export async function findExtrinsicOutcomeOnApi(
   };
 }
 
+export interface OwnerLookupApiLike {
+  query: {
+    subtensorModule: {
+      owner: ((hotkey: string) => Promise<unknown>) & { key?: (hotkey: string) => string };
+    };
+  };
+  rpc: {
+    state: {
+      getStorage(key: string): Promise<unknown>;
+    };
+  };
+}
+
+/** Reads `SubtensorModule.Owner(hotkey)`, returning null when the storage key is absent or empty. */
+export async function getHotkeyOwnerOnApi(api: OwnerLookupApiLike, hotkey: string): Promise<string | null> {
+  const ownerQuery = api.query.subtensorModule.owner;
+  if (typeof ownerQuery.key === "function") {
+    const raw = await api.rpc.state.getStorage(ownerQuery.key(hotkey)) as { isNone?: boolean; isEmpty?: boolean } | null | undefined;
+    if (!raw || raw.isNone || raw.isEmpty) return null;
+  }
+  const owner = await ownerQuery(hotkey) as { isEmpty?: boolean; toString(): string } | null | undefined;
+  if (!owner || owner.isEmpty) return null;
+  return owner.toString();
+}
+
 /** Connects to Bittensor Subtensor via `@polkadot/api` and verifies gamma metadata. */
 export async function connectGammaChain(network?: string, env: NodeJS.ProcessEnv = process.env): Promise<GammaChain> {
   const endpoint = resolveNetworkEndpoint(network, env);
@@ -904,14 +929,7 @@ export async function connectGammaChain(network?: string, env: NodeJS.ProcessEnv
     },
 
     async getHotkeyOwner(hotkey: string): Promise<string | null> {
-      const ownerQuery = subtensorQuery.owner as ((h: string) => Promise<unknown>) & { key?: (h: string) => string };
-      if (typeof ownerQuery.key === "function") {
-        const raw = await api.rpc.state.getStorage(ownerQuery.key(hotkey)) as { isNone?: boolean; isEmpty?: boolean };
-        if (raw.isNone || raw.isEmpty) return null;
-      }
-      const owner = await ownerQuery(hotkey) as { isEmpty?: boolean; toString(): string };
-      if (!owner || owner.isEmpty) return null;
-      return owner.toString();
+      return getHotkeyOwnerOnApi(api as unknown as OwnerLookupApiLike, hotkey);
     },
 
     async getTaoUsdPriceScaled(): Promise<bigint | null> {
