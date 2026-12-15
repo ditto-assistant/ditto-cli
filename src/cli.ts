@@ -32,7 +32,7 @@ import {
   registerSessionCommands,
 } from "./commands.js";
 import { type ActiveSession, markSessionUsed, resolveActiveSession, sessionHeaders } from "./mcp-session.js";
-import { CLI_PERMISSIONS, NO_KEY_MESSAGE, parseCLIPermissions } from "./api.js";
+import { NO_KEY_MESSAGE, formatCLIPermissionHelp, parseCLIPermissions } from "./api.js";
 import { openInBrowser } from "./browser.js";
 import { runConsent } from "./consent.js";
 import { registerOrgCommands } from "./org-commands.js";
@@ -1503,7 +1503,7 @@ your own workspace or an app workspace.`,
     .option("--paste", "open the key creation page and paste a key instead of the device flow")
     .option("--stdin", "read the API key from stdin")
     .option("--keys", "also let this sign-in manage your provider keys ('heyditto keys')")
-    .option("--permission <id>", `ask for an extra permission on the consent screen; repeatable (${CLI_PERMISSIONS.join(", ")})`, (v: string, prev: string[] = []) => [...prev, v])
+    .option("--permission <id>", "ask for a scope or group wildcard on the consent screen; repeatable (e.g. files:trash, files:*)", (v: string, prev: string[] = []) => [...prev, v])
     .option("--hotkey <wallet/hotkey>", "log in with a Bittensor hotkey from a btcli wallet (saves the wallet reference, never the key)")
     .option("--hotkey-file <path>", "log in with an unencrypted btcli hotkey file")
     .option("--hotkey-env", "log in with the hotkey in DITTO_HOTKEY_MNEMONIC or DITTO_HOTKEY_SEED (read again on every command)")
@@ -1524,6 +1524,7 @@ your own workspace or an app workspace.`,
     .option("--yes", "with --approve: skip the confirmation")
     .option("--expires <duration>", "with --approve: how long that browser stays signed in (e.g. 24h, max 7d)")
     .addOption(hiddenOutputOption())
+    .addHelpText("after", formatCLIPermissionHelp())
     .action(cmdLogin);
 
   installProfileHook(program);
