@@ -184,6 +184,8 @@ test("printCodingTaskResults exits non-zero when a target failed", () => {
   try {
     const ok = printCodingTaskResults({ results: [{ target: "mac-mini", status: "started", threadId: "t1", harness: "codex", project: "p" }, { target: "cloud", status: "awaiting_approval" }] });
     const bad = printCodingTaskResults({ results: [{ target: "old", status: "failed", error: "This computer is offline." }] });
+    const pending = printCodingTaskResults({ results: [{ target: "slow", status: "starting" }] });
+    assert.equal(pending, 0);
     assert.equal(ok, 0);
     assert.equal(bad, 1);
   } finally {
@@ -191,6 +193,7 @@ test("printCodingTaskResults exits non-zero when a target failed", () => {
   }
   assert.match(writes.join(""), /started  mac-mini  codex in p  thread t1/);
   assert.match(writes.join(""), /failed   old  This computer is offline\./);
+  assert.match(writes.join(""), /starting slow  not confirmed yet/);
 });
 
 test("printJobProposal renders generic approval requirement and reason without approvalUrl", () => {

@@ -371,12 +371,14 @@ export function printCodingMachines(out: { machines?: CodingMachine[] }): void {
   for (const m of machines) if (m.note && !m.sessionStart) process.stdout.write(`  ${m.name}: ${m.note}\n`);
 }
 
-export function printCodingTaskResults(out: { results?: CodingTaskResult[] }): number {
+export function printCodingTaskResults(out: { status?: string; results?: CodingTaskResult[] }): number {
   let failed = 0;
   for (const r of out.results ?? []) {
     const where = r.machine ?? r.target;
     if (r.status === "started") {
       process.stdout.write(`started  ${where}  ${r.harness ?? ""} in ${r.project ?? ""}  thread ${r.threadId}\n`);
+    } else if (r.status === "starting") {
+      process.stdout.write(`starting ${where}  not confirmed yet; check \`heyditto code tasks\` before retrying\n`);
     } else if (r.status === "awaiting_approval") {
       process.stdout.write(`planned  ${where}  approve it in Ditto (Code → Your tasks)\n`);
     } else {
