@@ -14,7 +14,8 @@ const LEGACY_TOOLS = new Set([
   "list_my_memories", "list_knowledge_graphs", "set_knowledge_graph_sharing",
   "subscribe_knowledge_graph", "unsubscribe_knowledge_graph",
   "list_knowledge_graph_subscriptions", "list_knowledge_graph_subscribers",
-  "create_dedicated_graph",
+  "create_dedicated_graph", "subscribe_to_space", "unsubscribe_from_space",
+  "list_space_subscribers",
 ]);
 const LEGACY_ARGS = ["kg", "kgs", "kg_scope"];
 
@@ -62,9 +63,9 @@ test("commands call current MCP tool and argument names", async () => {
     [["graphs", "sharing", "--disable"], "set_space_sharing"],
     [["graphs", "create", "Team", "notes"], "create_space"],
     [["graphs", "list"], "list_space_subscriptions"],
-    [["graphs", "subscribers"], "list_space_subscribers"],
-    [["graphs", "add", "@peyton"], "subscribe_to_space"],
-    [["graphs", "remove", "@peyton"], "unsubscribe_from_space"],
+    [["graphs", "subscribers"], "list_space_subscriptions", { include: "subscribers" }],
+    [["graphs", "add", "@peyton"], "set_space_subscription", { username: "@peyton", subscribed: true }],
+    [["graphs", "remove", "@peyton"], "set_space_subscription", { username: "@peyton", subscribed: false }],
     [["aggregate", "source", "--kg", "work"], "aggregate_memories", { space: "work" }],
     [["subject-edges", "subj-1", "--kg", "work"], "get_subject_edges", { space: "work" }],
     [["delete", "mem-1", "--confirm", "--kg", "work"], "delete_memory", { space: "work" }],
