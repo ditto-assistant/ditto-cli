@@ -577,25 +577,106 @@ export interface DeviceCode {
 }
 
 /**
- * Permissions a CLI sign-in may ask for. The browser's consent screen lists
- * them and the person approves each one; only approved ones are granted, and
- * only to the key this sign-in mints.
+ * Grouped CLI permission scopes (DITTO-3976, DITTO-4008), mirroring
+ * backend `pkg/cliperm`. The browser consent screen lists requested scopes by
+ * group and the person approves each one; only approved scopes are granted to
+ * the minted key.
  */
-export const CLI_PERMISSIONS = ["files:trash"] as const;
-export type CLIPermission = (typeof CLI_PERMISSIONS)[number];
+export const CLI_PERMISSION_GROUPS = [
+  {
+    id: "files",
+    title: "Files",
+    scopes: ["files:read", "files:write", "files:trash", "files:purge"],
+  },
+  {
+    id: "memories",
+    title: "Memories",
+    scopes: ["memories:read", "memories:write", "memories:delete"],
+  },
+  {
+    id: "spaces",
+    title: "Spaces & Organizations",
+    scopes: ["spaces:read", "spaces:write", "spaces:admin"],
+  },
+  {
+    id: "agents",
+    title: "Agents & Conversations",
+    scopes: ["agents:read", "agents:chat", "agents:manage"],
+  },
+  {
+    id: "endpoints",
+    title: "Endpoints & Keys",
+    scopes: ["endpoints:read", "endpoints:write", "endpoints:keys"],
+  },
+  {
+    id: "inference",
+    title: "Inference & Compute",
+    scopes: ["inference:read", "inference:run", "inference:compute"],
+  },
+  {
+    id: "connectors",
+    title: "Messaging & Connectors",
+    scopes: ["connectors:read", "connectors:use", "connectors:manage"],
+  },
+  {
+    id: "automations",
+    title: "Automations",
+    scopes: ["automations:read", "automations:run", "automations:write"],
+  },
+  {
+    id: "billing",
+    title: "Billing & Spending",
+    scopes: ["billing:read", "billing:spend"],
+  },
+] as const;
 
-/** Validates --permission values against the permissions the CLI knows. */
+export type CLIPermissionGroup = (typeof CLI_PERMISSION_GROUPS)[number]["id"];
+export type CLIPermission = (typeof CLI_PERMISSION_GROUPS)[number]["scopes"][number];
+
+export const CLI_PERMISSIONS: readonly CLIPermission[] = CLI_PERMISSION_GROUPS.flatMap((g) => g.scopes);
+
+/** Formats the permission groups block appended to `heyditto login --help`. */
+export function formatCLIPermissionHelp(): string {
+  const lines = [
+    "",
+    "Permission groups for --permission <scope> (pass a scope or <group>:*):",
+  ];
+  for (const group of CLI_PERMISSION_GROUPS) {
+    lines.push(`  ${`${group.id}:*`.padEnd(15)} ${group.title} (${group.scopes.join(", ")})`);
+  }
+  return lines.join("\n") + "\n";
+}
+
+/**
+ * Validates and expands --permission values against the CLI permission catalog.
+ * Accepts concrete scopes (`files:trash`) and group wildcards (`files:*`),
+ * returning deduplicated concrete scopes in catalog order.
+ */
 export function parseCLIPermissions(raw: string[] | undefined): CLIPermission[] | undefined {
   if (!raw?.length) return undefined;
-  const out = new Set<CLIPermission>();
+  const want = new Set<CLIPermission>();
+  const knownGroups = CLI_PERMISSION_GROUPS.map((g) => `${g.id}:*`).join(", ");
   for (const value of raw) {
     const id = value.trim().toLowerCase();
-    if (!(CLI_PERMISSIONS as readonly string[]).includes(id)) {
-      throw new Error(`unknown --permission ${JSON.stringify(value)}; known: ${CLI_PERMISSIONS.join(", ")}`);
+    if (!id) continue;
+    if (id.endsWith(":*")) {
+      const groupID = id.slice(0, -2);
+      const group = CLI_PERMISSION_GROUPS.find((g) => g.id === groupID);
+      if (!group) {
+        throw new Error(`unknown --permission group ${JSON.stringify(value)}; known groups: ${knownGroups}`);
+      }
+      for (const scope of group.scopes) want.add(scope);
+      continue;
     }
-    out.add(id as CLIPermission);
+    if (!(CLI_PERMISSIONS as readonly string[]).includes(id)) {
+      throw new Error(
+        `unknown --permission ${JSON.stringify(value)}; use a scope or group wildcard (${knownGroups}). Run 'heyditto login --help' to list all scopes.`,
+      );
+    }
+    want.add(id as CLIPermission);
   }
-  return [...out];
+  if (want.size === 0) return undefined;
+  return CLI_PERMISSIONS.filter((scope) => want.has(scope));
 }
 
 

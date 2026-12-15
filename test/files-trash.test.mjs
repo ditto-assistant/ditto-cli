@@ -83,13 +83,37 @@ test("files trash resolves the Space and file, then posts to the permission-gate
   }
 });
 
-test("login --permission is validated and sent on the device-code request", async t => {
-  const { parseCLIPermissions } = await import(new URL("../dist/api.js", import.meta.url));
-  if (parseCLIPermissions) {
-    assert.deepEqual(parseCLIPermissions([" Files:Trash ", "files:trash"]), ["files:trash"]);
-    assert.throws(() => parseCLIPermissions(["files:purge"]), /unknown --permission/);
-    assert.equal(parseCLIPermissions(undefined), undefined);
+test("login --permission is validated, expands group wildcards, and is sent on the device-code request", async t => {
+  const { parseCLIPermissions, CLI_PERMISSION_GROUPS } = await import(new URL("../dist/api.js", import.meta.url));
+  assert.deepEqual(parseCLIPermissions([" Files:Trash ", "files:trash"]), ["files:trash"]);
+  assert.deepEqual(parseCLIPermissions(["files:*"]), ["files:read", "files:write", "files:trash", "files:purge"]);
+  assert.deepEqual(parseCLIPermissions(["billing:read", "files:*", "files:trash"]), [
+    "files:read",
+    "files:write",
+    "files:trash",
+    "files:purge",
+    "billing:read",
+  ]);
+  assert.throws(() => parseCLIPermissions(["files:nonexistent"]), /unknown --permission/);
+  assert.throws(() => parseCLIPermissions(["nope:*"]), /unknown --permission group/);
+  assert.equal(parseCLIPermissions(undefined), undefined);
+
+  // `heyditto login --help` lists every scope group and wildcard syntax.
+  const help = await new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [cli, "login", "--help"], {
+      env: { ...process.env, DITTO_CLI_AUTO_UPDATE: "0", DITTO_PROFILE: "" },
+    });
+    let out = "", err = "";
+    child.stdout.setEncoding("utf8").on("data", c => out += c);
+    child.stderr.setEncoding("utf8").on("data", c => err += c);
+    child.on("error", reject);
+    child.on("close", code => resolve({ code, out, err }));
+  });
+  assert.equal(help.code, 0, help.err);
+  for (const group of CLI_PERMISSION_GROUPS) {
+    assert.match(help.out, new RegExp(`${group.id}:\\*`));
   }
+
   const bodies = [];
   const server = createServer(async (req, res) => {
     let body = "";
