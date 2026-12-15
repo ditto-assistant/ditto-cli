@@ -46,7 +46,7 @@ export const NO_KEY_MESSAGE =
   "  Run: heyditto login                 (opens your browser)\n" +
   "  Or:  heyditto login <key>           (save an existing key)\n" +
   "  Or:  heyditto init --json           (create a claimable agent account, no browser)\n" +
-  "  Or:  heyditto login --hotkey <wallet>/<hotkey>   (a Bittensor hotkey; search, fetch and chat)\n";
+  "  Or:  heyditto login --hotkey <wallet>/<hotkey>   (a Bittensor hotkey; search, fetch, chat, claude and codex)\n";
 
 async function requireKey(): Promise<string> {
   const { key } = await resolveApiKey();

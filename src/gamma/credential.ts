@@ -71,6 +71,6 @@ export async function storedHotkeyClient(h: StoredHotkey, env: NodeJS.ProcessEnv
 /** The message a command that needs a Ditto API key prints for a hotkey login. */
 export function apiKeyOnlyMessage(what: string): string {
   return `${what} needs a Ditto API key login; you are logged in with a Bittensor hotkey. ` +
-    "Hotkey logins can use `heyditto search`, `fetch`, `chat`, `terms`, `login-link`, `claim-link` and `login --approve`. " +
+    "Hotkey logins can use `heyditto search`, `fetch`, `chat`, `claude`, `codex`, `terms`, `login-link`, `claim-link` and `login --approve`. " +
     "Run `heyditto login` to sign in with a Ditto account instead.";
 }
