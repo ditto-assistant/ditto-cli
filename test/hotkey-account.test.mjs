@@ -16,7 +16,7 @@ import { cryptoWaitReady, signatureVerify } from "@polkadot/util-crypto";
 import { verifyRequest } from "../dist/gamma/btauth.js";
 import { accountErrorHint, memoryOffNote } from "../dist/gamma/client.js";
 import { normalizeLoginCode, parseExpires, readCapped, terminalSafe } from "../dist/gamma/account.js";
-import { acceptTermsFlow, cmdApproveLoginCode, cmdHotkeyLogin, hiddenInput, termsNotice } from "../dist/gamma/account-commands.js";
+import { acceptTermsFlow, cmdApproveLoginCode, cmdHotkeyLogin, hiddenInput, termsAcceptedLine, termsLinks, termsNotice } from "../dist/gamma/account-commands.js";
 import { btcliSignCommand, canDecryptColdkey, checkChallenge, parseColdkeySignature } from "../dist/gamma/coldkey.js";
 
 const cliPath = fileURLToPath(new URL("../dist/cli.js", import.meta.url));
@@ -314,6 +314,8 @@ test("non-TTY login: bind is offered as a flag, terms need --accept-terms, exit 
   assert.equal(r.status, 2, r.stderr);
   assert.match(r.stderr, new RegExp(`registered to coldkey ${CHARLIE_SR} on chain\\. Pass --bind`));
   assert.match(r.stderr, /Ditto Terms of Service, version 2026-12-01: https:\/\/heyditto\.ai\/terms/);
+  assert.match(r.stderr, /AI processing notice, version v4: https:\/\/heyditto\.ai\/ai/);
+  assert.doesNotMatch(r.stderr, /Short terms text\.|Short AI notice\./);
   assert.match(r.stderr, /heyditto terms accept --accept-terms/);
   assert.equal(m.state.binds.length, 0, "never binds without consent");
   assert.equal(m.state.accepts.length, 0, "never accepts without consent");
@@ -329,6 +331,8 @@ test("login --hotkey --bind --coldkey-wallet --accept-terms binds to the derived
   assert.match(r.stderr, /that coldkey signs this one-time challenge/);
   assert.doesNotMatch(r.stderr, /Password/, "an unencrypted coldkey file needs no password");
   assert.deepEqual(m.state.accepts, [{ via: "router", hotkey: BOB_SR, tosId: TERMS.tosId, aiConsentVersion: "v4", method: "cli-flag" }]);
+  assert.match(r.stderr, /Accepted Ditto Terms 2026-12-01 \(https:\/\/heyditto\.ai\/terms\) and AI processing notice v4 \(https:\/\/heyditto\.ai\/ai\) at 2026-12-02T12:00:00Z\./);
+  assert.doesNotMatch(r.stderr, /Short terms text\.|Short AI notice\.|Ditto Terms of Service, version/);
   assert.match(r.stdout, new RegExp(`Coldkey:\\s+${CHARLIE_SR} \\(this hotkey is bound`));
   // Every account call was signed by the hotkey for the publisher.
   for (const q of routerSigned(m)) {
@@ -511,17 +515,29 @@ test("terms and terms accept for both logins; a stale version is explained", asy
   const show = await runIn(apiHome, m, ["terms"]);
   assert.equal(show.status, 0, show.stderr);
   assert.match(show.stdout, /AI processing notice, version v4: https:\/\/heyditto\.ai\/ai/);
+  assert.match(show.stdout, /Short terms text\./);
+  assert.match(show.stdout, /Short AI notice\./);
   assert.match(show.stdout, /heyditto terms accept/);
   const noFlag = await runIn(apiHome, m, ["terms", "accept"]);
   assert.equal(noFlag.status, 2);
   assert.equal(m.state.accepts.length, 0);
+  assert.match(noFlag.stderr, /Ditto Terms of Service, version 2026-12-01: https:\/\/heyditto\.ai\/terms/);
+  assert.match(noFlag.stderr, /AI processing notice, version v4: https:\/\/heyditto\.ai\/ai/);
+  assert.doesNotMatch(noFlag.stderr, /Short terms text\.|Short AI notice\./);
   const yes = await runIn(apiHome, m, ["terms", "accept", "--accept-terms"]);
   assert.equal(yes.status, 0, yes.stderr);
+  assert.equal(
+    yes.stderr,
+    "Accepted Ditto Terms 2026-12-01 (https://heyditto.ai/terms) and AI processing notice v4 (https://heyditto.ai/ai) at 2026-12-02T12:00:00Z.\n",
+  );
   assert.deepEqual(m.state.accepts, [{ via: "api", tosId: TERMS.tosId, aiConsentVersion: "v4", method: "cli-flag" }]);
   const again = await runIn(apiHome, m, ["terms", "accept", "--accept-terms"]);
   assert.match(again.stderr, /already accepted/);
 
-  const { home } = await hotkeyLogin(t, m, ["--no-bind", "--accept-terms"]);
+  const { home, r: hkLogin } = await hotkeyLogin(t, m, ["--no-bind", "--accept-terms"]);
+  assert.equal(hkLogin.status, 0, hkLogin.stderr);
+  assert.match(hkLogin.stderr, /Accepted Ditto Terms 2026-12-01 \(https:\/\/heyditto\.ai\/terms\) and AI processing notice v4 \(https:\/\/heyditto\.ai\/ai\) at 2026-12-02T12:00:00Z\./);
+  assert.doesNotMatch(hkLogin.stderr, /Short terms text\.|Short AI notice\.|Ditto Terms of Service, version/);
   assert.equal(m.state.accepts.at(-1).via, "router");
   const status = await runIn(home, m, ["terms", "--output", "json"]);
   assert.equal(JSON.parse(status.stdout).status.accepted, true);
@@ -529,6 +545,7 @@ test("terms and terms accept for both logins; a stale version is explained", asy
   // Anyone can read the current terms without a login.
   const anon = await runIn(tmpdir(), m, ["terms"]);
   assert.equal(anon.status, 0, anon.stderr);
+  assert.match(anon.stdout, /Short terms text\./);
   assert.match(anon.stdout, /Not logged in/);
 });
 
@@ -730,21 +747,66 @@ function fakeAPI() {
   return { accepts, currentTerms: async () => TERMS, acceptTerms: async (b) => { accepts.push(b); return { accepted: true }; } };
 }
 
-test("acceptTermsFlow: typed I agree is cli-prompt; anything else or no terminal accepts nothing", async () => {
+test("acceptTermsFlow: typed I agree is cli-prompt; anything else or no terminal accepts nothing; --accept-terms prints one concise line", async () => {
   for (const answer of ["I agree", "  i agree "]) {
     const api = fakeAPI();
-    assert.equal(await acceptTermsFlow(api, {}, io({ isTTY: true, answer })), true);
+    const ioo = io({ isTTY: true, answer });
+    assert.equal(await acceptTermsFlow(api, {}, ioo), true);
     assert.deepEqual(api.accepts, [{ tosId: TERMS.tosId, aiConsentVersion: "v4", method: "cli-prompt" }]);
+    assert.match(ioo.text(), /Short terms text\./);
+    assert.match(ioo.text(), /Short AI notice\./);
+    assert.match(ioo.text(), /Accepted Ditto Terms 2026-12-01 \(https:\/\/heyditto\.ai\/terms\) and AI processing notice v4 \(https:\/\/heyditto\.ai\/ai\)\./);
   }
-  for (const [o, ioo] of [[{}, io({ isTTY: true, answer: "yes" })], [{}, io({ isTTY: true, answer: "" })], [{}, io({ isTTY: false })]]) {
+  for (const answer of ["yes", ""]) {
     const api = fakeAPI();
-    assert.equal(await acceptTermsFlow(api, o, ioo), false);
+    const ioo = io({ isTTY: true, answer });
+    assert.equal(await acceptTermsFlow(api, {}, ioo), false);
     assert.equal(api.accepts.length, 0);
+    assert.match(ioo.text(), /Short terms text\./);
     assert.match(ioo.text(), /heyditto terms accept/);
   }
-  const api = fakeAPI();
-  assert.equal(await acceptTermsFlow(api, { acceptTerms: true }, io({ isTTY: false })), true);
-  assert.equal(api.accepts[0].method, "cli-flag");
+  {
+    const api = fakeAPI();
+    const ioo = io({ isTTY: false });
+    assert.equal(await acceptTermsFlow(api, {}, ioo), false);
+    assert.equal(api.accepts.length, 0);
+    assert.match(ioo.text(), /Ditto Terms of Service, version 2026-12-01: https:\/\/heyditto\.ai\/terms/);
+    assert.match(ioo.text(), /AI processing notice, version v4: https:\/\/heyditto\.ai\/ai/);
+    assert.match(ioo.text(), /No terminal to ask on, and --accept-terms was not given/);
+    assert.match(ioo.text(), /heyditto terms accept/);
+    assert.doesNotMatch(ioo.text(), /Short terms text\.|Short AI notice\./);
+  }
+  // Explicit --accept-terms suppresses the terms body on both TTY and non-TTY and never prompts.
+  for (const isTTY of [false, true]) {
+    const api = {
+      accepts: [],
+      currentTerms: async () => ({ ...TERMS, tosText: "# Terms of Service\n" + "x".repeat(5000), aiConsentText: "Allow AI processing." }),
+      acceptTerms: async (b) => { api.accepts.push(b); return { accepted: true, acceptedAt: "2026-12-15T22:00:58Z" }; },
+    };
+    let prompted = false;
+    const err = [];
+    const ioo = { isTTY, err: (t) => err.push(t), out: () => {}, ask: async () => { prompted = true; return ""; } };
+    assert.equal(await acceptTermsFlow(api, { acceptTerms: true }, ioo), true);
+    assert.equal(prompted, false);
+    assert.equal(api.accepts[0].method, "cli-flag");
+    assert.equal(
+      err.join(""),
+      "Accepted Ditto Terms 2026-12-01 (https://heyditto.ai/terms) and AI processing notice v4 (https://heyditto.ai/ai) at 2026-12-15T22:00:58Z.\n",
+    );
+  }
+  // Edge cases in termsLinks and termsAcceptedLine: missing/blank URLs, missing acceptedAt, control chars / newlines.
+  assert.equal(
+    termsAcceptedLine({ tosId: "1", tosVersion: "2.0", aiConsentVersion: "v4" }),
+    "Accepted Ditto Terms 2.0 and AI processing notice v4.\n",
+  );
+  assert.equal(
+    termsAcceptedLine({ tosId: "1", tosVersion: "2.0\n\u001b[31mEvil", tosUrl: "   ", aiConsentVersion: "v4", aiConsentUrl: "https://heyditto.ai/privacy\nfake" }, "2026-12-15T22:00:58Z"),
+    "Accepted Ditto Terms 2.0 [31mEvil and AI processing notice v4 (https://heyditto.ai/privacy fake) at 2026-12-15T22:00:58Z.\n",
+  );
+  assert.equal(
+    termsLinks({ tosId: "1", tosVersion: "2.0", tosUrl: "  ", aiConsentVersion: "v4" }),
+    "Ditto Terms of Service, version 2.0\nAI processing notice, version v4\n",
+  );
 });
 
 test("units: durations, codes, terminal-safe text, error hints, memory header", () => {
