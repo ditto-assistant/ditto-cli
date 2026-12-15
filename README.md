@@ -109,6 +109,22 @@ All commands support `--output json`. List returns up to 25 files by default. Pa
 
 Save and update use HeyDitto’s connected tools for Markdown and HTML. Pass `--from -` to read standard input or `--endpoint <name>` to use a specific Router endpoint. Existing approval rules apply. Save creates a new file even if a path already exists. Update requires the revision you reviewed. If another editor changed it, read the new revision before retrying.
 
+#### Organize a Space into folders
+
+Space owners, admins and editors can move and rename files into folders. Approve the permission once on the browser consent screen with `heyditto login --permission files:organize`. A moved file keeps its ID, so its transcript, index and citations stay attached.
+
+```bash
+heyditto files list --space acme/course --tree
+heyditto files list --space acme/course --folder "Test Course/Module 1"
+heyditto files move "$id" --space acme/course --to "Test Course/Module 1" --dry-run
+heyditto files move "$id" --space acme/course --to "Test Course/Module 1" --name "Lesson 1.mp3" --base-revision 2
+heyditto files organize --space acme/course --suggest > plan.json   # changes nothing
+heyditto files organize --space acme/course --plan plan.json --dry-run
+heyditto files organize --space acme/course --plan plan.json
+```
+
+`--tree` and `--folder` read every page of the listing (up to 5,000 files). Each move is checked against the file's revision; without `--base-revision` the listed revision is used. A plan is JSON: `{"moves":[{"id":"…","to":"Module 1","name":"optional new name","baseRevision":3}]}`. The whole plan is validated before any move: unknown or repeated files, two files landing on one path, or a destination taken by another file stop it. Moves then run one at a time, and a stale or conflicting move is reported while the rest continue. `--suggest` groups numbered files by their shared name, for example `Premium CD 7 Track 3.mp3` into `Premium CD 7/`, and prints a plan to review and edit.
+
 ### HeyDitto Router Endpoints, BYOK & Keys
 
 ```bash

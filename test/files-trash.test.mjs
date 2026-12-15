@@ -86,10 +86,11 @@ test("files trash resolves the Space and file, then posts to the permission-gate
 test("login --permission is validated, expands group wildcards, and is sent on the device-code request", async t => {
   const { parseCLIPermissions, CLI_PERMISSION_GROUPS } = await import(new URL("../dist/api.js", import.meta.url));
   assert.deepEqual(parseCLIPermissions([" Files:Trash ", "files:trash"]), ["files:trash"]);
-  assert.deepEqual(parseCLIPermissions(["files:*"]), ["files:read", "files:write", "files:trash", "files:purge"]);
+  assert.deepEqual(parseCLIPermissions(["files:*"]), ["files:read", "files:write", "files:organize", "files:trash", "files:purge"]);
   assert.deepEqual(parseCLIPermissions(["billing:read", "files:*", "files:trash"]), [
     "files:read",
     "files:write",
+    "files:organize",
     "files:trash",
     "files:purge",
     "billing:read",
