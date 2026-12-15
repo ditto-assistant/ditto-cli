@@ -9,6 +9,7 @@ import { randomUUID } from "node:crypto";
 import { Command, Option } from "commander";
 import type { LoadedHotkey, HotkeyOptions } from "./hotkey.js";
 import type { Discovery, SignedClient, StreamLimits } from "./client.js";
+import type { GammaFundOptions } from "./fund.js";
 
 interface GammaOptions extends HotkeyOptions {
   services?: string;
@@ -126,18 +127,51 @@ export function registerGammaCommands(program: Command, addExamples: (cmd: Comma
     .command("gamma")
     .description("use Ditto Router with only a Bittensor hotkey that spent SN118 gamma (btauth/1; no login or API key)");
 
-  addExamples(gamma, `  heyditto gamma info                               # your hotkey, Ditto's publisher hotkey, how to fund it
+  addExamples(gamma, `  heyditto gamma fund 2 --wallet my_wallet --hotkey ditto_pay  # mint if needed, spend at Ditto, wait for credit, log in
+  heyditto gamma fund 2 --wallet my_wallet --hotkey ditto_pay --dry-run
+  heyditto gamma info                                          # your hotkey, Ditto's publisher hotkey, how to fund it
   heyditto gamma balance
   heyditto gamma models --wallet my_wallet --hotkey ditto_pay
-  heyditto login --hotkey my_wallet/ditto_pay        # then: heyditto chat, claude, codex, search, fetch
+  heyditto login --hotkey my_wallet/ditto_pay                  # then: heyditto chat, claude, codex, search, fetch
 
-The hotkey is the account: spend gamma at Ditto's publisher hotkey with btcli
-and the signing hotkey is credited in USD (1 gamma = 1 USD). Every request is
-signed with btauth/1; no Ditto login, API key or account link is used.
+The hotkey is the account: fund it in one step with \`heyditto gamma fund\` (or
+spend gamma at Ditto's publisher hotkey with btcli) and the signing hotkey is
+credited in USD (1 gamma = 1 USD). Every request is signed with btauth/1; no
+Ditto login, API key or account link is used.
 Exit status: 0 ok, 3 the hotkey's balance is empty (HTTP 402), 1 other errors.`);
 
+  addExamples(
+    addGammaOptions(gamma.command("fund"))
+      .description("mint SN118 gamma if needed, spend it at Ditto, wait for credit, and save the hotkey login")
+      .argument("<amount-gamma>", "amount of gamma to spend at Ditto in USD (1 gamma = 1 USD; minimum 0.1 when minting)")
+      .option("--network <endpoint>", "Bittensor network (finney, test, local) or wss:///ws:// endpoint (default: BT_SUBTENSOR_CHAIN_ENDPOINT or finney)")
+      .option("--coldkey-wallet <name>", "btcli wallet whose coldkey signs mint_gamma (default: --wallet)")
+      .option("--rate-tolerance <fraction>", "max fall of minted gamma below the quote, as a fraction (default: 0.05 = 5%)")
+      .option("--wait-timeout <seconds>", "max seconds to wait for Ditto to credit the finalized spend (default: 240)")
+      .option("-y, --yes", "skip the confirmation prompt")
+      .option("--dry-run", "quote and print the funding plan without submitting transactions or saving login")
+      .option("--bind", "bind the hotkey to its coldkey's Ditto account on login (default: keep hotkey separate)")
+      .addOption(new Option("--no-bind", "keep the hotkey separate on login (default)").hideHelp())
+      .option("--accept-terms", "accept Ditto's terms without the I agree prompt during login")
+      .action(async (amount: string, o: GammaFundOptions) => {
+        const { cmdGammaFund } = await import("./fund.js");
+        await cmdGammaFund(amount, o);
+      }),
+    `  heyditto gamma fund 2 --wallet demo --hotkey ditto
+  heyditto gamma fund 2 --wallet demo --hotkey ditto --dry-run
+  heyditto gamma fund 5 --wallet demo --hotkey ditto --yes --accept-terms
+  heyditto gamma fund 2 --wallet demo --hotkey ditto --output json
+
+Checks the hotkey's on-chain gamma deposit on netuid 118 first and skips
+minting if it already holds enough spendable gamma. Encrypted btcli coldkeys
+($NACL) are decrypted in memory using a hidden terminal prompt or
+DITTO_COLDKEY_PASSWORD (requires Node.js 24.7+; never saved or printed).
+Saves the hotkey login with --no-bind by default; pass --bind to bind it.
+Exit status: 0 ok, 2 logged in but terms not accepted, 3 bind needs signature, 1 other errors.`,
+  );
+
   addGammaOptions(gamma.command("info"))
-    .description("print the hotkey, discovered publisher hotkey and URLs, and the btcli commands that fund it")
+    .description("print the hotkey, discovered publisher hotkey and URLs, and how to fund it")
     .action(async (o: GammaOptions) => {
       const { loadHotkey } = await import("./hotkey.js");
       const { fundingHelp } = await import("./client.js");
@@ -150,6 +184,7 @@ Exit status: 0 ok, 3 the hotkey's balance is empty (HTTP 402), 1 other errors.`)
         return;
       }
       const name = hotkeyName(key);
+      const fundCmd = `heyditto gamma fund 2${d.netuid === 118 ? "" : ` --netuid ${d.netuid}`} --wallet ${key?.btcliName?.wallet ?? "<wallet>"} --hotkey ${name}`;
       const lines = [
         key ? `Hotkey:            ${key.address} (${key.scheme}, from ${key.source})` : `Hotkey:            not loaded (${keyError})`,
         `Publisher hotkey:  ${d.receiver} (netuid ${d.netuid}; requests are signed for it)`,
@@ -160,12 +195,14 @@ Exit status: 0 ok, 3 the hotkey's balance is empty (HTTP 402), 1 other errors.`)
         `Pricing:           ${d.pricingUrl ?? "(not listed)"}`,
         `Services document: ${d.servicesUrl}`,
         "",
-        "Fund this hotkey (btcli; 1 gamma = 1 USD, credited within about 10 finalized blocks):",
+        "Fund this hotkey (1 gamma = 1 USD, credited within about 10 finalized blocks):",
         ...(key?.btcliName ? [] : [`  btcli wallet new-hotkey --hotkey ${name}`]),
+        `  ${fundCmd}`,
+        "Or manually with btcli:",
         fundingHelp(d, name),
         `  btcli gamma show --netuid ${d.netuid} --hotkey ${name}`,
         "",
-        "Then: heyditto gamma balance, heyditto login --hotkey <wallet>/<hotkey>, heyditto chat \"…\".",
+        "Then: heyditto claude, heyditto chat \"…\", or heyditto gamma balance.",
         key ? `Ditto Desktop uses the same btcli hotkey file; it should show ${key.address}.` : "Ditto Desktop uses the same btcli hotkey file, so both share one account.",
       ];
       process.stdout.write(`${lines.join("\n")}\n`);

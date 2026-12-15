@@ -144,8 +144,8 @@ function probe(signer: HotkeySigner): boolean {
   return verifySignature(signer.scheme, msg, signer.sign(msg), signer.address);
 }
 
-/** Parses an unencrypted btcli hotkey file. Errors never quote the file. */
-export async function signerFromKeyfile(data: Buffer, label: string): Promise<{ signer: HotkeySigner; recorded?: string }> {
+/** Parses an unencrypted btcli keyfile into a Polkadot KeyringPair. Errors never quote the file. */
+export async function keypairFromKeyfile(data: Buffer, label: string): Promise<{ pair: KeyringPair; signer: HotkeySigner; recorded?: string }> {
   const text = data.toString("utf8").trimStart();
   if (text.startsWith("$NACL") || text.startsWith("$ANSIBLE_VAULT") || text.startsWith("gAAAAA")) {
     throw new Error(`${label} is encrypted. heyditto reads btcli's default unencrypted hotkey files only; set DITTO_HOTKEY_MNEMONIC for this run instead`);
@@ -161,51 +161,67 @@ export async function signerFromKeyfile(data: Buffer, label: string): Promise<{ 
   const ring = keyring(scheme);
   const recorded = typeof json.ss58Address === "string" && isAddress(json.ss58Address) ? json.ss58Address : undefined;
   const recordedPub = hex32or64(json.publicKey ?? json.accountId, [32]) ?? (recorded ? decodeAddress(recorded) : undefined);
+  let pair: KeyringPair | undefined;
   let signer: HotkeySigner | undefined;
   try {
     if (typeof json.secretPhrase === "string" && json.secretPhrase.trim()) {
-      signer = signerOf(ring.addFromUri(json.secretPhrase.trim()), scheme);
+      pair = ring.addFromUri(json.secretPhrase.trim());
+      signer = signerOf(pair, scheme);
     } else if (hex32or64(json.secretSeed, [32])) {
-      signer = signerOf(ring.addFromSeed(hex32or64(json.secretSeed, [32])!), scheme);
+      pair = ring.addFromSeed(hex32or64(json.secretSeed, [32])!);
+      signer = signerOf(pair, scheme);
     } else if (scheme === "ed25519" && hex32or64(json.privateKey, [32])) {
-      signer = signerOf(ring.addFromSeed(hex32or64(json.privateKey, [32])!), scheme);
+      pair = ring.addFromSeed(hex32or64(json.privateKey, [32])!);
+      signer = signerOf(pair, scheme);
     } else if (scheme === "sr25519" && hex32or64(json.privateKey, [64]) && recordedPub) {
       const raw = hex32or64(json.privateKey, [64])!;
       for (const secretKey of [raw, sr25519CanonicalToExpanded(raw)]) {
-        const candidate = signerOf(ring.addFromPair({ publicKey: recordedPub, secretKey }), scheme);
-        if (probe(candidate)) { signer = candidate; break; }
+        const candidatePair = ring.addFromPair({ publicKey: recordedPub, secretKey });
+        const candidate = signerOf(candidatePair, scheme);
+        if (probe(candidate)) { pair = candidatePair; signer = candidate; break; }
       }
     }
   } catch {
     throw new Error(`${label} holds a secret that could not be read as a ${scheme} hotkey`);
   }
-  if (!signer) throw new Error(`${label} has no usable secret (secretPhrase, secretSeed or privateKey); a public-only file cannot sign`);
+  if (!pair || !signer) throw new Error(`${label} has no usable secret (secretPhrase, secretSeed or privateKey); a public-only file cannot sign`);
   if (recordedPub && u8aToHex(decodeAddress(signer.address)) !== u8aToHex(recordedPub)) {
     throw new Error(`${label}: the secret does not match the address recorded in the file; refusing to sign with it`);
   }
   if (!probe(signer)) throw new Error(`${label}: the key failed its signing self-check`);
+  return { pair, signer, recorded };
+}
+
+/** Parses an unencrypted btcli hotkey file. Errors never quote the file. */
+export async function signerFromKeyfile(data: Buffer, label: string): Promise<{ signer: HotkeySigner; recorded?: string }> {
+  const { signer, recorded } = await keypairFromKeyfile(data, label);
   return { signer, recorded };
 }
 
-/**
- * Resolves the hotkey. With `needSigner` false an SS58 `--hotkey`, or the
- * address recorded in a hotkey file, is enough and no secret is parsed.
- */
-export async function loadHotkey(o: HotkeyOptions, needSigner: boolean, env: NodeJS.ProcessEnv = process.env): Promise<LoadedHotkey> {
+export interface LoadedHotkeyPair extends LoadedHotkey {
+  signer: HotkeySigner;
+  pair: KeyringPair;
+}
+
+/** Resolves the hotkey and its Polkadot KeyringPair for native extrinsic signing. */
+export async function loadHotkeyPair(o: HotkeyOptions, env: NodeJS.ProcessEnv = process.env): Promise<LoadedHotkeyPair> {
   if (isAddress(o.hotkey) && (o.hotkeyFile || o.hotkeyUri)) {
     throw new Error("--hotkey is an SS58 address and cannot be combined with --hotkey-file or --hotkey-uri; pass one key source");
   }
   if (isAddress(o.hotkey)) {
-    if (needSigner) throw new Error("--hotkey is an SS58 address, which cannot sign; name a btcli hotkey (--wallet/--hotkey), --hotkey-file, DITTO_HOTKEY_MNEMONIC or DITTO_HOTKEY_SEED");
-    return { address: normalizeAddress(o.hotkey), scheme: schemeOf(o.crypto), source: "--hotkey address" };
+    throw new Error("--hotkey is an SS58 address, which cannot sign; name a btcli hotkey (--wallet/--hotkey), --hotkey-file, DITTO_HOTKEY_MNEMONIC or DITTO_HOTKEY_SEED");
   }
   const explicitWallet = Boolean(o.wallet || o.hotkey || o.walletPath || o.hotkeyFile);
   const scheme = schemeOf(o.crypto);
-  const fromSecret = async (make: (ring: Keyring) => KeyringPair, source: string): Promise<LoadedHotkey> => {
+  const fromSecret = async (make: (ring: Keyring) => KeyringPair, source: string): Promise<LoadedHotkeyPair> => {
     await cryptoWaitReady();
+    let pair: KeyringPair;
     let signer: HotkeySigner;
-    try { signer = signerOf(make(keyring(scheme)), scheme); } catch { throw new Error(`${source} is not a valid ${scheme} secret`); }
-    return { address: signer.address, scheme, source, signer };
+    try {
+      pair = make(keyring(scheme));
+      signer = signerOf(pair, scheme);
+    } catch { throw new Error(`${source} is not a valid ${scheme} secret`); }
+    return { address: signer.address, scheme, source, signer, pair };
   };
   if (o.hotkeyUri) return fromSecret((ring) => ring.addFromUri(o.hotkeyUri!), "--hotkey-uri");
   if (!explicitWallet) {
@@ -229,20 +245,53 @@ export async function loadHotkey(o: HotkeyOptions, needSigner: boolean, env: Nod
     }
     throw new Error(`could not read ${file} (${code ?? "error"})`);
   }
-  if (!needSigner) {
-    try {
-      const json = JSON.parse(data.toString("utf8")) as KeyfileJSON;
-      if (typeof json.ss58Address === "string" && isAddress(json.ss58Address)) {
-        if (!(json.cryptoType === undefined || json.cryptoType === null || json.cryptoType === 0 || json.cryptoType === 1)) {
-          throw new UnsupportedKeyTypeError(`${file} uses an unsupported key type; btauth/1 here signs with sr25519 or ed25519 hotkeys`);
-        }
-        const scheme2: BtauthScheme = json.cryptoType === 0 ? "ed25519" : "sr25519";
-        return { address: normalizeAddress(json.ss58Address), scheme: scheme2, source: file, btcliName };
-      }
-    } catch (error) {
-      if (error instanceof UnsupportedKeyTypeError) throw error;
-      /* otherwise fall through to the full parse for a precise error */
+  const { pair, signer } = await keypairFromKeyfile(data, file);
+  return { address: signer.address, scheme: signer.scheme, source: file, btcliName, signer, pair };
+}
+
+/**
+ * Resolves the hotkey. With `needSigner` false an SS58 `--hotkey`, or the
+ * address recorded in a hotkey file, is enough and no secret is parsed.
+ */
+export async function loadHotkey(o: HotkeyOptions, needSigner: boolean, env: NodeJS.ProcessEnv = process.env): Promise<LoadedHotkey> {
+  if (needSigner) {
+    const { pair: _pair, ...rest } = await loadHotkeyPair(o, env);
+    return rest;
+  }
+  if (isAddress(o.hotkey) && (o.hotkeyFile || o.hotkeyUri)) {
+    throw new Error("--hotkey is an SS58 address and cannot be combined with --hotkey-file or --hotkey-uri; pass one key source");
+  }
+  if (isAddress(o.hotkey)) {
+    return { address: normalizeAddress(o.hotkey), scheme: schemeOf(o.crypto), source: "--hotkey address" };
+  }
+  const explicitWallet = Boolean(o.wallet || o.hotkey || o.walletPath || o.hotkeyFile);
+  if (o.hotkeyUri || (!explicitWallet && (env.DITTO_HOTKEY_MNEMONIC?.trim() || env.DITTO_HOTKEY_SEED?.trim()))) {
+    const { pair: _pair, ...rest } = await loadHotkeyPair(o, env);
+    return rest;
+  }
+  const file = hotkeyFilePath(o, env);
+  const d = walletDefaults(o, env);
+  const btcliName = o.hotkeyFile ? undefined : { wallet: d.wallet, hotkey: d.hotkey };
+  let data: Buffer;
+  try { data = await readFile(file); } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT") {
+      throw new Error(`no btcli hotkey at ${file}. Create one with \`btcli wallet new-hotkey --wallet-name ${d.wallet} --hotkey ${d.hotkey}\`, pass --wallet/--hotkey, or set DITTO_HOTKEY_MNEMONIC`);
     }
+    throw new Error(`could not read ${file} (${code ?? "error"})`);
+  }
+  try {
+    const json = JSON.parse(data.toString("utf8")) as KeyfileJSON;
+    if (typeof json.ss58Address === "string" && isAddress(json.ss58Address)) {
+      if (!(json.cryptoType === undefined || json.cryptoType === null || json.cryptoType === 0 || json.cryptoType === 1)) {
+        throw new UnsupportedKeyTypeError(`${file} uses an unsupported key type; btauth/1 here signs with sr25519 or ed25519 hotkeys`);
+      }
+      const scheme2: BtauthScheme = json.cryptoType === 0 ? "ed25519" : "sr25519";
+      return { address: normalizeAddress(json.ss58Address), scheme: scheme2, source: file, btcliName };
+    }
+  } catch (error) {
+    if (error instanceof UnsupportedKeyTypeError) throw error;
+    /* otherwise fall through to the full parse for a precise error */
   }
   const { signer } = await signerFromKeyfile(data, file);
   return { address: signer.address, scheme: signer.scheme, source: file, btcliName, signer };
