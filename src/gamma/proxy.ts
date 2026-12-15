@@ -67,6 +67,8 @@ export interface GammaProxyConfig {
   emptyBalanceMessage?: string;
   /** Upstream request deadline in ms (default 30 minutes). */
   timeoutMs?: number;
+  /** Maximum request body bytes accepted before returning 413 (default 16 MiB). */
+  maxRequestBytes?: number;
   /** Injectable fetch for unit tests. */
   fetchImpl?: typeof fetch;
 }
@@ -151,16 +153,23 @@ function writeProxyError(
   res.end(payload);
 }
 
-async function readBodyBytes(req: http.IncomingMessage): Promise<Buffer> {
+async function readBodyBytes(req: http.IncomingMessage, maxBytes: number): Promise<Buffer> {
   const chunks: Buffer[] = [];
   let size = 0;
+  let tooLarge = false;
   for await (const chunk of req) {
     const buf = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : (chunk as Buffer);
     size += buf.length;
-    if (size > MAX_REQUEST_BYTES) {
-      throw Object.assign(new Error("request body exceeds maximum size"), { status: 413 });
+    if (tooLarge) continue;
+    if (size > maxBytes) {
+      tooLarge = true;
+      chunks.length = 0;
+      continue;
     }
     chunks.push(buf);
+  }
+  if (tooLarge) {
+    throw Object.assign(new Error("request body exceeds maximum size"), { status: 413 });
   }
   return Buffer.concat(chunks);
 }
@@ -227,6 +236,7 @@ export async function startGammaProxy(config: GammaProxyConfig): Promise<GammaPr
   const fetchImpl = config.fetchImpl ?? fetch;
   const emptyBalanceMessage = config.emptyBalanceMessage ?? EMPTY_BALANCE_MESSAGE;
   const timeoutMs = config.timeoutMs ?? DEFAULT_UPSTREAM_TIMEOUT_MS;
+  const maxRequestBytes = config.maxRequestBytes ?? MAX_REQUEST_BYTES;
   const activeControllers = new Set<AbortController>();
 
   const server = http.createServer(async (req, res) => {
@@ -261,7 +271,7 @@ export async function startGammaProxy(config: GammaProxyConfig): Promise<GammaPr
     let rawBody: Buffer | undefined;
     if (method !== "GET" && method !== "HEAD") {
       try {
-        rawBody = await readBodyBytes(req);
+        rawBody = await readBodyBytes(req, maxRequestBytes);
       } catch (err) {
         const status = (err as { status?: number }).status ?? 400;
         writeProxyError(
@@ -302,12 +312,18 @@ export async function startGammaProxy(config: GammaProxyConfig): Promise<GammaPr
       upstreamHeaders["x-ditto-harness-version"] = config.harnessVersion;
     }
 
-    const btauthHeaders = signRequest(client.signer, {
-      method,
-      url: upstreamUrl,
-      body: rawBody,
-      receiver: client.discovery.receiver,
-    });
+    let btauthHeaders: Record<string, string>;
+    try {
+      btauthHeaders = signRequest(client.signer, {
+        method,
+        url: upstreamUrl,
+        body: rawBody,
+        receiver: client.discovery.receiver,
+      });
+    } catch (err) {
+      writeProxyError(res, pathname, 502, "api_error", err instanceof Error ? err.message : "could not sign request");
+      return;
+    }
     Object.assign(upstreamHeaders, btauthHeaders);
 
     const controller = new AbortController();
@@ -317,6 +333,7 @@ export async function startGammaProxy(config: GammaProxyConfig): Promise<GammaPr
       if (!res.writableEnded) controller.abort();
     };
     res.on("close", onClose);
+    let streamingSse = false;
 
     try {
       const upstream = await fetchImpl(upstreamUrl, {
@@ -339,6 +356,7 @@ export async function startGammaProxy(config: GammaProxyConfig): Promise<GammaPr
       const isSse = upstream.ok && contentType.toLowerCase().includes("text/event-stream") && upstream.body !== null;
 
       if (isSse && upstream.body) {
+        streamingSse = true;
         const respHeaders = pickResponseHeaders(upstream.headers, true);
         res.writeHead(upstream.status, respHeaders);
         res.flushHeaders();
@@ -389,6 +407,12 @@ export async function startGammaProxy(config: GammaProxyConfig): Promise<GammaPr
       if (!res.headersSent) {
         writeProxyError(res, pathname, status, "api_error", message);
       } else if (!res.writableEnded) {
+        if (streamingSse) {
+          const error = isAnthropicPath(pathname)
+            ? { type: "error", error: { type: "api_error", message } }
+            : { error: { type: "api_error", code: "api_error", message } };
+          res.write(`event: error\ndata: ${JSON.stringify(error)}\n\n`);
+        }
         res.end();
       }
     } finally {

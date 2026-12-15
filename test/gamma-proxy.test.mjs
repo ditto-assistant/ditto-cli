@@ -506,6 +506,100 @@ test("startGammaProxy maps upstream 402 insufficient_balance to clear wire-nativ
   }
 });
 
+test("startGammaProxy returns 413 for oversized bodies, 502 on signer failure, and SSE error on mid-stream timeout", async () => {
+  let upstreamRelease;
+  const upstreamHold = new Promise((resolve) => { upstreamRelease = resolve; });
+  const upstreamServer = http.createServer(async (req, res) => {
+    for await (const _ of req) {}
+    res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
+    res.write('event: message_start\ndata: {"type":"message_start"}\n\n');
+    await upstreamHold;
+    if (!res.writableEnded) res.end();
+  });
+  await new Promise((resolve) => upstreamServer.listen(0, "127.0.0.1", resolve));
+  const upstreamBase = `http://127.0.0.1:${upstreamServer.address().port}`;
+  const discovery = {
+    servicesUrl: `${upstreamBase}/services.json`,
+    netuid: 118,
+    publishers: [BOB_SR],
+    receiver: BOB_SR,
+    openapiUrl: `${upstreamBase}/openapi.json`,
+    apiBase: upstreamBase,
+    balanceUrl: `${upstreamBase}/balance`,
+    paths: [],
+    allowUntrustedOrigin: true,
+  };
+
+  try {
+    // 1. Oversized request receives a clean HTTP 413 response rather than a connection reset.
+    const alice = await loadHotkey({ hotkeyUri: "//Alice" }, true);
+    const sizeProxy = await startGammaProxy({
+      client: { discovery, signer: alice.signer, hotkeyName: "alice" },
+      maxRequestBytes: 64,
+    });
+    try {
+      const big = await fetch(`${sizeProxy.baseUrl}/v1/messages`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${sizeProxy.token}`, "content-type": "application/json" },
+        body: JSON.stringify({ model: "claude-sonnet-5-5", messages: [{ role: "user", content: "x".repeat(512) }] }),
+      });
+      assert.equal(big.status, 413);
+      const err = await big.json();
+      assert.equal(err.type, "error");
+      assert.match(err.error.message, /maximum size/);
+    } finally {
+      await sizeProxy.close();
+    }
+
+    // 2. Signer failure returns HTTP 502 JSON without crashing the proxy.
+    const badSignerProxy = await startGammaProxy({
+      client: {
+        discovery,
+        signer: { address: ALICE_SR, scheme: "sr25519", sign() { throw new Error("hotkey locked"); } },
+        hotkeyName: "alice",
+      },
+    });
+    try {
+      const res = await fetch(`${badSignerProxy.baseUrl}/v1/messages`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${badSignerProxy.token}`, "content-type": "application/json" },
+        body: JSON.stringify({ model: "claude-sonnet-5-5", max_tokens: 16, messages: [{ role: "user", content: "hi" }] }),
+      });
+      assert.equal(res.status, 502);
+      const err = await res.json();
+      assert.equal(err.type, "error");
+      assert.match(err.error.message, /hotkey locked/);
+    } finally {
+      await badSignerProxy.close();
+    }
+
+    // 3. Mid-stream SSE timeout emits an explicit `event: error` frame before closing.
+    const timeoutProxy = await startGammaProxy({
+      client: { discovery, signer: alice.signer, hotkeyName: "alice" },
+      timeoutMs: 80,
+    });
+    try {
+      const res = await fetch(`${timeoutProxy.baseUrl}/v1/messages?beta=true`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${timeoutProxy.token}`, "content-type": "application/json" },
+        body: JSON.stringify({ model: "claude-sonnet-5-5", max_tokens: 16, stream: true, messages: [{ role: "user", content: "hi" }] }),
+      });
+      assert.equal(res.status, 200);
+      const body = await res.text();
+      assert.match(body, /event: message_start/);
+      assert.match(body, /event: error\ndata: \{.*"Ditto Router request timed out"/);
+    } finally {
+      await timeoutProxy.close();
+    }
+  } finally {
+    upstreamRelease();
+    await new Promise((resolve) => {
+      upstreamServer.closeAllConnections();
+      upstreamServer.close(() => resolve());
+    });
+  }
+});
+
 test("heyditto claude and codex --dry-run work with a hotkey login and never expose full SS58", async () => {
   const router = await startMockGammaRouter({ balanceUsd: "1.472146" });
   const home = tmpdir("heyditto-gamma-home-");
