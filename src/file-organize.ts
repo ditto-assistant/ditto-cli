@@ -127,14 +127,36 @@ export function resolvePlan(plan: Plan, files: OrganizeFile[]): ResolvedPlan {
     landing.set(key, m.file.id);
     if (occupied.has(key)) throw new Error(`${m.path} is already taken by another file; pick another name for ${m.file.id}`);
   }
-  // Moves into a path another move is vacating must run after it.
-  const order = new Map(out.moves.map((m, i) => [`${m.file.agent_id}\u0000${m.from}`, i]));
-  out.moves.sort((a, b) => {
-    const aWaits = order.has(`${a.file.agent_id}\u0000${a.path}`);
-    const bWaits = order.has(`${b.file.agent_id}\u0000${b.path}`);
-    return Number(aWaits) - Number(bWaits);
-  });
+  out.moves = dependencyOrder(out.moves);
   return out;
+}
+
+/**
+ * Orders moves so a move into a path another move vacates runs after that
+ * move, transitively (a chain a→b→c runs c's move first). Each destination is
+ * vacated by at most one move, so the dependencies form chains; a cycle (two
+ * files swapping names) cannot be applied one move at a time and is refused.
+ */
+function dependencyOrder(moves: PlannedMove[]): PlannedMove[] {
+  const key = (agent: string, p: string) => `${agent}\u0000${p}`;
+  const vacating = new Map(moves.map(m => [key(m.file.agent_id, m.from), m]));
+  const done = new Set<PlannedMove>();
+  const visiting = new Set<PlannedMove>();
+  const ordered: PlannedMove[] = [];
+  const visit = (m: PlannedMove) => {
+    if (done.has(m)) return;
+    if (visiting.has(m)) {
+      throw new Error(`moves into ${m.path} form a cycle; move one of those files through a temporary name first`);
+    }
+    visiting.add(m);
+    const blocker = vacating.get(key(m.file.agent_id, m.path));
+    if (blocker && blocker !== m) visit(blocker);
+    visiting.delete(m);
+    done.add(m);
+    ordered.push(m);
+  };
+  for (const m of moves) visit(m);
+  return ordered;
 }
 
 const NUMBERED = /^(.*?)[\s._\-#]*(?:track|part|lesson|chapter|episode|ep|session|section|clip|disc|cd|video|audio|module|unit|day|week)?[\s._\-#]*\(?\d+\)?$/i;

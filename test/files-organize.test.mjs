@@ -43,8 +43,15 @@ test("resolvePlan refuses unknown, duplicate, colliding and taken destinations",
   assert.throws(() => lib.resolvePlan({ moves: [{ id: "a", to: "Module 1", name: "c.mp3" }] }, files), /already taken/);
   assert.throws(() => lib.resolvePlan({ moves: [{ id: "a", to: "../up" }] }, files), /may not contain/);
   // A path freed by another move in the same plan is usable; that move runs first.
-  const swap = lib.resolvePlan({ moves: [{ id: "a", to: "", name: "b.mp3" }, { id: "b", to: "old" }] }, files);
-  assert.deepEqual(swap.moves.map(m => m.file.id), ["b", "a"]);
+  const freed = lib.resolvePlan({ moves: [{ id: "a", to: "", name: "b.mp3" }, { id: "b", to: "old" }] }, files);
+  assert.deepEqual(freed.moves.map(m => m.file.id), ["b", "a"]);
+  // A chain runs from its free end: c vacates b's target, b vacates a's.
+  const chain = lib.resolvePlan({ moves: [
+    { id: "a", to: "", name: "b.mp3" }, { id: "b", to: "Module 1", name: "c.mp3" }, { id: "c", to: "done" },
+  ] }, files);
+  assert.deepEqual(chain.moves.map(m => m.file.id), ["c", "b", "a"]);
+  // Swapping two names cannot be done one move at a time.
+  assert.throws(() => lib.resolvePlan({ moves: [{ id: "a", to: "", name: "b.mp3" }, { id: "b", to: "", name: "a.mp3" }] }, files), /cycle/);
   assert.throws(() => lib.parsePlan("{"), /valid JSON/);
   assert.throws(() => lib.parsePlan('{"moves":[]}'), /non-empty/);
   assert.throws(() => lib.parsePlan('{"moves":[{"id":"a"}]}'), /\.to/);
