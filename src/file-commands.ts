@@ -4,6 +4,7 @@ import type { WithMcp } from "./dittoconfig/commands.js";
 import type { McpCall } from "./dittoconfig/workflows.js";
 import { terminalSafe, terminalSafeJSON } from "./terminal-text.js";
 import { cmdToolsCall } from "./tools-commands.js";
+import { ApiError, apiFetch } from "./api.js";
 
 interface FileInfo {
   id: string;
@@ -120,6 +121,18 @@ export function registerFileCommands(
 ): void {
   const files = program.command("files").description("browse, read and copy Space files, or save and revise documents");
   addExamples(
+    format(files.command("trash <id>").description("move a Space file to the trash (restorable from the Space; it stops answering questions there). Needs a sign-in approved with --permission files:trash")
+      .requiredOption("--space <alias>", "Space alias, such as acme/research")
+      .option("--agent <id>", "agent the file belongs to (with --base-revision, skips the lookup)")
+      .option("--base-revision <n>", "only trash if the file is still at this revision"))
+      .action(async (id: string, o: Options) => {
+        const out = await trashFile(withMcp, id, o);
+        if (o.output === "json") process.stdout.write(terminalSafeJSON(out) + "\n");
+        else process.stdout.write(`moved ${field(id)} to the trash in ${field(o.space)} (restore it from the Space's trash)\n`);
+      }),
+    "heyditto files trash 3f1c... --space acme/course\nheyditto login --permission files:trash   # approve trashing once",
+  );
+  addExamples(
     format(files.command("list", { isDefault: true }).alias("ls").description("list one page of files across agents")
       .option("--space <alias>", "Space alias, such as acme/research", "main")
       .option("-q, --query <text>", "search file names and titles")
@@ -206,5 +219,54 @@ export function registerFileCommands(
     addExamples(command, update
       ? "  heyditto files update <id> --space acme --from plan.md --base-revision 2"
       : "  heyditto files save reports/plan.md --space acme --from plan.md");
+  }
+}
+
+interface SpaceRow { alias: string; kgId?: string }
+
+/** The Space Graph id behind a Space alias, from list_spaces (REST routes take ?kg=). */
+export async function spaceGraphID(call: McpCall, alias: string): Promise<string> {
+  const listed = await request<{ spaces?: SpaceRow[] }>(call, "list_spaces", {});
+  const row = (listed.spaces ?? []).find(s => s.alias === alias);
+  if (!row) throw new Error(`no Space ${JSON.stringify(alias)} among your spaces (heyditto files list --space <alias>)`);
+  if (!row.kgId || !row.kgId.startsWith("app_")) throw new Error(`${alias} is not a Space you can trash files in from the CLI`);
+  return row.kgId;
+}
+
+/** Finds a file's agent and current revision by paging list_space_files. */
+async function findFile(call: McpCall, space: string, id: string): Promise<FileInfo> {
+  let cursor: string | undefined;
+  for (let page = 0; page < 50; page++) {
+    const listed = await request<Page>(call, "list_space_files", { space, limit: 100, cursor });
+    const hit = (listed.items ?? []).find(f => f.id === id);
+    if (hit) return hit;
+    if (!listed.next_cursor) break;
+    cursor = listed.next_cursor;
+  }
+  throw new Error(`file ${id} not found in ${space}`);
+}
+
+/** Moves one Space file to the trash (restorable from the Space). */
+export async function trashFile(withMcp: WithMcp, id: string, options: { space: string; agent?: string; baseRevision?: string }): Promise<{ id: string; revision: number }> {
+  const space = required(options.space, "--space");
+  const fileID = required(id, "file ID");
+  const { kgID, agent, revision } = await withMcp(async call => {
+    const kgID = await spaceGraphID(call, space);
+    if (options.agent !== undefined && options.baseRevision !== undefined) {
+      return { kgID, agent: required(options.agent, "--agent"), revision: numberArg(options.baseRevision, "--base-revision") };
+    }
+    const file = await findFile(call, space, fileID);
+    return { kgID, agent: file.agent_id, revision: options.baseRevision !== undefined ? numberArg(options.baseRevision, "--base-revision") : file.revision };
+  });
+  try {
+    return await apiFetch<{ id: string; revision: number }>(
+      `/api/v5/agents/${encodeURIComponent(agent)}/artifacts/${encodeURIComponent(fileID)}/trash?kg=${encodeURIComponent(kgID)}`,
+      { method: "POST", body: { baseRevision: revision } },
+    );
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 403 && err.body.includes("cli_permission_required")) {
+      throw new Error("this sign-in may not move files to trash. Approve it once with: heyditto login --permission files:trash");
+    }
+    throw err;
   }
 }

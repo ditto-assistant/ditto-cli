@@ -1,10 +1,12 @@
-import { type DeviceIntent, type SelectedEndpoint, pollDeviceToken, requestDeviceCode } from "./api.js";
+import { type CLIPermission, type DeviceIntent, type SelectedEndpoint, pollDeviceToken, requestDeviceCode } from "./api.js";
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 export interface DeviceLoginHooks {
   /** Why the browser is being opened; the web page specializes its copy on it. */
   intent: DeviceIntent;
+  /** Permissions to ask for on the consent screen (e.g. files:trash). */
+  permissions?: CLIPermission[];
   /**
    * Endpoint the command already names (`--endpoint`). The page then shows
    * only that endpoint instead of a picker whose choice would be ignored.
@@ -48,7 +50,7 @@ function withParam(url: string, name: string, value: string): string {
  * server's interval (backing off on slow_down) until approval, denial, or expiry.
  */
 export async function deviceLogin(hooks: DeviceLoginHooks): Promise<DeviceLoginResult> {
-  const code = await requestDeviceCode({ intent: hooks.intent });
+  const code = await requestDeviceCode({ intent: hooks.intent, permissions: hooks.permissions });
   hooks.onCode(code.user_code, verificationLink(code, hooks.endpoint));
   const deadline = Date.now() + Math.max(30, code.expires_in || 600) * 1000;
   let interval = Math.max(2, code.interval || 5) * 1000;
