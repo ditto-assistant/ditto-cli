@@ -10,7 +10,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { verifyRequest } from "../dist/gamma/btauth.js";
-import { discover, UntrustedOriginError } from "../dist/gamma/client.js";
+import { discover, InsufficientBalanceError, signedFetch, UntrustedOriginError } from "../dist/gamma/client.js";
 import { loadHotkey } from "../dist/gamma/hotkey.js";
 import {
   adaptiveClaudeMaxOutputTokens,
@@ -912,5 +912,47 @@ test("heyditto claude --dry-run sets adaptive CLAUDE_CODE_MAX_OUTPUT_TOKENS for 
     assert.equal(JSON.parse(explicitDry.stdout).env.CLAUDE_CODE_MAX_OUTPUT_TOKENS, undefined);
   } finally {
     await router.close();
+  }
+});
+
+test("signedFetch 402 headline distinguishes positive, zero, and unknown balances including nested errors", async () => {
+  const alice = await loadHotkey({ hotkeyUri: "//Alice" }, true);
+  const cases = [
+    {
+      name: "flat positive balance",
+      body: { error: "insufficient_balance", message: "below hold", balance_usd: "1.32", available_usd: "1.32" },
+      want: /does not have enough available Ditto balance/,
+    },
+    {
+      name: "nested object error with positive balance",
+      body: { error: { code: "insufficient_balance", message: "below hold" }, balance_usd: "1.32" },
+      want: /does not have enough available Ditto balance/,
+    },
+    {
+      name: "explicit zero balance",
+      body: { error: "insufficient_balance", message: "used up", balance_usd: "0", available_usd: "0" },
+      want: /has no Ditto balance/,
+    },
+    {
+      name: "unknown balance omits empty claim",
+      body: { error: "insufficient_balance", message: "cannot pay" },
+      want: /could not pay for this request/,
+    },
+  ];
+  for (const tc of cases) {
+    const router = await startMockGammaRouter({ balanceUsd: "1.32", force402: true, body402: tc.body });
+    try {
+      const discovery = await discover({ servicesUrl: router.servicesUrl, allowUntrustedOrigin: true });
+      await assert.rejects(
+        () => signedFetch({ discovery, signer: alice.signer, hotkeyName: "alice" }, "POST", new URL(`${discovery.apiBase}/v1/chat/completions`), { model: "x", messages: [] }),
+        (err) => {
+          assert.ok(err instanceof InsufficientBalanceError, tc.name);
+          assert.match(err.message, tc.want, `${tc.name}: ${err.message}`);
+          return true;
+        },
+      );
+    } finally {
+      await router.close();
+    }
   }
 });

@@ -259,7 +259,12 @@ function parseError(text: string): { code?: string; message?: string; balanceUsd
     if (j.error == null && typeof j.code === "string") return { code: j.code, message: typeof j.message === "string" ? j.message : undefined, balanceUsd, availableUsd };
     if (j.error && typeof j.error === "object") {
       const e = j.error as { code?: unknown; type?: unknown; message?: unknown };
-      return { code: typeof e.code === "string" ? e.code : typeof e.type === "string" ? e.type : undefined, message: typeof e.message === "string" ? e.message : undefined };
+      return {
+        code: typeof e.code === "string" ? e.code : typeof e.type === "string" ? e.type : undefined,
+        message: typeof e.message === "string" ? e.message : undefined,
+        balanceUsd,
+        availableUsd,
+      };
     }
   } catch { /* not JSON */ }
   return {};
@@ -268,10 +273,13 @@ function parseError(text: string): { code?: string; message?: string; balanceUsd
 function insufficient(c: SignedClient, text: string): InsufficientBalanceError {
   const e = parseError(text);
   const server = e.message ?? "insufficient_balance";
+  const knownBalance = e.balanceUsd !== undefined || e.availableUsd !== undefined;
   const hasFunds = (e.balanceUsd ?? e.availableUsd ?? 0) > 0;
   const headline = hasFunds
     ? `This hotkey (${c.signer.address}) does not have enough available Ditto balance to pay for this request (HTTP 402 insufficient_balance).`
-    : `This hotkey (${c.signer.address}) has no Ditto balance to pay for this request (HTTP 402 insufficient_balance).`;
+    : knownBalance
+      ? `This hotkey (${c.signer.address}) has no Ditto balance to pay for this request (HTTP 402 insufficient_balance).`
+      : `This hotkey (${c.signer.address}) could not pay for this request (HTTP 402 insufficient_balance).`;
   return new InsufficientBalanceError([
     headline,
     `Ditto said: ${server}`,
