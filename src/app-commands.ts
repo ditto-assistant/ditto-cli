@@ -219,9 +219,6 @@ async function cmdAdminKeysCreate(ref: string, options: KeysCreateOptions & Scop
     preview: `Grant ${scopes.join(", ")}. Store ${prepared.secretName} in ${prepared.target.describe}.`,
   });
   const issued = await createAppAdminKey(appID, name, scopes);
-  if (!Number.isSafeInteger(issued?.id) || issued.id <= 0) {
-    throw new Error(`Missing valid key id. Inspect admin keys on ${appID} before retrying.`);
-  }
   const { id } = issued;
   let secretStored;
   try {

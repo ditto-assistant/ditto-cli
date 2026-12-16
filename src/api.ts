@@ -885,20 +885,36 @@ function adminKeyPath(appID: string): string {
 }
 
 export async function listAppAdminKeys(appID: string): Promise<AdminKeyMetadata[]> {
-  const { keys } = await apiFetch<{ keys: AdminKeyMetadata[] }>(adminKeyPath(appID));
+  const response = await apiFetch<{ keys: AdminKeyMetadata[] }>(adminKeyPath(appID));
+  if (response === undefined) return []; // HTTP 204
+  if (!Array.isArray(response?.keys)) throw new Error("Could not verify the list of admin keys.");
   // Keep a strict allowlist even when a server adds fields to the response.
-  return keys.map(({ id, name, scopes, createdAt, revoked, lastUsedAt, revokedAt }) =>
+  return response.keys.map(({ id, name, scopes, createdAt, revoked, lastUsedAt, revokedAt }) =>
     ({ id, name, scopes, createdAt, revoked, lastUsedAt, revokedAt }));
 }
 
 export async function createAppAdminKey(appID: string, name: string, scopes: string[]): Promise<{ id: number; key: string }> {
+  // Minting is not idempotent. Reconcile by the operator's stable label
+  // before every attempt. Never revoke a key without a confirmed mint ID.
+  const matchingIDs = async () => (await listAppAdminKeys(appID))
+    .filter(k => !k.revoked && k.name === name).map(k => k.id);
+  const existing = await matchingIDs();
+  if (existing.length) {
+    throw new Error(`An active admin key already uses this name (ID ${existing.join(", ")}). Check its secret store or choose a distinct name for rotation.`);
+  }
+  let detail = "";
   try {
-    return await apiFetch(adminKeyPath(appID), { method: "POST", body: { name, scopes } });
+    const issued = await apiFetch<{ id: number; key: string }>(adminKeyPath(appID), { method: "POST", body: { name, scopes } });
+    if (Number.isSafeInteger(issued?.id) && issued.id > 0) return issued;
   } catch (err) {
     // Error bodies and JSON parser diagnostics can contain one-time secrets.
-    const detail = err instanceof ApiError ? ` (HTTP ${err.status})` : "";
-    throw new Error(`Admin key creation failed${detail}. Check the owner permissions, scopes and existing keys before retrying.`);
+    if (err instanceof ApiError) detail = ` (HTTP ${err.status})`;
   }
+  const candidates = await matchingIDs().catch(() => []);
+  const recovery = candidates.length
+    ? `Matching active key IDs: ${candidates.join(", ")}. Review and revoke any undelivered key.`
+    : "Check the owner permissions, scopes and list of app admin keys before retrying.";
+  throw new Error(`Could not confirm admin key creation${detail}. ${recovery}`);
 }
 
 export async function revokeAppAdminKey(appID: string, id: number): Promise<void> {

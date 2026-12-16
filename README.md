@@ -416,7 +416,7 @@ heyditto apps admin-keys create "$APP_ID" --company "$COMPANY" --name server \
   --store github --secret DITTO_ADMIN_KEY --repo "$REPO" --yes --output json
 ```
 
-Grant only `admin:users:write` for user creation alone. Each mint creates a new key. Check the list before retrying and use `heyditto apps admin-keys revoke "$APP_ID" "$KEY_ID" --company "$COMPANY"` to retire a key. The [provisioning guide](https://developer.heyditto.ai/docs/apps) covers server requests. Keep the admin key on your server and separate from the OIDC client secret and customer MCP credentials.
+Grant only `admin:users:write` for user creation alone. Use a unique name for each active key. The CLI checks for a matching name before minting. Avoid concurrent requests with the same name. Check the list before retrying and use `heyditto apps admin-keys revoke "$APP_ID" "$KEY_ID" --company "$COMPANY"` to retire a key. The [provisioning guide](https://developer.heyditto.ai/docs/apps) covers server requests. Keep the admin key on your server and separate from the OIDC client secret and customer MCP credentials.
 
 ### HeyDitto Code, Tools, Apps, Teleport, Storage & Feedback
 

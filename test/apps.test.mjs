@@ -28,6 +28,7 @@ const ENDPOINT = { id: "11111111-1111-1111-1111-111111111111", slug: "screener",
 
 function startStub({ failRevoke = false, failMint = false } = {}) {
   const calls = [];
+  let minted;
   const server = http.createServer((req, res) => {
     let body = "";
     req.on("data", (c) => (body += c));
@@ -45,10 +46,11 @@ function startStub({ failRevoke = false, failMint = false } = {}) {
       if (u === "/api/v5/admin/apps?company=org-1") return json(200, { apps: [APP] });
       const base = `/api/v5/admin/apps/${APP.appID}`;
       const key = { id: 17, name: "server", scopes: ["admin:users:write"], createdAt: APP.createdAt, revoked: false };
-      if (u === `${base}/keys` && req.method === "GET") return json(200, { keys: [{ ...key, key: SECRET }] });
+      if (u === `${base}/keys` && req.method === "GET") return minted ? json(200, { keys: [{ ...minted, key: SECRET }] }) : json(204);
       if (u === `${base}/keys` && req.method === "POST") {
+        minted = { ...key, ...JSON.parse(body) };
         if (failMint) return json(500, { message: SECRET });
-        return json(200, { ...key, ...JSON.parse(body), key: SECRET, unexpected: SECRET });
+        return json(200, { ...minted, key: SECRET, unexpected: SECRET });
       }
       if (u === `${base}/keys/17/revoke` && req.method === "POST") {
         return failRevoke ? json(403, { message: SECRET }) : json(200, { id: 17, revoked: true });
@@ -288,7 +290,7 @@ test("apps admin-keys uses scoped keys and exposes only metadata, even in JSON",
   assert.ok(!(issued.stdout + issued.stderr).includes(SECRET));
   assert.equal(JSON.parse(issued.stdout).id, 17);
   assert.equal(stub.calls[0].url, "/api/v5/admin/apps?company=org-1");
-  assert.deepEqual(stub.calls[1].body, { name: "server", scopes: mint.at(-1).split(",") });
+  assert.deepEqual(stub.calls[2].body, { name: "server", scopes: mint.at(-1).split(",") });
   assert.equal(fake.writes()[0].stdin, SECRET);
   assert.ok(fake.writes()[0].args.includes("DITTO_ADMIN_KEY"));
   assert.ok(fake.calls().every(c => !c.args.join(" ").includes(SECRET)));
@@ -325,8 +327,13 @@ test("apps admin-keys revokes undelivered keys and never prints error bodies", a
     const out = await run([...mint, ...destination, "--yes"], { ...baseEnv(stub), ...fake.env({ FAKE_CLI_FAIL: "secret set" }) });
     assert.notEqual(out.code, 0);
     assert.ok(!(out.stdout + out.stderr).includes(SECRET));
-    if (scenario.failMint) assert.match(out.stderr, /HTTP 500/);
-    else {
+    if (scenario.failMint) {
+      assert.match(out.stderr, /HTTP 500.*Matching active key IDs: 17/);
+      const retry = await run([...mint, ...destination, "--yes"], { ...baseEnv(stub), ...fake.env() });
+      assert.notEqual(retry.code, 0);
+      assert.match(retry.stderr, /already uses this name/);
+      assert.equal(stub.calls.filter(c => c.method === "POST").length, 1);
+    } else {
       assert.match(stub.calls.at(-1).url, /keys\/17\/revoke$/);
       assert.match(out.stderr, scenario.failRevoke ? /admin-keys revoke .* 17/ : /revoked/i);
     }
