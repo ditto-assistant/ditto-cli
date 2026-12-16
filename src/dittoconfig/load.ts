@@ -62,8 +62,8 @@ const SERVER_TABLES = new Set(["review", "pentest", "workflow", "vault"]);
 /** `[review] updates`: "live" (default) or "final_only" (FB-133). */
 export const REVIEW_UPDATES = new Set(["live", "final_only"]);
 
-/** `[pentest] mode`: fail-closed sandbox mode. */
-export const PENTEST_MODES = new Set(["local_sandbox", "authorized_staging"]);
+/** `[pentest] mode`: fail-closed sandbox, staging, or read-only prod verification mode. */
+export const PENTEST_MODES = new Set(["local_sandbox", "authorized_staging", "authorized_prod_readonly"]);
 
 /** `[pentest] fault_modes`: supported adversarial fault conditions. */
 export const PENTEST_FAULT_MODES = new Set([

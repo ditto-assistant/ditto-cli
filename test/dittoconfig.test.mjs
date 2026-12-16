@@ -19,7 +19,7 @@ const { loadDittoConfig, DittoConfigError, DittoConfigNotFound, digest, summariz
  * added here first: Ditto Review reads it, and backend PR #2561 (the Go
  * package) is unmerged; carry it into that export when it lands.
  */
-const SCHEMA_SHA256 = "ca0bece92394f593c5331f3145b3954cd3bd5db480aace591597ad9b334f5aca";
+const SCHEMA_SHA256 = "3bddc6fa8111cb8ce07e0ef37e122cca6d9739dc0a9ea462b48506be5a4db595";
 
 async function repo(files) {
   const dir = await mkdtemp(path.join(os.tmpdir(), "dittoconfig-"));
@@ -129,6 +129,13 @@ test("[pentest] is validated as a server table without altering the teleport dig
   }));
   assert.equal(eff.config.pentest, undefined, "the backend reads [pentest]; this tool does not carry it");
   assert.equal(digest(eff), digest(plain), "adding [pentest] must not change the teleport digest");
+
+  const prodEff = await loadDittoConfig(await repo({
+    ".ditto/config.toml": VALID + `[pentest]\nenabled = true\nmode = "authorized_prod_readonly"\n`,
+    ...mise,
+  }));
+  assert.equal(prodEff.config.pentest, undefined);
+  assert.equal(digest(prodEff), digest(plain));
 
   await assert.rejects(loadDittoConfig(await repo({ ".ditto/config.toml": "version = 1\n[pentest]\nmode = 'production'\n" })), (e) => e instanceof DittoConfigError && e.field === "pentest.mode");
   await assert.rejects(loadDittoConfig(await repo({ ".ditto/config.toml": "version = 1\n[pentest]\nmax_minutes = 99\n" })), (e) => e instanceof DittoConfigError && e.field === "pentest.max_minutes");
