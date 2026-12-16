@@ -138,7 +138,8 @@
           "type": "string",
           "enum": [
             "local_sandbox",
-            "authorized_staging"
+            "authorized_staging",
+            "authorized_prod_readonly"
           ]
         },
         "authorized_targets": {

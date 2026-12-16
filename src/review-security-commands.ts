@@ -12,7 +12,7 @@ import { readStoredAuth } from "./store.js";
  * `agentic_pentest` feature flag and workspace manager permissions.
  */
 
-export const SECURITY_MODES = ["local_sandbox", "authorized_staging"] as const;
+export const SECURITY_MODES = ["local_sandbox", "authorized_staging", "authorized_prod_readonly"] as const;
 export type SecurityMode = (typeof SECURITY_MODES)[number];
 
 export const SECURITY_RUN_KINDS = ["manual", "fix"] as const;
@@ -125,9 +125,59 @@ interface SecurityRunOptions extends RepoTargetOptions {
   kind?: string;
 }
 
-interface SecurityStubsOptions extends ScopeOptions {
+export interface OrgSecurityRepoEntry {
+  repositoryId: string;
+  repoId: number;
+  installationId: number;
+  fullName: string;
+}
+
+export interface OrgSecurityPolicy {
+  scopeKey: string;
+  enabled: boolean;
+  mode: SecurityMode | string;
+  memoryKgId: string;
+  verifiedOrigins: string[];
+  prodDeniedPaths: string[];
+  prodMaxRps: number;
+  prodMaxRequests: number;
+  includeAllRepos: boolean;
+  includedRepoIds: number[];
+}
+
+export interface OrgSecurityStatusResponse {
+  policy: OrgSecurityPolicy;
+  repositories: OrgSecurityRepoEntry[];
+  selectedRepositories: OrgSecurityRepoEntry[];
+  runs: SecurityRun[];
+  verificationChallenge?: SecurityStatusResponse["verificationChallenge"];
+}
+
+export interface SecurityStubsOptions extends ScopeOptions {
   stub?: string;
   lang?: string;
+}
+
+interface OrgSecurityStatusOptions extends ScopeOptions {
+  limit?: string;
+  verifyOrigin?: string;
+}
+
+interface OrgSecuritySetOptions extends ScopeOptions {
+  enabled?: string;
+  mode?: string;
+  memorySpace?: string;
+  verifiedOrigins?: string;
+  prodDeniedPaths?: string;
+  prodMaxRps?: string;
+  prodMaxRequests?: string;
+  includeAllRepos?: string;
+  includedRepoIds?: string;
+}
+
+interface OrgSecurityRunOptions extends ScopeOptions {
+  mode?: string;
+  installationId?: string;
 }
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -337,6 +387,119 @@ export async function cmdReviewSecurityRunStatus(runId: string, options: ScopeOp
   process.stdout.write(`${lines.join("\n")}\n`);
 }
 
+export async function cmdReviewSecurityOrgStatus(options: OrgSecurityStatusOptions): Promise<void> {
+  const limit = options.limit !== undefined ? String(intFlag("--limit", options.limit, 1, 50)) : undefined;
+  const company = await resolveScope(options);
+  const out = await apiFetch<OrgSecurityStatusResponse>(
+    `/api/v5/review/pentest/org${buildQuery(company, {
+      limit,
+      verify_origin: options.verifyOrigin?.trim(),
+    })}`,
+  );
+  if (isJSON(options)) return writeJSON(out);
+
+  const p = out.policy;
+  const lines = [
+    `HeyDitto Whole-Org Security Review · ${p.scopeKey}`,
+    `  org opt-in        ${p.enabled ? "on" : "off"}`,
+    `  mode ceiling      ${p.mode || "local_sandbox"}`,
+    `  memory space      ${p.memoryKgId || "(none)"}`,
+    `  verified origins  ${p.verifiedOrigins.length ? p.verifiedOrigins.join(", ") : "(none)"}`,
+    `  prod guardrails   methods=GET/HEAD/OPTIONS  max_rps=${p.prodMaxRps}  max_requests=${p.prodMaxRequests}`,
+    `  prod denied paths ${p.prodDeniedPaths.length ? p.prodDeniedPaths.join(", ") : "(defaults)"}`,
+    `  repo scope        ${p.includeAllRepos ? "all enabled org repos" : `selected (${p.includedRepoIds.length})`} · active=${out.selectedRepositories.length}/${out.repositories.length}`,
+  ];
+  if (out.selectedRepositories.length) {
+    lines.push(`  in-scope repos    ${out.selectedRepositories.map((r) => r.fullName).join(", ")}`);
+  }
+  if (out.verificationChallenge) {
+    const ch = out.verificationChallenge;
+    lines.push("  origin challenge:");
+    if (ch.dnsTxtHost && ch.dnsTxtValue) lines.push(`    DNS TXT      ${ch.dnsTxtHost} -> ${ch.dnsTxtValue}`);
+    if (ch.wellKnownUrl) lines.push(`    Well-known   ${ch.wellKnownUrl}`);
+    lines.push(`    Token        ${ch.token}`);
+  }
+  if (out.runs.length) {
+    lines.push(`Recent runs (${out.runs.length}):`);
+    for (const run of out.runs) lines.push(formatRunLine(run));
+  } else {
+    lines.push("Recent runs: none");
+  }
+  process.stdout.write(`${lines.join("\n")}\n`);
+}
+
+export async function cmdReviewSecurityOrgSet(options: OrgSecuritySetOptions): Promise<void> {
+  const body: Record<string, unknown> = {};
+  if (options.enabled !== undefined) body.enabled = parseOnOff("--enabled", options.enabled);
+  if (options.mode !== undefined) {
+    const mode = options.mode.trim().toLowerCase();
+    if (!(SECURITY_MODES as readonly string[]).includes(mode)) {
+      throw new Error(`--mode must be ${SECURITY_MODES.join(", ")}`);
+    }
+    body.mode = mode;
+  }
+  if (options.memorySpace !== undefined) body.memoryKgId = options.memorySpace.trim();
+  if (options.verifiedOrigins !== undefined) {
+    const raw = options.verifiedOrigins.trim();
+    body.verifiedOrigins = raw ? raw.split(",").map((s) => s.trim()).filter(Boolean) : [];
+  }
+  if (options.prodDeniedPaths !== undefined) {
+    const raw = options.prodDeniedPaths.trim();
+    body.prodDeniedPaths = raw ? raw.split(",").map((s) => s.trim()).filter(Boolean) : [];
+  }
+  if (options.prodMaxRps !== undefined) body.prodMaxRps = intFlag("--prod-max-rps", options.prodMaxRps, 1, 10);
+  if (options.prodMaxRequests !== undefined) body.prodMaxRequests = intFlag("--prod-max-requests", options.prodMaxRequests, 1, 1000);
+  if (options.includeAllRepos !== undefined) body.includeAllRepos = parseOnOff("--include-all-repos", options.includeAllRepos);
+  if (options.includedRepoIds !== undefined) {
+    const raw = options.includedRepoIds.trim();
+    body.includedRepoIds = raw
+      ? raw.split(",").map((s) => intFlag("--included-repo-ids", s.trim(), 1, Number.MAX_SAFE_INTEGER))
+      : [];
+  }
+  if (Object.keys(body).length === 0) {
+    throw new Error("nothing to change; pass at least one flag (see `heyditto review security org set --help`)");
+  }
+  const company = await resolveScope(options);
+  const out = await apiFetch<{ policy: OrgSecurityPolicy }>(
+    `/api/v5/review/pentest/org${buildQuery(company)}`,
+    { method: "PATCH", body },
+  );
+  if (isJSON(options)) return writeJSON(out);
+  const p = out.policy;
+  process.stdout.write(
+    `Saved HeyDitto Whole-Org Security Review for ${p.scopeKey}:\n` +
+      `  org opt-in        ${p.enabled ? "on" : "off"}\n` +
+      `  mode ceiling      ${p.mode}\n` +
+      `  verified origins  ${p.verifiedOrigins.length ? p.verifiedOrigins.join(", ") : "(none)"}\n` +
+      `  prod guardrails   max_rps=${p.prodMaxRps}  max_requests=${p.prodMaxRequests}\n`,
+  );
+}
+
+export async function cmdReviewSecurityOrgRun(options: OrgSecurityRunOptions): Promise<void> {
+  const body: Record<string, unknown> = {};
+  if (options.mode !== undefined) {
+    const mode = options.mode.trim().toLowerCase();
+    if (!(SECURITY_MODES as readonly string[]).includes(mode)) {
+      throw new Error(`--mode must be ${SECURITY_MODES.join(", ")}`);
+    }
+    body.mode = mode;
+  }
+  if (options.installationId !== undefined) {
+    body.installationId = intFlag("--installation-id", options.installationId, 1, Number.MAX_SAFE_INTEGER);
+  }
+  const company = await resolveScope(options);
+  const out = await apiFetch<{ run: SecurityRun; repositories: OrgSecurityRepoEntry[] }>(
+    `/api/v5/review/pentest/org/runs${buildQuery(company)}`,
+    { method: "POST", body },
+  );
+  if (isJSON(options)) return writeJSON(out);
+  const r = out.run;
+  process.stdout.write(
+    `Queued HeyDitto Whole-Org Security Sweep (${r.mode}) across ${out.repositories.length} repos\n` +
+      `Run: ${r.id}\nStatus: ${r.status}\nRepos: ${out.repositories.map((repo) => repo.fullName).join(", ")}\n`,
+  );
+}
+
 export async function cmdReviewSecurityStubs(options: SecurityStubsOptions): Promise<void> {
   if (options.lang && !options.stub) {
     throw new Error("--stub is required when --lang is supplied");
@@ -402,7 +565,7 @@ export function registerReviewSecurityCommands(
         .description("configure server-side HeyDitto Security Review opt-in, mode ceiling, Space memory binding, or verified origins")
         .argument("[repository]", "owner/name (default: current checkout's GitHub origin)")
         .option("--enabled <on|off>", "enable or disable HeyDitto Security Review on this repository")
-        .addOption(new Option("--mode <mode>", "local_sandbox (offline loopback only) or authorized_staging").choices([...SECURITY_MODES]))
+        .addOption(new Option("--mode <mode>", "local_sandbox, authorized_staging, or authorized_prod_readonly").choices([...SECURITY_MODES]))
         .option("--memory-space <kg-id>", "bind a Space knowledge graph ID for payload-free findings (pass empty string to clear)")
         .option("--verified-origins <origins>", "comma-separated verified HTTPS staging origins (pass empty string to clear)")
         .option("--directory <directory>", "checkout directory for origin auto-detection (default: current directory)")
@@ -450,5 +613,55 @@ export function registerReviewSecurityCommands(
     ),
     `  heyditto review security stubs --org omniaura
   heyditto review security stubs --stub stripe --lang go --org omniaura`,
+  );
+
+  const org = security
+    .command("org")
+    .description("whole-organization multi-repo HeyDitto Security Review policy and sweeps");
+
+  addExamples(
+    scoped(
+      org
+        .command("status", { isDefault: true })
+        .description("show whole-org security policy, in-scope repositories, and recent runs")
+        .option("--limit <n>", "number of recent runs to return (1-50)")
+        .option("--verify-origin <origin>", "return the DNS TXT / /.well-known ownership challenge for an org HTTPS origin")
+        .action(cmdReviewSecurityOrgStatus),
+    ),
+    `  heyditto review security org status --org omniaura
+  heyditto review security org status --verify-origin https://api.heyditto.ai --org omniaura`,
+  );
+
+  addExamples(
+    scoped(
+      org
+        .command("set")
+        .description("configure whole-org multi-repo security review, verified staging/prod origins, and read-only prod guardrails")
+        .option("--enabled <on|off>", "enable or disable whole-org security sweeps")
+        .addOption(new Option("--mode <mode>", "local_sandbox, authorized_staging, or authorized_prod_readonly").choices([...SECURITY_MODES]))
+        .option("--memory-space <kg-id>", "bind an org Space knowledge graph ID for cross-repo findings")
+        .option("--verified-origins <origins>", "comma-separated ownership-verified HTTPS staging/prod origins")
+        .option("--prod-denied-paths <paths>", "comma-separated sensitive path prefixes blocked in authorized_prod_readonly")
+        .option("--prod-max-rps <n>", "max proxy requests per second in authorized_prod_readonly (1-10)")
+        .option("--prod-max-requests <n>", "max total target requests per run in authorized_prod_readonly (1-1000)")
+        .option("--include-all-repos <on|off>", "include every enabled repository in the org (default on)")
+        .option("--included-repo-ids <ids>", "comma-separated GitHub repo IDs when --include-all-repos is off")
+        .action(cmdReviewSecurityOrgSet),
+    ),
+    `  heyditto review security org set --enabled on --mode authorized_prod_readonly --verified-origins https://api.heyditto.ai --org omniaura
+  heyditto review security org set --enabled on --mode local_sandbox --include-all-repos on --org omniaura`,
+  );
+
+  addExamples(
+    scoped(
+      org
+        .command("run")
+        .description("queue an on-demand whole-organization multi-repo security sweep")
+        .addOption(new Option("--mode <mode>", "override mode within org ceiling").choices([...SECURITY_MODES]))
+        .option("--installation-id <id>", "target a specific GitHub App installation ID if multiple exist")
+        .action(cmdReviewSecurityOrgRun),
+    ),
+    `  heyditto review security org run --org omniaura
+  heyditto review security org run --mode authorized_prod_readonly --org omniaura`,
   );
 }

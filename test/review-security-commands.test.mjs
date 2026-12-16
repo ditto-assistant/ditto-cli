@@ -40,6 +40,18 @@ const RUN_SAMPLE = {
 function startStub() {
   const calls = [];
   let policy = { ...POLICY_BASE };
+  let orgPolicy = {
+    scopeKey: `company:${COMPANY.id}`,
+    enabled: false,
+    mode: "local_sandbox",
+    memoryKgId: "",
+    verifiedOrigins: [],
+    prodDeniedPaths: [],
+    prodMaxRps: 2,
+    prodMaxRequests: 120,
+    includeAllRepos: true,
+    includedRepoIds: [],
+  };
   const server = http.createServer((req, res) => {
     let raw = "";
     req.on("data", (chunk) => (raw += chunk));
@@ -95,6 +107,63 @@ function startStub() {
       }
       if (url.pathname === `/api/v5/review/pentest/runs/${RUN_ID}` && req.method === "GET") {
         return json(200, { run: { ...RUN_SAMPLE, status: "completed", conclusion: "success", findingsCount: 2, memoryWrittenCount: 2 } });
+      }
+      if (url.pathname === "/api/v5/review/pentest/org" && req.method === "GET") {
+        const repoEntry = {
+          repositoryId: REPO.id,
+          fullName: REPO.fullName,
+          githubRepoId: 101,
+          installationId: 5001,
+          pentestEnabled: true,
+          pentestMode: orgPolicy.mode,
+        };
+        const resp = {
+          policy: orgPolicy,
+          runs: [
+            {
+              ...RUN_SAMPLE,
+              id: "55555555-5555-5555-5555-555555555555",
+              triggerKind: "org_sweep",
+              mode: orgPolicy.mode,
+              orgScopeRepos: [repoEntry],
+            },
+          ],
+          repositories: [repoEntry],
+          selectedRepositories: [repoEntry],
+        };
+        const vo = url.searchParams.get("verify_origin");
+        if (vo) {
+          resp.verificationChallenge = {
+            origin: vo,
+            token: "ditto-pentest-org-verify-xyz",
+            dnsTxtHost: "_ditto-pentest.prod.example.com",
+            dnsTxtValue: "ditto-pentest-org-verify-xyz",
+            wellKnownUrl: `${vo}/.well-known/ditto-pentest.txt`,
+          };
+        }
+        return json(200, resp);
+      }
+      if (url.pathname === "/api/v5/review/pentest/org" && req.method === "PATCH") {
+        orgPolicy = { ...orgPolicy, ...parsed };
+        return json(200, { policy: orgPolicy });
+      }
+      if (url.pathname === "/api/v5/review/pentest/org/runs" && req.method === "POST") {
+        const repoEntry = {
+          repositoryId: REPO.id,
+          fullName: REPO.fullName,
+          githubRepoId: 101,
+          installationId: 5001,
+        };
+        return json(202, {
+          run: {
+            ...RUN_SAMPLE,
+            id: "66666666-6666-6666-6666-666666666666",
+            triggerKind: "org_sweep",
+            mode: parsed.mode ?? orgPolicy.mode,
+            orgScopeRepos: [repoEntry],
+          },
+          repositories: [repoEntry],
+        });
       }
       if (url.pathname === "/api/v5/review/pentest/stubs" && req.method === "GET") {
         const resp = {
@@ -210,6 +279,44 @@ test("heyditto review security status, set, run, run-status, stubs, and pentest 
     const badStub = await runCLI(stub.baseUrl, ["review", "security", "stubs", "--lang", "go", "--org", "omniaura"]);
     assert.notEqual(badStub.code, 0);
     assert.match(badStub.stderr, /--stub is required/);
+
+    const orgSet = await runCLI(stub.baseUrl, [
+      "review", "security", "org", "set",
+      "--enabled", "on", "--mode", "authorized_prod_readonly",
+      "--verified-origins", "https://prod.example.com",
+      "--prod-denied-paths", "/admin,/billing",
+      "--prod-max-rps", "3",
+      "--prod-max-requests", "150",
+      "--org", "omniaura",
+    ]);
+    assert.equal(orgSet.code, 0, orgSet.stderr);
+    assert.match(orgSet.stdout, /Saved HeyDitto Whole-Org Security Review for company:/);
+    assert.match(orgSet.stdout, /authorized_prod_readonly/);
+    const orgPatch = stub.calls.find((c) => c.method === "PATCH" && c.url.startsWith("/api/v5/review/pentest/org"));
+    assert.deepEqual(orgPatch.body, {
+      enabled: true,
+      mode: "authorized_prod_readonly",
+      verifiedOrigins: ["https://prod.example.com"],
+      prodDeniedPaths: ["/admin", "/billing"],
+      prodMaxRps: 3,
+      prodMaxRequests: 150,
+    });
+
+    const orgStatus = await runCLI(stub.baseUrl, [
+      "review", "security", "org", "status",
+      "--verify-origin", "https://prod.example.com",
+      "--org", "omniaura",
+    ]);
+    assert.equal(orgStatus.code, 0, orgStatus.stderr);
+    assert.match(orgStatus.stdout, /authorized_prod_readonly/);
+    assert.match(orgStatus.stdout, /max_rps=3\s+max_requests=150/);
+    assert.match(orgStatus.stdout, /ditto-pentest-org-verify-xyz/);
+
+    const orgRun = await runCLI(stub.baseUrl, [
+      "review", "security", "org", "run", "--mode", "authorized_prod_readonly", "--org", "omniaura",
+    ]);
+    assert.equal(orgRun.code, 0, orgRun.stderr);
+    assert.match(orgRun.stdout, /Queued HeyDitto Whole-Org Security Sweep \(authorized_prod_readonly\) across 1 repos/);
   } finally {
     await stub.close();
   }
