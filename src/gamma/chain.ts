@@ -11,6 +11,7 @@
  */
 import type { KeyringPair } from "@polkadot/keyring/types";
 import type { ApiPromise } from "@polkadot/api";
+import { installNodeWarningFilter } from "../node-warnings.js";
 
 export const DEFAULT_NETWORK = "finney";
 export const FINNEY_ENDPOINT = "wss://entrypoint-finney.opentensor.ai:443";
@@ -846,6 +847,7 @@ export async function getHotkeyOwnerOnApi(api: OwnerLookupApiLike, hotkey: strin
 /** Connects to Bittensor Subtensor via `@polkadot/api` and verifies gamma metadata. */
 export async function connectGammaChain(network?: string, env: NodeJS.ProcessEnv = process.env): Promise<GammaChain> {
   const endpoint = resolveNetworkEndpoint(network, env);
+  installNodeWarningFilter();
   const { ApiPromise, WsProvider } = await import("@polkadot/api");
   const provider = new WsProvider(endpoint, false);
 
