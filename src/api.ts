@@ -856,6 +856,72 @@ export function createApp(name: string, companyId?: string): Promise<DeveloperAp
   return apiFetch<DeveloperApp>(APPS, { method: "POST", body: { name, ...(companyId ? { companyId } : {}) } });
 }
 
+export interface AppProvisioning {
+  sponsorMemory: boolean;
+  allowMemoryLinks: boolean;
+}
+
+export async function appProvisioning(appID: string, policy?: AppProvisioning): Promise<AppProvisioning> {
+  const path = `${APPS}/${encodeURIComponent(appID)}/provisioning`;
+  const state = await apiFetch<AppProvisioning>(path, policy && { method: "PUT", body: policy });
+  if (typeof state?.sponsorMemory !== "boolean" || typeof state.allowMemoryLinks !== "boolean") {
+    throw new Error("Invalid app provisioning response. Check your app settings before retrying.");
+  }
+  return { sponsorMemory: state.sponsorMemory, allowMemoryLinks: state.allowMemoryLinks };
+}
+
+interface AdminKeyMetadata {
+  id: number;
+  name: string;
+  scopes: string[];
+  createdAt: string;
+  revoked: boolean;
+  lastUsedAt?: string;
+  revokedAt?: string;
+}
+
+function adminKeyPath(appID: string): string {
+  return `${APPS}/${encodeURIComponent(appID)}/keys`;
+}
+
+export async function listAppAdminKeys(appID: string): Promise<AdminKeyMetadata[]> {
+  const response = await apiFetch<{ keys: AdminKeyMetadata[] }>(adminKeyPath(appID));
+  if (response === undefined) return []; // HTTP 204
+  if (!Array.isArray(response?.keys)) throw new Error("Could not verify the list of admin keys.");
+  // Keep a strict allowlist even when a server adds fields to the response.
+  return response.keys.map(({ id, name, scopes, createdAt, revoked, lastUsedAt, revokedAt }) =>
+    ({ id, name, scopes, createdAt, revoked, lastUsedAt, revokedAt }));
+}
+
+export async function createAppAdminKey(appID: string, name: string, scopes: string[]): Promise<{ id: number; key: string }> {
+  // Minting is not idempotent. Reconcile by the operator's stable label
+  // before every attempt. Never revoke a key without a confirmed mint ID.
+  const matchingIDs = async () => (await listAppAdminKeys(appID))
+    .filter(k => !k.revoked && k.name === name).map(k => k.id);
+  const existing = await matchingIDs();
+  if (existing.length) {
+    throw new Error(`An active admin key already uses this name (ID ${existing.join(", ")}). Check its secret store or choose a distinct name for rotation.`);
+  }
+  let detail = "";
+  try {
+    const issued = await apiFetch<{ id: number; key: string }>(adminKeyPath(appID), { method: "POST", body: { name, scopes } });
+    if (Number.isSafeInteger(issued?.id) && issued.id > 0) return issued;
+  } catch (err) {
+    // Error bodies and JSON parser diagnostics can contain one-time secrets.
+    if (err instanceof ApiError) detail = ` (HTTP ${err.status})`;
+  }
+  const candidates = await matchingIDs().catch(() => []);
+  const recovery = candidates.length
+    ? `Matching active key IDs: ${candidates.join(", ")}. Review and revoke any undelivered key.`
+    : "Check the owner permissions, scopes and list of app admin keys before retrying.";
+  throw new Error(`Could not confirm admin key creation${detail}. ${recovery}`);
+}
+
+export async function revokeAppAdminKey(appID: string, id: number): Promise<void> {
+  const result = await apiFetch<{ id: number; revoked: boolean }>(`${adminKeyPath(appID)}/${id}/revoke`, { method: "POST" });
+  if (result?.id !== id || result.revoked !== true) throw new Error(`Could not verify revocation of key ${id}.`);
+}
+
 export interface AppPatch {
   name?: string;
   enabled?: boolean;

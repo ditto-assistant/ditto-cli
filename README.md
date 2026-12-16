@@ -392,6 +392,32 @@ heyditto vm forward "$id" --remote 5173 --local 5173              # loopback HTT
 heyditto vm new|list|info|stop|resume|extend|snapshot|rm|port|history|usage ...
 ```
 
+### Provision customer accounts
+
+Use an owner login or an authorized `DITTO_API_KEY` with `endpoints:read` and `endpoints:write`. Changing sponsorship also requires `billing:spend`. To request these permissions interactively, run `heyditto login --permission endpoints:read --permission endpoints:write --permission billing:spend`. A preauthorized key allows unattended setup.
+
+Select the organization UUID from `heyditto orgs list --output json`, or use `personal` to bill the app owner's own account. Reuse an existing app when available.
+
+```bash
+heyditto apps list --company "$COMPANY" --output json
+# Only if the app does not exist. Use app.appID from the result for APP_ID.
+heyditto apps create "Example" --company "$COMPANY" --output json
+heyditto apps provisioning show "$APP_ID" --company "$COMPANY" --output json
+heyditto apps admin-keys list "$APP_ID" --company "$COMPANY" --output json
+```
+
+The following example enables both controls and stores a server key as a GitHub Actions secret. Run it only after the owner approves the charges, memory links, and destination. Pass `off` to disable either control. Omit `--yes` for typed confirmation.
+
+```bash
+heyditto apps provisioning set "$APP_ID" --company "$COMPANY" \
+  --sponsor-memory on --allow-memory-links on --yes --output json
+heyditto apps admin-keys create "$APP_ID" --company "$COMPANY" --name server \
+  --scopes admin:users:write,admin:agents:write,admin:memory-links:write \
+  --store github --secret DITTO_ADMIN_KEY --repo "$REPO" --yes --output json
+```
+
+Grant only `admin:users:write` for user creation alone. Use a unique name for each active key. The CLI checks for a matching name before minting. Avoid concurrent requests with the same name. Check the list before retrying and use `heyditto apps admin-keys revoke "$APP_ID" "$KEY_ID" --company "$COMPANY"` to retire a key. The [provisioning guide](https://developer.heyditto.ai/docs/apps) covers server requests. Keep the admin key on your server and separate from the OIDC client secret and customer MCP credentials.
+
 ### HeyDitto Code, Tools, Apps, Teleport, Storage & Feedback
 
 ```bash
@@ -402,7 +428,7 @@ heyditto code settle <thread-id> | unsettle <thread-id> | prs <thread-id> [--ref
 heyditto tools [servers] [--endpoint <slug> | --personal] [--json]
 heyditto tools list [server] [--search <q>] [--endpoint <slug> | --personal] | describe <server> <tool> | call <server> <tool> [--arg k=v] [--download <path>] | read-resource <server> <uri> [--download <path>] | refresh [server] [--all]
 heyditto tools policy [show | set --approval-mode off|warn|park --add-auto-approve 'discord_*' --add-deny '...' --client-approvals] [--json]
-heyditto apps list|create|show|update|oidc|icon|origins|secret|consent|endpoints ...
+heyditto apps list|create|show|update|oidc|icon|origins|secret|consent|endpoints|provisioning|admin-keys ...
 heyditto teleport [path] [--cloud | --cloud-local --host <id> --harness pi|claude-code|codex]
 heyditto teleport push|pull|list|status|verify|generations|targets|plan|archive|rm ...
 heyditto teleport handoff [--job <id>|--thread <id>|--capsule <ref>|--session <id>] --target host|cloud|cloud_local [--host <id> --harness pi|claude-code|codex]
