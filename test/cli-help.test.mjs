@@ -111,6 +111,22 @@ test("new MCP-backed command help is exposed", () => {
   assert.match(result.stdout, /aggregate\|aggregate_memories/);
 });
 
+test("archive commands are exposed and validate before auth", () => {
+  const help = run(["--help"]);
+  assert.equal(help.status, 0);
+  assert.match(help.stdout, /archive\|archive_memory/);
+  assert.match(help.stdout, /unarchive\|unarchive_memory/);
+  const archiveHelp = run(["archive", "--help"]);
+  assert.equal(archiveHelp.status, 0);
+  assert.match(archiveHelp.stdout, /Restore with 'heyditto unarchive'/);
+  const missing = run(["archive"]);
+  assert.notEqual(missing.status, 0);
+  assert.match(missing.stderr, /missing required argument/);
+  const both = run(["my-memories", "--archived", "--include-archived"]);
+  assert.notEqual(both.status, 0);
+  assert.match(both.stderr, /only one of --archived or --include-archived/);
+});
+
 test("graph sharing help exposes enable and disable", () => {
   const result = run(["graph-sharing", "--help"]);
   assert.equal(result.status, 0);

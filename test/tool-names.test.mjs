@@ -68,6 +68,10 @@ test("commands call current MCP tool and argument names", async () => {
     [["aggregate", "source", "--kg", "work"], "aggregate_memories", { space: "work" }],
     [["subject-edges", "subj-1", "--kg", "work"], "get_subject_edges", { space: "work" }],
     [["delete", "mem-1", "--confirm", "--kg", "work"], "delete_memory", { space: "work" }],
+    [["archive", "mem-1", "mem-2", "--kg", "work"], "set_memory_archived", { space: "work", archived: true, memoryIds: ["mem-1", "mem-2"] }],
+    [["unarchive", "mem-1"], "set_memory_archived", { archived: false, memoryIds: ["mem-1"] }],
+    [["my-memories", "--archived"], "list_memories", { archived: "only" }],
+    [["list", "--include-archived"], "list_memories", { archived: "include" }],
   ];
   try {
     for (const [args, tool, wantArgs] of cases) {
@@ -81,7 +85,7 @@ test("commands call current MCP tool and argument names", async () => {
       for (const legacy of LEGACY_ARGS) {
         assert.ok(!(legacy in (call.arguments ?? {})), `${args.join(" ")} sent deprecated argument ${legacy}`);
       }
-      for (const [k, v] of Object.entries(wantArgs ?? {})) assert.equal(call.arguments[k], v, `${args.join(" ")} ${k}`);
+      for (const [k, v] of Object.entries(wantArgs ?? {})) assert.deepEqual(call.arguments[k], v, `${args.join(" ")} ${k}`);
     }
   } finally {
     server.closeAllConnections();
