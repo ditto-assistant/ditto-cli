@@ -944,7 +944,7 @@ test("cmdGammaFund forwards --accept-terms and --bind, and prints summary even w
   withTempConfigDir(t, root);
   const wallets = makeWallet(root);
 
-  // 1. Hotkey accounts ON, default --no-bind, --accept-terms passed -> accepts terms, does not bind, exit 0.
+  // 1. Hotkey accounts ON, default --no-bind, --accept-terms passed -> accepts terms concisely (no body), does not bind, exit 0.
   const s1 = await mockDittoServer(t, {
     routes: true,
     balanceSequence: [
@@ -960,10 +960,12 @@ test("cmdGammaFund forwards --accept-terms and --bind, and prints summary even w
   }, cap1.io, {}, { connectChain: async () => m1.chain, pollIntervalMs: 1 });
   assert.equal(s1.state.bound, false);
   assert.equal(s1.state.accepted, true);
+  assert.match(cap1.stderr, /Accepted Ditto Terms 2026-12-01 \(https:\/\/heyditto\.ai\/terms\) and AI processing notice v4 \(https:\/\/heyditto\.ai\/ai\) at 2026-12-15T12:00:00Z\./);
+  assert.doesNotMatch(cap1.stderr, /Short terms\.|Short AI notice\.|Ditto Terms of Service, version/);
   assertNoFullSS58(cap1.stdout);
   assertNoFullSS58(cap1.stderr);
 
-  // 2. --bind + --accept-terms passed -> binds with wallet coldkey, accepts terms, no full SS58 in default output.
+  // 2. --bind + --accept-terms passed on a TTY -> binds with wallet coldkey, accepts terms concisely (no body, no prompt), no full SS58 in default output.
   const s2 = await mockDittoServer(t, {
     routes: true,
     balanceSequence: [
@@ -972,7 +974,7 @@ test("cmdGammaFund forwards --accept-terms and --bind, and prints summary even w
     ],
   });
   const m2 = mockChain();
-  const cap2 = captureIO({ isTTY: false });
+  const cap2 = captureIO({ isTTY: true });
   await cmdGammaFund("2", {
     wallet: "demo", hotkey: "ditto", walletPath: wallets, services: s2.services,
     allowUntrustedOrigin: true, yes: true, bind: true, acceptTerms: true,
@@ -980,10 +982,12 @@ test("cmdGammaFund forwards --accept-terms and --bind, and prints summary even w
   assert.equal(s2.state.bound, true);
   assert.equal(s2.state.coldkey, CHARLIE_SR);
   assert.equal(s2.state.accepted, true);
+  assert.match(cap2.stderr, /Accepted Ditto Terms 2026-12-01 \(https:\/\/heyditto\.ai\/terms\) and AI processing notice v4 \(https:\/\/heyditto\.ai\/ai\) at 2026-12-15T12:00:00Z\./);
+  assert.doesNotMatch(cap2.stderr, /Short terms\.|Short AI notice\.|Ditto Terms of Service, version/);
   assertNoFullSS58(cap2.stdout);
   assertNoFullSS58(cap2.stderr);
 
-  // 3. Hotkey accounts ON, non-TTY without --accept-terms -> STILL prints summary and sets exitCode = 2.
+  // 3. Hotkey accounts ON, non-TTY without --accept-terms -> STILL prints summary and sets exitCode = 2; keeps links without body.
   const s3 = await mockDittoServer(t, {
     routes: true,
     balanceSequence: [
@@ -1002,11 +1006,35 @@ test("cmdGammaFund forwards --accept-terms and --bind, and prints summary even w
     }, cap3.io, {}, { connectChain: async () => m3.chain, pollIntervalMs: 1 });
     assert.equal(process.exitCode, 2);
     assert.match(cap3.stdout, /Balance: \$2\.00/);
+    assert.match(cap3.stderr, /Ditto Terms of Service, version 2026-12-01: https:\/\/heyditto\.ai\/terms/);
+    assert.match(cap3.stderr, /AI processing notice, version v4: https:\/\/heyditto\.ai\/ai/);
+    assert.match(cap3.stderr, /heyditto terms accept --accept-terms/);
+    assert.doesNotMatch(cap3.stderr, /Short terms\.|Short AI notice\./);
     assertNoFullSS58(cap3.stdout);
     assertNoFullSS58(cap3.stderr);
   } finally {
     process.exitCode = prevExit;
   }
+
+  // 4. --accept-terms with --output json records only the single concise line in login.notes (no terms body).
+  const s4 = await mockDittoServer(t, {
+    routes: true,
+    balanceSequence: [
+      { credited_usd: "0.00", used_usd: "0.00", remaining_usd: "0.00" },
+      { credited_usd: "2.00", used_usd: "0.00", remaining_usd: "2.00" },
+    ],
+  });
+  const m4 = mockChain();
+  const cap4 = captureIO({ isTTY: false });
+  await cmdGammaFund("2", {
+    wallet: "demo", hotkey: "ditto", walletPath: wallets, services: s4.services,
+    allowUntrustedOrigin: true, yes: true, acceptTerms: true, output: "json",
+  }, cap4.io, {}, { connectChain: async () => m4.chain, pollIntervalMs: 1 });
+  assert.equal(cap4.stderr, "");
+  const jsonOut = JSON.parse(cap4.stdout);
+  assert.deepEqual(jsonOut.login.notes, [
+    "Accepted Ditto Terms 2026-12-01 (https://heyditto.ai/terms) and AI processing notice v4 (https://heyditto.ai/ai) at 2026-12-15T12:00:00Z.",
+  ]);
 });
 
 test("cmdGammaFund reports mint tx hash and allows rerun ONLY when spend_gamma is proven rejected or reverted", async (t) => {

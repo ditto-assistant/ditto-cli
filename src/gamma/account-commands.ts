@@ -128,22 +128,49 @@ export async function accountAPIFor(credential: Credential): Promise<AccountAPI>
 
 const TERMS_TEXT_MAX = 4000;
 
+/** Server-supplied text collapsed onto one safe line (empty when absent or blank). */
+function singleLine(value: unknown, max: number): string {
+  return terminalSafe(value, max).replace(/\s+/g, " ").trim();
+}
+
+/** The versions and links of the current terms, without the body text. */
+export function termsLinks(doc: TermsDocument): string {
+  const tosVersion = singleLine(doc.tosVersion, 100);
+  const tosUrl = singleLine(doc.tosUrl, 500);
+  const aiVersion = singleLine(doc.aiConsentVersion, 100);
+  const aiUrl = singleLine(doc.aiConsentUrl, 500);
+  const lines = [
+    `Ditto Terms of Service${tosVersion ? `, version ${tosVersion}` : ""}${tosUrl ? `: ${tosUrl}` : ""}`,
+    `AI processing notice${aiVersion ? `, version ${aiVersion}` : ""}${aiUrl ? `: ${aiUrl}` : ""}`,
+  ];
+  return `${lines.join("\n")}\n`;
+}
+
 /** The notice shown before an acceptance: versions, links and the server's short text. */
 export function termsNotice(doc: TermsDocument): string {
-  const lines = [
-    `Ditto Terms of Service, version ${terminalSafe(doc.tosVersion, 100)}${doc.tosUrl ? `: ${terminalSafe(doc.tosUrl, 500)}` : ""}`,
-    `AI processing notice, version ${terminalSafe(doc.aiConsentVersion, 100)}${doc.aiConsentUrl ? `: ${terminalSafe(doc.aiConsentUrl, 500)}` : ""}`,
-  ];
+  const lines = termsLinks(doc).trimEnd().split("\n");
   // Never let a cut-off text pass for the whole thing before an acceptance.
   const body = (raw: string | undefined, url: string | undefined) => {
     const safe = terminalSafe(raw, TERMS_TEXT_MAX).trim();
     if (!safe) return;
     lines.push("", safe);
-    if ((raw?.length ?? 0) > TERMS_TEXT_MAX) lines.push(url ? "[text shortened here; read the full text at the link above]" : "[text shortened here; the server gave no link to the full text]");
+    if ((raw?.length ?? 0) > TERMS_TEXT_MAX) lines.push(singleLine(url, 500) ? "[text shortened here; read the full text at the link above]" : "[text shortened here; the server gave no link to the full text]");
   };
   body(doc.tosText, doc.tosUrl);
   body(doc.aiConsentText, doc.aiConsentUrl);
   return `${lines.join("\n")}\n`;
+}
+
+/** One-line confirmation printed after recording a terms acceptance. */
+export function termsAcceptedLine(doc: TermsDocument, acceptedAt?: string): string {
+  const tosVersion = singleLine(doc.tosVersion, 100);
+  const tosUrl = singleLine(doc.tosUrl, 500);
+  const aiVersion = singleLine(doc.aiConsentVersion, 100);
+  const aiUrl = singleLine(doc.aiConsentUrl, 500);
+  const at = singleLine(acceptedAt, 60);
+  const tos = `Ditto Terms${tosVersion ? ` ${tosVersion}` : ""}${tosUrl ? ` (${tosUrl})` : ""}`;
+  const ai = `AI processing notice${aiVersion ? ` ${aiVersion}` : ""}${aiUrl ? ` (${aiUrl})` : ""}`;
+  return `Accepted ${tos} and ${ai}${at ? ` at ${at}` : ""}.\n`;
 }
 
 /** What to run when the terms are still open; the exact next command. */
@@ -154,19 +181,20 @@ export function termsInstructions(): string {
 }
 
 /**
- * Shows the current terms and records an acceptance: typed `I agree` on a
- * terminal (method cli-prompt), or --accept-terms (method cli-flag). Without
- * a terminal and without the flag nothing is accepted. Returns whether the
- * account accepted.
+ * Records a terms acceptance: typed `I agree` on a terminal (method
+ * cli-prompt, after showing the full terms text), or --accept-terms (method
+ * cli-flag, printing only one concise line with versions and links). Without
+ * a terminal and without the flag, prints the links and instructions and
+ * accepts nothing. Returns whether the account accepted.
  */
 export async function acceptTermsFlow(api: AccountAPI, o: { acceptTerms?: boolean }, io: PromptIO): Promise<boolean> {
   const doc = await api.currentTerms();
   if (!doc?.tosId || !doc.aiConsentVersion) throw new Error("the server's current terms are missing their tosId or aiConsentVersion");
-  io.err(termsNotice(doc));
   let method: "cli-prompt" | "cli-flag";
   if (o.acceptTerms) {
     method = "cli-flag";
   } else if (io.isTTY) {
+    io.err(termsNotice(doc));
     const answer = (await io.ask('\nType "I agree" to accept both for this account (anything else cancels): ')).trim();
     if (answer.toLowerCase() !== "i agree") {
       io.err(`Not accepted.\n${termsInstructions()}`);
@@ -174,12 +202,12 @@ export async function acceptTermsFlow(api: AccountAPI, o: { acceptTerms?: boolea
     }
     method = "cli-prompt";
   } else {
-    io.err(`\nNo terminal to ask on, and --accept-terms was not given, so nothing was accepted.\n${termsInstructions()}`);
+    io.err(`${termsLinks(doc)}\nNo terminal to ask on, and --accept-terms was not given, so nothing was accepted.\n${termsInstructions()}`);
     return false;
   }
   const res = await api.acceptTerms({ tosId: doc.tosId, aiConsentVersion: doc.aiConsentVersion, method });
   if (!res?.accepted) throw new Error("the server did not record the acceptance");
-  io.err(`Accepted Terms of Service ${terminalSafe(doc.tosVersion, 100)} and AI processing notice ${terminalSafe(doc.aiConsentVersion, 100)}${res.acceptedAt ? ` at ${terminalSafe(res.acceptedAt, 60)}` : ""}.\n`);
+  io.err(termsAcceptedLine(doc, res.acceptedAt));
   return true;
 }
 
@@ -479,7 +507,7 @@ export async function cmdHotkeyLogin(o: HotkeyLoginOptions, io: PromptIO = proce
 
 /** A requester-chosen field on one line, so it cannot draw fake lines above the prompt. */
 function oneLine(value: unknown, max: number): string {
-  return terminalSafe(value, max).replace(/\s+/g, " ").trim() || "unknown";
+  return singleLine(value, max) || "unknown";
 }
 
 function when(iso: string | null | undefined): string {
