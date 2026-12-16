@@ -2,6 +2,11 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { Command, Option } from "commander";
 import {
+  type AppProvisioning,
+  appProvisioning,
+  createAppAdminKey,
+  listAppAdminKeys,
+  revokeAppAdminKey,
   type AppAccess,
   type AppClientType,
   type AppEndpoint,
@@ -31,6 +36,7 @@ import {
   verifyCallbackOrigin,
 } from "./api.js";
 import { type KeysCreateOptions, confirmTyped, isJSON, printTable, shorthandsOf } from "./commands.js";
+import { terminalSafe } from "./terminal-text.js";
 import { STORE_IDS, VERCEL_TARGETS, deliver, selectStore } from "./secret-stores/index.js";
 
 /**
@@ -170,6 +176,80 @@ function addStoreOptions(command: Command, defaultSecret: string): Command {
 }
 
 // ---------------------------------------------------------------------------
+
+async function cmdAppsProvisioning(ref: string, options: ScopeOptions & { yes?: boolean }, policy?: AppProvisioning): Promise<void> {
+  const { appID } = await findApp(ref, options.company);
+  if (policy) {
+    const cost = policy.sponsorMemory ? "The app owner pays for provisioned memory usage." : "Memory sponsorship will be disabled.";
+    await confirmTyped({
+      action: `update customer provisioning for ${appID}`, expected: appID, label: "the app id", yes: options.yes,
+      preview: `${cost} Customer memory links will be ${policy.allowMemoryLinks ? "enabled" : "disabled"}.`,
+    });
+  }
+  const current = await appProvisioning(appID, policy);
+  if (policy && (current.sponsorMemory !== policy.sponsorMemory || current.allowMemoryLinks !== policy.allowMemoryLinks)) {
+    throw new Error("The saved provisioning settings differ from the request. Check apps provisioning show before retrying.");
+  }
+  if (isJSON(options)) return writeJSON({ appID, ...current });
+  process.stdout.write(`${appID}\n  Sponsor memory: ${current.sponsorMemory ? "on" : "off"}\n  Allow memory links: ${current.allowMemoryLinks ? "on" : "off"}\n`);
+}
+
+async function cmdAdminKeysList(ref: string, options: ScopeOptions): Promise<void> {
+  const { appID } = await findApp(ref, options.company);
+  const keys = await listAppAdminKeys(appID);
+  if (isJSON(options)) return writeJSON({ appID, keys });
+  if (!keys.length) {
+    process.stdout.write(`No admin keys for ${appID}.\n`);
+    return;
+  }
+  printTable(["ID", "NAME", "STATUS", "SCOPES"], keys.map(k => [String(k.id), terminalSafe(k.name), k.revoked ? "revoked" : "active", terminalSafe(k.scopes.join(", "))]));
+}
+
+async function cmdAdminKeysCreate(ref: string, options: KeysCreateOptions & ScopeOptions & { name: string; scopes: string }): Promise<void> {
+  const name = options.name.trim();
+  const scopes = [...new Set(options.scopes.split(",").map(s => s.trim()))];
+  if (!name) throw new Error("Provide a non-empty --name for the key.");
+  if (scopes.some(s => !/^admin:[a-z-]+(?::[a-z-]+)*$/.test(s))) {
+    throw new Error("Provide explicit comma-separated admin scopes such as admin:users:write. Wildcards are not accepted.");
+  }
+  const prepared = prepareSecretStore(options, "DITTO_ADMIN_KEY");
+  const { appID } = await findApp(ref, options.company);
+  await confirmTyped({
+    action: `mint an admin key for ${appID}`, expected: appID, label: "the app id", yes: options.yes,
+    preview: `Grant ${scopes.join(", ")}. Store ${prepared.secretName} in ${prepared.target.describe}.`,
+  });
+  const issued = await createAppAdminKey(appID, name, scopes);
+  if (!Number.isSafeInteger(issued?.id) || issued.id <= 0) {
+    throw new Error(`Missing valid key id. Inspect admin keys on ${appID} before retrying.`);
+  }
+  const { id } = issued;
+  let secretStored;
+  try {
+    if (typeof issued.key !== "string" || !issued.key.trim()) throw new Error("Missing key.");
+    secretStored = deliverPrepared(prepared, issued.key, "the admin key");
+  } catch {
+    // A store CLI can echo its input to stderr. Never propagate that failure.
+    try {
+      await revokeAppAdminKey(appID, id);
+    } catch {
+      const company = options.company ? ` --company ${options.company}` : "";
+      throw new Error(`Could not store or confirm revocation of admin key ${id}. Run heyditto apps admin-keys revoke ${appID} ${id}${company} immediately.`);
+    }
+    throw new Error(`Could not store the admin key. Revoked key ${id} on ${appID}.`);
+  }
+  if (isJSON(options)) return writeJSON({ appID, id, name, scopes, secretStored });
+  process.stdout.write(`Created admin key ${id} for ${appID}.\n`);
+}
+
+async function cmdAdminKeysRevoke(ref: string, keyID: string, options: ScopeOptions & { yes?: boolean }): Promise<void> {
+  const id = Number(keyID);
+  if (!/^[1-9]\d*$/.test(keyID) || !Number.isSafeInteger(id)) throw new Error("Provide a positive numeric admin key id.");
+  const { appID } = await findApp(ref, options.company);
+  await confirmTyped({ action: `revoke admin key ${id} on ${appID}`, expected: keyID, label: "the key id", yes: options.yes });
+  await revokeAppAdminKey(appID, id);
+  if (isJSON(options)) return writeJSON({ appID, id, revoked: true });
+  process.stdout.write(`Revoked admin key ${id} on ${appID}.\n`);
+}
 
 export async function cmdAppsList(options: ScopeOptions): Promise<void> {
   const apps = await listApps(options.company);
@@ -587,8 +667,28 @@ export async function cmdReceipts(options: { output?: string; leg?: string; app?
 }
 
 export function registerAppCommands(program: Command, addExamples: (command: Command, examples: string) => Command, outputOption: () => Option): void {
-  const apps = program.command("apps").description("developer apps: Sign in with Ditto, branded consent and app-owned Router endpoints");
+  const apps = program.command("apps").description("developer apps, provisioning, admin keys, Sign in with Ditto and Router endpoints");
   const companyOption = () => new Option("--company <id>", "developer company (organization) the app belongs to; default: your developer company");
+
+  const scoped = (cmd: Command) => cmd.argument("<app>", "app id, slug or unique name").addOption(companyOption()).addOption(outputOption());
+  const provisioning = apps.command("provisioning").description("owner settings for app-managed customer memory");
+  scoped(provisioning.command("show").description("show sponsorship and customer memory link settings")).action((ref, options) => cmdAppsProvisioning(ref, options));
+  scoped(provisioning.command("set").description("set both owner controls (requires billing:spend)"))
+    .addOption(new Option("--sponsor-memory <state>", "charge the owning account for provisioned memory").choices(["on", "off"]).makeOptionMandatory())
+    .addOption(new Option("--allow-memory-links <state>", "allow Open in Ditto links").choices(["on", "off"]).makeOptionMandatory())
+    .option("--yes", "confirm the billing and access settings")
+    .action((ref, options) => cmdAppsProvisioning(ref, options, {
+      sponsorMemory: options.sponsorMemory === "on", allowMemoryLinks: options.allowMemoryLinks === "on",
+    }));
+
+  const adminKeys = apps.command("admin-keys").description("scoped server keys for the Admin API");
+  scoped(adminKeys.command("list").description("list key IDs, scopes and revocation status")).action(cmdAdminKeysList);
+  addStoreOptions(scoped(adminKeys.command("create").description("mint a scoped key directly into a secret store"))
+    .requiredOption("--name <label>", "key name for later inspection and revocation")
+    .requiredOption("--scopes <scopes>", "comma-separated grants, e.g. admin:users:write,admin:agents:write")
+    .option("--yes", "confirm creation and secret delivery"), "DITTO_ADMIN_KEY").action(cmdAdminKeysCreate);
+  scoped(adminKeys.command("revoke").description("revoke one key by numeric id"))
+    .argument("<key-id>").option("--yes", "confirm revocation").action(cmdAdminKeysRevoke);
 
   addExamples(
     apps.command("list", { isDefault: true }).description("list your developer apps").addOption(companyOption()).addOption(outputOption()).action(cmdAppsList),

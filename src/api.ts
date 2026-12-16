@@ -856,6 +856,56 @@ export function createApp(name: string, companyId?: string): Promise<DeveloperAp
   return apiFetch<DeveloperApp>(APPS, { method: "POST", body: { name, ...(companyId ? { companyId } : {}) } });
 }
 
+export interface AppProvisioning {
+  sponsorMemory: boolean;
+  allowMemoryLinks: boolean;
+}
+
+export async function appProvisioning(appID: string, policy?: AppProvisioning): Promise<AppProvisioning> {
+  const path = `${APPS}/${encodeURIComponent(appID)}/provisioning`;
+  const state = await apiFetch<AppProvisioning>(path, policy && { method: "PUT", body: policy });
+  if (typeof state?.sponsorMemory !== "boolean" || typeof state.allowMemoryLinks !== "boolean") {
+    throw new Error("Invalid app provisioning response. Check your app settings before retrying.");
+  }
+  return { sponsorMemory: state.sponsorMemory, allowMemoryLinks: state.allowMemoryLinks };
+}
+
+interface AdminKeyMetadata {
+  id: number;
+  name: string;
+  scopes: string[];
+  createdAt: string;
+  revoked: boolean;
+  lastUsedAt?: string;
+  revokedAt?: string;
+}
+
+function adminKeyPath(appID: string): string {
+  return `${APPS}/${encodeURIComponent(appID)}/keys`;
+}
+
+export async function listAppAdminKeys(appID: string): Promise<AdminKeyMetadata[]> {
+  const { keys } = await apiFetch<{ keys: AdminKeyMetadata[] }>(adminKeyPath(appID));
+  // Keep a strict allowlist even when a server adds fields to the response.
+  return keys.map(({ id, name, scopes, createdAt, revoked, lastUsedAt, revokedAt }) =>
+    ({ id, name, scopes, createdAt, revoked, lastUsedAt, revokedAt }));
+}
+
+export async function createAppAdminKey(appID: string, name: string, scopes: string[]): Promise<{ id: number; key: string }> {
+  try {
+    return await apiFetch(adminKeyPath(appID), { method: "POST", body: { name, scopes } });
+  } catch (err) {
+    // Error bodies and JSON parser diagnostics can contain one-time secrets.
+    const detail = err instanceof ApiError ? ` (HTTP ${err.status})` : "";
+    throw new Error(`Admin key creation failed${detail}. Check the owner permissions, scopes and existing keys before retrying.`);
+  }
+}
+
+export async function revokeAppAdminKey(appID: string, id: number): Promise<void> {
+  const result = await apiFetch<{ id: number; revoked: boolean }>(`${adminKeyPath(appID)}/${id}/revoke`, { method: "POST" });
+  if (result?.id !== id || result.revoked !== true) throw new Error(`Could not verify revocation of key ${id}.`);
+}
+
 export interface AppPatch {
   name?: string;
   enabled?: boolean;
