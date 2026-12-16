@@ -111,6 +111,8 @@ interface ListOptions extends CommonOptions {
   limit?: string;
   offset?: string;
   source?: string;
+  archived?: boolean;
+  includeArchived?: boolean;
 }
 
 interface UpdateOptions extends CommonOptions {
@@ -149,6 +151,8 @@ interface MyMemoriesOptions extends CommonOptions {
   limit?: string;
   offset?: string;
   source?: string;
+  archived?: boolean;
+  includeArchived?: boolean;
 }
 
 interface SubjectEdgesOptions extends CommonOptions {
@@ -166,6 +170,10 @@ interface GraphSharingOptions extends CommonOptions {
 
 interface DeleteOptions extends CommonOptions {
   confirm?: boolean;
+  kg?: string;
+}
+
+interface ArchiveOptions extends CommonOptions {
   kg?: string;
 }
 
@@ -812,7 +820,26 @@ async function cmdList(options: ListOptions): Promise<void> {
   const offset = parseIntegerOption(options.offset, "--offset");
   if (offset !== undefined) args.offset = offset;
   if (options.source) args.source = options.source;
+  const archived = archiveListFilter(options, "list");
+  if (archived) args.archived = archived;
   await callAndPrint("list_memories", args, format);
+}
+
+// archiveListFilter maps --archived / --include-archived to list_memories'
+// archived filter (DITTO-4035). Archived memories are hidden by default.
+function archiveListFilter(
+  options: { archived?: boolean; includeArchived?: boolean; username?: string },
+  command: string,
+): "only" | "include" | undefined {
+  if (options.archived && options.includeArchived) {
+    throw new Error(`${command}: use only one of --archived or --include-archived`);
+  }
+  if ((options.archived || options.includeArchived) && options.username) {
+    throw new Error(`${command}: --archived and --include-archived apply to your saved memories, not --username`);
+  }
+  if (options.archived) return "only";
+  if (options.includeArchived) return "include";
+  return undefined;
 }
 
 async function cmdUpdate(id: string, options: UpdateOptions): Promise<void> {
@@ -912,6 +939,8 @@ async function cmdMyMemories(options: MyMemoriesOptions): Promise<void> {
   const offset = parseIntegerOption(options.offset, "--offset");
   if (offset !== undefined) args.offset = offset;
   if (options.source) args.source = options.source;
+  const archived = archiveListFilter(options, "my-memories");
+  if (archived) args.archived = archived;
   await callAndPrint("list_memories", args, parseOutputFormat(options.output));
 }
 
@@ -944,6 +973,14 @@ async function cmdDelete(memoryId: string, options: DeleteOptions): Promise<void
   const args: Record<string, unknown> = { memoryId, confirm: true };
   if (options.kg) args.space = options.kg;
   await callAndPrint("delete_memory", args, parseOutputFormat(options.output));
+}
+
+// cmdSetArchived archives (hides from recall and search, reversibly) or
+// restores memories through set_memory_archived (DITTO-4035).
+async function cmdSetArchived(archived: boolean, memoryIds: string[], options: ArchiveOptions): Promise<void> {
+  const args: Record<string, unknown> = { memoryIds, archived };
+  if (options.kg) args.space = options.kg;
+  await callAndPrint("set_memory_archived", args, parseOutputFormat(options.output), true);
 }
 
 interface StatusReport {
@@ -1278,6 +1315,8 @@ Coding agents:
     .option("--limit <number>", "maximum number of results")
     .option("--offset <number>", "result offset")
     .option("--source <source>", "filter by memory source")
+    .option("--archived", "list only archived memories")
+    .option("--include-archived", "include archived memories")
     .addOption(outputOption())
     .action(cmdList);
 
@@ -1289,6 +1328,8 @@ Coding agents:
     .option("--limit <number>", "maximum number of results")
     .option("--offset <number>", "result offset")
     .option("--source <source>", "filter by memory source")
+    .option("--archived", "list only archived memories")
+    .option("--include-archived", "include archived memories")
     .addOption(outputOption())
     .action(cmdMyMemories);
 
@@ -1347,6 +1388,36 @@ Examples:
     .option("--kg <alias>", "workspace alias")
     .addOption(outputOption())
     .action(cmdDelete);
+
+  program
+    .command("archive")
+    .alias("archive_memory")
+    .description("archive memories: hide them from recall and search without deleting them")
+    .summary("archive memories (reversible hide)")
+    .argument("<memory-id...>", "memory ids (up to 20)")
+    .option("--kg <alias>", "workspace alias")
+    .addOption(outputOption())
+    .addHelpText(
+      "after",
+      `
+Archived memories stay saved and can be read by id. Restore with 'heyditto unarchive'.
+Find them with 'heyditto my-memories --archived'. To remove a memory for good, use 'heyditto delete'.
+
+Examples:
+  heyditto archive <memory-id> <memory-id>
+  heyditto my-memories --archived --output json`,
+    )
+    .action((ids: string[], options: ArchiveOptions) => cmdSetArchived(true, ids, options));
+
+  program
+    .command("unarchive")
+    .alias("unarchive_memory")
+    .description("restore archived memories so recall and search use them again")
+    .summary("restore archived memories")
+    .argument("<memory-id...>", "memory ids (up to 20)")
+    .option("--kg <alias>", "workspace alias")
+    .addOption(outputOption())
+    .action((ids: string[], options: ArchiveOptions) => cmdSetArchived(false, ids, options));
 
   program
     .command("subjects")
