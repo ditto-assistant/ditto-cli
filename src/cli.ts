@@ -394,8 +394,10 @@ async function callToolRendered<T>(
   if (format !== "text" || parsed === undefined) {
     process.stdout.write(`${formatToolResult(result, format)}\n`);
   }
-  // A failed agent turn fails the command in every output format.
-  if ((parsed as { status?: unknown } | undefined)?.status === "failed" && format !== "text") process.exit(1);
+  // A failed agent turn fails the command in every output format; so does a
+  // fan-out where only some targets started (start_coding_task "partial").
+  const overall = (parsed as { status?: unknown } | undefined)?.status;
+  if ((overall === "failed" || overall === "partial") && format !== "text") process.exit(1);
   if (format !== "text" || parsed === undefined) return;
   const code = render(parsed);
   if (typeof code === "number" && code !== 0) process.exit(code);

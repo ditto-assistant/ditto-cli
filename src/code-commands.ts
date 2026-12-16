@@ -299,6 +299,108 @@ export function buildFollowUpArgs(
   return args;
 }
 
+// --- Coding tasks on your own machines (start_coding_task & friends) ---
+
+export interface CodingMachine {
+  id: string;
+  name: string;
+  kind: string;
+  presence?: string;
+  online?: boolean;
+  sessionStart?: boolean;
+  projects?: string[];
+  harnesses?: string[];
+  note?: string;
+}
+
+export interface CodingTaskResult {
+  target: string;
+  status: string;
+  machine?: string;
+  threadId?: string;
+  harness?: string;
+  project?: string;
+  errorCode?: string;
+  error?: string;
+}
+
+export interface CodingTaskRow {
+  threadId: string;
+  title?: string;
+  harness?: string;
+  host?: string;
+  online?: boolean;
+  updatedAt?: string;
+}
+
+export function buildSpawnArgs(
+  prompt: string,
+  options: { on?: string[]; project?: string; harness?: string; model?: string; endpoint?: string; inference?: string; worktree?: string | boolean; title?: string; repo?: string },
+): Record<string, unknown> {
+  const targets = (options.on ?? []).flatMap((t) => t.split(",")).map((t) => t.trim()).filter(Boolean);
+  if (targets.length === 0) throw new Error("--on is required: a machine id or name from `heyditto code machines`, or cloud (repeatable)");
+  const args: Record<string, unknown> = { targets, prompt: prompt.trim() };
+  if (options.project) args.project = options.project;
+  if (options.harness) args.harness = options.harness;
+  if (options.model) args.model = options.model;
+  if (options.endpoint) args.endpoint = options.endpoint;
+  if (options.inference) args.inference = options.inference;
+  if (options.title) args.title = options.title;
+  if (options.repo) args.repo_url = options.repo;
+  if (options.worktree === true) args.worktree = "true";
+  else if (typeof options.worktree === "string" && options.worktree) args.worktree = options.worktree;
+  return args;
+}
+
+export function printCodingMachines(out: { machines?: CodingMachine[] }): void {
+  const machines = out.machines ?? [];
+  if (machines.length === 0) {
+    process.stdout.write("No machines. Turn on \"Let Ditto start coding sessions on this computer\" in Ditto Desktop, or run `heyditto host --project <dir>`.\n");
+    return;
+  }
+  printTable(
+    ["NAME", "ID", "STATE", "PROJECTS", "HARNESSES"],
+    machines.map((m) => [
+      m.name,
+      m.id,
+      m.sessionStart ? "ready" : (m.presence ?? (m.online ? "online" : "offline")),
+      (m.projects ?? []).join(",") || "-",
+      (m.harnesses ?? []).join(",") || "-",
+    ]),
+  );
+  for (const m of machines) if (m.note && !m.sessionStart) process.stdout.write(`  ${m.name}: ${m.note}\n`);
+}
+
+export function printCodingTaskResults(out: { status?: string; results?: CodingTaskResult[] }): number {
+  let failed = 0;
+  for (const r of out.results ?? []) {
+    const where = r.machine ?? r.target;
+    if (r.status === "started") {
+      process.stdout.write(`started  ${where}  ${r.harness ?? ""} in ${r.project ?? ""}  thread ${r.threadId}\n`);
+    } else if (r.status === "starting") {
+      process.stdout.write(`starting ${where}  not confirmed yet; check \`heyditto code tasks\` before retrying\n`);
+    } else if (r.status === "awaiting_approval") {
+      process.stdout.write(`planned  ${where}  approve it in Ditto (Code → Your tasks)\n`);
+    } else {
+      failed += 1;
+      process.stdout.write(`failed   ${where}  ${r.error ?? r.errorCode ?? "could not start"}\n`);
+    }
+  }
+  return failed > 0 ? 1 : 0;
+}
+
+export function printCodingTasks(out: { tasks?: CodingTaskRow[] }): void {
+  const tasks = out.tasks ?? [];
+  if (tasks.length === 0) {
+    process.stdout.write("No coding tasks on your machines.\n");
+    return;
+  }
+  printTable(
+    ["THREAD", "MACHINE", "HARNESS", "STATE", "TITLE"],
+    tasks.map((t) => [t.threadId, t.host ?? "-", t.harness ?? "-", t.online ? "live" : "offline", t.title ?? ""]),
+  );
+}
+
 export function registerCodeCommands(
   program: Command,
   addExamples: (c: Command, ex: string) => Command,
@@ -326,6 +428,44 @@ export function registerCodeCommands(
     const prompt = parts.join(" ").trim();
     if (!prompt) throw new Error("prompt is required");
     await callRendered<JobProposalOutput>("execute_agent_job", buildRunArgs(prompt, options), resolveOutput(options), printJobProposal);
+  });
+
+  const addOwn = (c: Command): Command => c.addOption(outputOption()).addOption(jsonAlias());
+
+  addOwn(
+    code
+      .command("machines")
+      .description("list your machines that can run coding tasks (Ditto Desktop or heyditto host) and Ditto Cloud"),
+  ).action(async (options: CodeOutputOptions) => {
+    await callRendered<{ machines?: CodingMachine[] }>("list_coding_machines", {}, resolveOutput(options), printCodingMachines);
+  });
+
+  addOwn(
+    code
+      .command("spawn <prompt...>")
+      .description("start a coding task on one or more of your machines and/or Ditto Cloud at once")
+      .option("--on <machine>", "machine id or name from `heyditto code machines`, or cloud (repeatable or comma-separated)", collect, [])
+      .option("--project <name>", "project on the machine (optional when it has one)")
+      .option("--harness <id>", "coding harness on the machine, e.g. claude-code or codex (default: its first startable one)")
+      .option("--model <id>", "model id")
+      .option("--endpoint <slug>", "Ditto endpoint the session runs against (needed when the machine has no default)")
+      .addOption(new Option("--inference <route>", "router bills Ditto credits; cliproxy/native use the machine's own proxy or subscription").choices(["router", "cliproxy", "native"]))
+      .option("--worktree [branch]", "start in a new git worktree (optionally named)")
+      .option("--title <text>", "task title")
+      .option("--repo <url>", "Ditto Cloud: GitHub repository URL"),
+  ).action(async (parts: string[], options: CodeOutputOptions & { on?: string[]; project?: string; harness?: string; model?: string; endpoint?: string; inference?: string; worktree?: string | boolean; title?: string; repo?: string }) => {
+    const prompt = parts.join(" ").trim();
+    if (!prompt) throw new Error("prompt is required");
+    await callRendered<{ results?: CodingTaskResult[] }>("start_coding_task", buildSpawnArgs(prompt, options), resolveOutput(options), printCodingTaskResults);
+  });
+
+  addOwn(
+    code
+      .command("tasks")
+      .description("list coding tasks running on your machines")
+      .option("--online", "only tasks whose machine is online"),
+  ).action(async (options: CodeOutputOptions & { online?: boolean }) => {
+    await callRendered<{ tasks?: CodingTaskRow[] }>("list_coding_tasks", options.online ? { online_only: true } : {}, resolveOutput(options), printCodingTasks);
   });
 
   addCommon(
@@ -514,6 +654,9 @@ export function registerCodeCommands(
   heyditto code files <job-id>
   heyditto code read-file <job-id> README.md
   heyditto code settle <thread-id>
+  heyditto code machines
+  heyditto code spawn "Fix the flaky test" --on mac-mini --on cloud --repo https://github.com/org/repo --worktree
+  heyditto code tasks --online
   heyditto code prs <thread-id> --refresh`,
   );
 }
