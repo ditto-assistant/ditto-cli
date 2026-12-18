@@ -657,9 +657,30 @@ export async function cmdReceipts(options: { output?: string; leg?: string; app?
     process.stdout.write("No receipts in this window.\n");
     return;
   }
+  const fmtDuration = (sec: number) => {
+    const s = Math.max(0, Math.round(sec));
+    if (s < 60) return `${s}s`;
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    const r = s % 60;
+    if (h > 0) return m > 0 ? `${h}h ${m}m` : `${h}h`;
+    return r > 0 ? `${m}m ${r}s` : `${m}m`;
+  };
+  const fmtWhat = (r: (typeof out.receipts)[number]) => {
+    const base = r.model || r.serviceName || r.provider || "—";
+    const parts: string[] = [];
+    if (r.vcpu && r.memoryGiB) {
+      parts.push(`${r.machineSize ? `${r.machineSize} ` : ""}${r.vcpu}vCPU/${r.memoryGiB}GiB`);
+    } else if (r.machineSize) {
+      parts.push(r.machineSize);
+    }
+    if (r.durationSeconds && r.durationSeconds > 0) parts.push(fmtDuration(r.durationSeconds));
+    if (r.hourlyRateMicroUsd && r.hourlyRateMicroUsd > 0) parts.push(`$${(r.hourlyRateMicroUsd / 1e6).toFixed(3)}/hr`);
+    return parts.length > 0 ? `${base} (${parts.join(", ")})` : base;
+  };
   printTable(
-    ["WHEN", "MODEL", "LEG", "APP", "COST"],
-    out.receipts.map((r) => [r.timestamp.slice(0, 16).replace("T", " "), r.model || r.serviceName || "—", r.leg, r.appID ? `${r.appID}${r.billing === "sponsor" ? " (sponsored)" : ""}` : "", r.leg === "ditto" ? usd(r.dittoTokens) : "—"]),
+    ["WHEN", "WHAT", "LEG", "APP", "COST"],
+    out.receipts.map((r) => [r.timestamp.slice(0, 16).replace("T", " "), fmtWhat(r), r.leg, r.appID ? `${r.appID}${r.billing === "sponsor" ? " (sponsored)" : ""}` : "", r.leg === "ditto" ? usd(r.dittoTokens) : "—"]),
   );
 }
 

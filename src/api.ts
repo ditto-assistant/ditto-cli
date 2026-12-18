@@ -1016,11 +1016,17 @@ export interface Receipt {
   id: number;
   timestamp: string;
   leg: string;
+  category?: string;
   serviceName?: string;
   appID?: string;
   model?: string;
   provider?: string;
   billing?: string;
+  machineSize?: string;
+  vcpu?: number;
+  memoryGiB?: number;
+  durationSeconds?: number;
+  hourlyRateMicroUsd?: number;
   dittoTokens: number;
   estimatedTokens: number;
   inputTokens: number;
