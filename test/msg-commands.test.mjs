@@ -125,6 +125,7 @@ function runCli(base, args, { env = {}, stdin } = {}) {
     };
     const child = spawn(process.execPath, [cliPath, ...args], {
       env: childEnv,
+      cwd: os.tmpdir(),
       stdio: [stdin !== undefined ? "pipe" : "ignore", "pipe", "pipe"],
     });
     let stdout = "";
@@ -498,4 +499,100 @@ test("heyditto msg ls, read, send (--stdin, #channel resolution, auto operation_
     });
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("local files go through each gated adapter with verified, ordered references", async () => {
+  const { writeFile } = await import("node:fs/promises");
+  const { createHash } = await import("node:crypto");
+  const dir = await mkdtemp(path.join(os.tmpdir(), "msg-files-"));
+  const fixtures = new Map([
+    ["drawing 1.svg", Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"/>')],
+    ["pixel.png", Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=", "base64")],
+    ["empty.zip", Buffer.concat([Buffer.from("PK\x05\x06"), Buffer.alloc(18)])],
+    ["sample.xyzbin", Buffer.from([0, 255, 128, 42])],
+  ]);
+  const operation = "4a71c595-8aa1-4924-8925-586809863643";
+  let spec, desktop, corrupt = false;
+  const sends = [], uploads = [];
+  const server = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const body = Buffer.concat(chunks);
+    const json = value => {
+      res.setHeader("Content-Type", "application/json");
+      res.end(JSON.stringify(value));
+    };
+    const url = req.url.split("?")[0];
+    if (url === "/api/v5/chat-attachments") {
+      const name = decodeURIComponent(req.headers["x-file-name"]);
+      uploads.push({ name, body });
+      const idx = [...fixtures.keys()].indexOf(name);
+      return json({ artifact_id: operation.slice(0, -1) + idx, agent_id: "main", revision: 1,
+        sha256: corrupt ? "bad" : createHash("sha256").update(body).digest("hex") });
+    }
+    if (url === "/api/v5/companies") return json({ companies: [] });
+    if (url === "/api/v5/inference/endpoints") return json({ baseUrl: base + "/v1", endpoints: [{ id: "ep", slug: "dev", status: "active", model: "native" }] });
+    if (url.startsWith("/api/v5/inference/endpoints/ep/keys")) return json({ id: "key", key: EPHEMERAL_KEY });
+    const props = Object.fromEntries(["operation_id", "text", desktop ? "account_id" : "connection_id",
+      desktop ? "channel_id" : spec.id === "groupme" ? "group_id" : "session_id"].map(k => [k, { type: "string" }]));
+    const tools = [spec.listConnectionsTool, spec.listChatsTool, spec.listDmChatsTool, spec.sendTool].filter(Boolean)
+      .map(name => ({ name, inputSchema: { type: "object", properties: { ...props, artifacts: { type: "array" } } }, approval: name === spec.sendTool }));
+    if (url === "/v1/mcp") return json({ endpoint: "dev", approvalMode: "park", servers: [{ name: spec.serverAlias, url: base + "/v1/mcp/mock", tools }] });
+    const rpc = JSON.parse(body.toString() || "{}");
+    const reply = result => json({ jsonrpc: "2.0", id: rpc.id, result });
+    if (rpc.method === "initialize") return reply({ protocolVersion: rpc.params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: "fixture", version: "1" } });
+    if (rpc.method === "tools/list") return reply({ tools });
+    if (rpc.method !== "tools/call") { res.writeHead(202); return res.end(); }
+    const { name, arguments: args } = rpc.params;
+    const result = data => reply({ content: [{ type: "text", text: JSON.stringify(data) }] });
+    if (name === spec.listConnectionsTool) return result(desktop ? { local_accounts: [{ account_id: "acct" }] } : [{ id: "acct", status: "connected" }]);
+    if (name === spec.listChatsTool) return result({ items: [{ id: "chat", title: "fixture" }] });
+    if (name === spec.sendTool) {
+      sends.push(args);
+      return result({ status: "pending", operation_id: args.operation_id, approval_id: "review" });
+    }
+    return result({});
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  const base = "http://127.0.0.1:" + server.address().port;
+  try {
+    for (const [name, data] of fixtures) await writeFile(path.join(dir, name), data);
+    const run = (...args) => runCli(base, ["msg", "send", spec.id, "fixture", "--json", "--operation-id", operation,
+      "--account", "acct", ...[...fixtures.keys()].flatMap(name => ["--attach", path.join(dir, name)]), ...args],
+      { env: { DITTO_CONFIG_DIR: dir } });
+    for (const platform of ["slack", "telegram", "whatsapp", "groupme", "googlemessages", "discord"]) {
+      spec = resolveChatPlatform(platform);
+      desktop = ["discord", "googlemessages"].includes(platform);
+      const caption = desktop ? [] : ["caption"];
+      const out = await run(...caption);
+      assert.equal(out.code, 0, platform + out.stderr);
+      assert.equal(JSON.parse(out.stdout).approval_id, "review");
+      const args = sends.at(-1);
+      assert.equal(args.text, caption.join(""));
+      assert.equal(args[desktop ? "account_id" : "connection_id"], "acct");
+      assert.equal(args[desktop ? "channel_id" : platform === "groupme" ? "group_id" : "session_id"], "chat");
+      assert.equal(args.operation_id, operation);
+      assert.deepEqual(args.artifacts, [...fixtures.keys()].map((_, i) => ({ artifact_id: operation.slice(0, -1) + i, agent_id: "main", revision: 1 })));
+      assert.deepEqual(uploads.splice(0), [...fixtures].map(([name, body]) => ({ name, body })));
+      assert.ok(!JSON.stringify(args).includes(dir));
+    }
+    const retry = await run();
+    assert.equal(retry.code, 0, retry.stderr);
+    assert.deepEqual(sends.at(-1), sends.at(-2));
+    corrupt = true;
+    assert.match((await run()).stderr, /invalid upload receipt/);
+    assert.equal(sends.length, 7);
+  } finally {
+    server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("reject invalid files, excess count and captions before upload", async () => {
+  const { readAttachments } = await import("../dist/msg-attachments.js");
+  await assert.rejects(readAttachments("discord", ["bad.exe"], ""), /executable/);
+  await assert.rejects(readAttachments("googlemessages", Array(6).fill("missing"), ""), /5 files/);
+  await assert.rejects(readAttachments("whatsapp", ["missing"], "a".repeat(1025)), /1024/);
+  await assert.rejects(readAttachments("slack", ["./not-a-file.bin"], ""), /ENOENT/);
+  assert.throws(() => pickAccountFromListResponse("slack", [{ id: "1", label: "same" }, { id: "2", label: "same" }], "same"), /ambiguous/);
 });
