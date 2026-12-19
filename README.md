@@ -481,7 +481,7 @@ just local-status     # smoke against http://localhost:3400
 | `plugins/ditto-remote/` | Remote-control plugin assets (`npm run plugin:build`) |
 | `scripts/` | Build lock, remote plugin build, and Claude router launcher |
 | `docs/` | T3 Code, Claude hooks, channel approvals, and remote input docs |
-| `.depot/workflows/ci.yml` | Depot CI running `npm run verify` on PRs and `main` |
+| `.depot/workflows/ci.yml` | Depot CI runs typecheck, build, `npm test`, and pack dry-run on PRs and `main` |
 | `.github/workflows/publish.yml` | `semantic-release` npm OIDC trusted publish on `main` |
 
 ## Agent Guidance
