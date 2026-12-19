@@ -209,6 +209,15 @@ test("init rejects conflicting name aliases before auth", () => {
   assert.match(result.stderr, /use either --name or --agent-caller/);
 });
 
+test("login --help exposes headless, wait, no-open, and json options", () => {
+  const result = run(["login", "--help"]);
+  assert.equal(result.status, 0);
+  assert.match(result.stdout, /--headless/);
+  assert.match(result.stdout, /--wait/);
+  assert.match(result.stdout, /--no-open/);
+  assert.match(result.stdout, /--json/);
+});
+
 test("--version prints package version", () => {
   const result = run(["--version"]);
   assert.equal(result.status, 0);

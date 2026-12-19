@@ -19,7 +19,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.json && node scripts/build-update-lock.mjs",
     "check": "tsc -p tsconfig.json --noEmit",
-    "test": "node --test",
+    "test": "node scripts/run-tests.mjs",
     "prepack": "npm run build",
     "release": "semantic-release",
     "plugin:build": "npm run build && node scripts/build-remote-plugin.mjs",

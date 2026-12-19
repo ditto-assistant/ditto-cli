@@ -1,5 +1,5 @@
 import os from "node:os";
-import { packageVersion } from "../config.js";
+import { authFilePath, packageVersion } from "../config.js";
 import { readStoredAuth, updateStoredAuth } from "../store.js";
 import {
   type CheckpointRequestFrame,
@@ -87,6 +87,8 @@ export class HostClient {
   readonly options: HostClientOptions;
   hostId?: string;
   private pinnedHostId?: string;
+  private authPath?: string;
+  private pendingHostIdSave?: Promise<void>;
   private socket?: WebSocket;
   private connected = false;
   private closing = false;
@@ -118,8 +120,9 @@ export class HostClient {
   async start(timeoutMs = 4000): Promise<boolean> {
     // A session Ditto Desktop starts belongs to Desktop's machine identity,
     // not to whatever host id this CLI install stored for itself.
+    this.authPath = authFilePath();
     this.pinnedHostId = hostIdOverride();
-    this.hostId = this.pinnedHostId ?? (await readStoredAuth())?.hostId;
+    this.hostId = this.pinnedHostId ?? (await readStoredAuth(this.authPath))?.hostId;
     void this.connectLoop();
     return new Promise<boolean>((resolve) => {
       const timer = setTimeout(() => resolve(false), timeoutMs);
@@ -229,6 +232,7 @@ export class HostClient {
   }
 
   private onWelcome(frame: WelcomeFrame): void {
+    if (this.closing) return;
     if (this.outageReported) this.options.log?.("remote control: reconnected");
     this.clearOutage();
     this.connected = true;
@@ -237,7 +241,12 @@ export class HostClient {
     // A pinned id (DITTO_HOST_ID) is Desktop's machine identity: never replaced.
     if (frame.hostId && !this.pinnedHostId && frame.hostId !== this.hostId) {
       this.hostId = frame.hostId;
-      void updateStoredAuth({ hostId: frame.hostId }).catch(() => undefined);
+      const targetPath = this.authPath ?? authFilePath();
+      const previous = this.pendingHostIdSave ?? Promise.resolve();
+      this.pendingHostIdSave = previous
+        .then(() => updateStoredAuth({ hostId: frame.hostId }, targetPath))
+        .then(() => undefined)
+        .catch(() => undefined);
     }
     this.startHeartbeat(frame.heartbeatSeconds || this.options.heartbeatSeconds || 30);
     for (const session of this.sessions.values()) {
@@ -423,10 +432,17 @@ export class HostClient {
       });
       if (!delivered) this.options.log?.("remote control: could not report the terminal's final state before disconnecting");
       this.close();
+      await this.pendingHostIdSave;
       return delivered;
     }
     this.close();
+    await this.pendingHostIdSave;
     return true;
+  }
+
+  /** Resolves once any in-flight hostId persistence write has settled. */
+  waitForPendingWrites(): Promise<void> {
+    return this.pendingHostIdSave ?? Promise.resolve();
   }
 
   /** Announces every session closed and stops reconnecting. */

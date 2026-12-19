@@ -28,8 +28,9 @@ heyditto self-update pin | unpin       # pin currently selected version (or DITT
 ## Authentication
 
 ```bash
-# Humans: browser device-code flow (or pass/pipe a ditto_mcp_ key)
+# Humans: browser device-code flow (auto-switches to headless background polling when stdin is not a TTY)
 heyditto login
+heyditto login --headless --json   # prints tappable URL + code immediately; background worker saves on approval and exits
 heyditto login --stdin < key.txt
 
 # Agents: self-provision a claimable account (set --name up front; it labels every saved memory)

@@ -185,7 +185,7 @@ export class RemoteSession {
       this.stopTask = this.host.closeAfterFinals().then(() => undefined);
     } else {
       this.host.close();
-      this.stopTask = Promise.resolve();
+      this.stopTask = this.host.waitForPendingWrites();
     }
     return this.stopTask;
   }

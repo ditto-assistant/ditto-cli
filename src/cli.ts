@@ -46,7 +46,7 @@ import { registerCodexAppCommand } from "./agents/codexapp.js";
 import { registerAppCommands } from "./app-commands.js";
 import { type WithMcp, registerConfigCommands } from "./dittoconfig/commands.js";
 import { registerWorkflowCommands } from "./workflow-commands.js";
-import { deviceLogin } from "./device-login.js";
+import { deviceLogin, startHeadlessDeviceLogin } from "./device-login.js";
 import { registerKeyCommands } from "./provider-keys.js";
 import { registerFileCommands } from "./file-commands.js";
 import { registerPartnerCommands } from "./partner-commands.js";
@@ -210,6 +210,13 @@ interface LoginOptions extends CommonOptions, HotkeyLoginOptions {
   /** Approve key access too (device intent "keys"). */
   keys?: boolean;
   permission?: string[];
+  /** Start device login in the background and print the URL + code immediately. */
+  headless?: boolean;
+  /** Wait in the foreground for approval even without a TTY. */
+  wait?: boolean;
+  /** Commander --no-open sets open=false. */
+  open?: boolean;
+  json?: boolean;
   /** A browser login code to approve with the current login. */
   approve?: string;
   yes?: boolean;
@@ -530,23 +537,29 @@ async function promptForKey(message: string): Promise<string> {
 }
 
 async function cmdLogin(keyArg: string | undefined, options: LoginOptions): Promise<void> {
-  parseOutputFormat(options.output); // validate but ignored: login is interactive
+  const format = options.json ? "json" : parseOutputFormat(options.output);
 
   const hotkeyFlags = options.hotkey !== undefined || options.hotkeyFile !== undefined || options.hotkeyEnv === true;
   const hotkeyOnly = options.bind !== undefined || options.coldkey !== undefined || options.coldkeyWallet !== undefined || options.coldkeySignature !== undefined || options.bindChallenge !== undefined || options.coldkeyCrypto !== undefined || options.acceptTerms || options.walletPath !== undefined || options.services !== undefined || options.receiver !== undefined || options.crypto !== undefined || options.allowUntrustedOrigin === true;
+  const noOpen = options.open === false;
+  const deviceFlowFlags = Boolean(options.headless || options.wait || noOpen);
+
+  if (options.headless && options.wait) {
+    throw new Error("login: use either --headless or --wait, not both");
+  }
   if (options.permission?.length && (options.approve !== undefined || hotkeyFlags)) {
     throw new Error("--permission goes with a browser sign-in ('heyditto login --permission files:trash'); drop --approve and the hotkey options");
   }
   if (options.approve !== undefined) {
-    if (keyArg || hotkeyFlags || hotkeyOnly || options.paste || options.stdin || options.keys) {
+    if (keyArg || hotkeyFlags || hotkeyOnly || options.paste || options.stdin || options.keys || deviceFlowFlags) {
       throw new Error("--approve approves a browser code with the login you already have; drop the other login options");
     }
-    await cmdApproveLoginCode(options.approve, { yes: options.yes, expires: options.expires, output: options.output });
+    await cmdApproveLoginCode(options.approve, { yes: options.yes, expires: options.expires, output: options.json ? "json" : options.output });
     return;
   }
   if (options.yes || options.expires !== undefined) throw new Error("--yes and --expires go with --approve");
   if (hotkeyFlags) {
-    if (keyArg || options.paste || options.stdin || options.keys) {
+    if (keyArg || options.paste || options.stdin || options.keys || deviceFlowFlags) {
       throw new Error("a hotkey login takes no API key; drop the key, --paste, --stdin and --keys");
     }
     await cmdHotkeyLogin(options);
@@ -565,26 +578,56 @@ async function cmdLogin(keyArg: string | undefined, options: LoginOptions): Prom
   if (options.keys && (key || options.stdin || options.paste)) {
     throw new Error("--keys signs in through the browser; drop the key, --stdin and --paste");
   }
-  if (options.keys && !process.stdin.isTTY) {
-    throw new Error("--keys signs in through the browser and needs a terminal");
+  if (deviceFlowFlags && (key || options.stdin || options.paste)) {
+    throw new Error("--headless, --wait and --no-open go with browser device login; drop the key, --stdin and --paste");
   }
 
   if (!key && options.stdin) {
     key = (await readKeyFromStdin()).trim();
-  } else if (!key && !options.paste && process.stdin.isTTY) {
-    // Browser device flow: no key to copy around. The page signs the user in
-    // (or creates the account) and hands the key back to this process.
+  } else if (!key && !options.paste) {
+    const intent = options.keys ? "keys" : "login";
+    const permissions = parseCLIPermissions(options.permission);
+    const headless = Boolean(options.headless) || (!process.stdin.isTTY && !options.wait);
+
+    if (headless) {
+      // Non-TTY / headless device flow: request a device code, spawn a
+      // detached self-terminating background worker to poll & save on
+      // approval, and print the tappable URL + user code immediately.
+      const pending = await startHeadlessDeviceLogin({ intent, permissions });
+      if (format === "json") {
+        process.stdout.write(`${JSON.stringify(pending, null, 2)}\n`);
+        return;
+      }
+      const mins = Math.max(1, Math.round(pending.expiresIn / 60));
+      process.stdout.write(
+        `\nSign in to Ditto${options.keys ? " (with access to your provider keys)" : ""} on your phone or browser:\n\n` +
+          `  ${pending.url}\n\n` +
+          `  Code: ${pending.userCode}\n\n` +
+          `Waiting in the background (up to ${mins} min) — your login will save automatically once approved.\n` +
+          `Run 'heyditto status' to verify once you approve.\n`,
+      );
+      if (process.env.DITTO_API_KEY) {
+        process.stderr.write(
+          `note: DITTO_API_KEY is set in your environment and will override the saved key for this session.\n`,
+        );
+      }
+      return;
+    }
+
+    // Foreground browser device flow: no key to copy around. The page signs
+    // the user in (or creates the account) and hands the key back to this process.
+    const shouldOpenBrowser = Boolean(process.stdin.isTTY) && !noOpen;
     const result = await deviceLogin({
-      intent: options.keys ? "keys" : "login",
-      permissions: parseCLIPermissions(options.permission),
+      intent,
+      permissions,
       onCode: (userCode, url) => {
         process.stderr.write(
           `\nSign in to Ditto in your browser${options.keys ? " (with access to your provider keys)" : ""}:\n\n` +
             `  ${url}\n\n` +
             `  Code: ${userCode}\n\n` +
-            `Opening your browser…\n`,
+            (shouldOpenBrowser ? `Opening your browser…\n` : ""),
         );
-        openInBrowser(url);
+        if (shouldOpenBrowser) openInBrowser(url);
         process.stderr.write("Waiting for approval in the browser (Ctrl+C to cancel)…\n");
       },
     });
@@ -594,8 +637,10 @@ async function cmdLogin(keyArg: string | undefined, options: LoginOptions): Prom
     if (result.setDefault && result.endpoint) defaultEndpoint = result.endpoint.slug;
   } else if (!key) {
     if (options.paste) {
-      process.stderr.write(`Opening ${newKeyURL()} in your browser...\n`);
-      openInBrowser(newKeyURL());
+      if (process.stdin.isTTY && !noOpen) {
+        process.stderr.write(`Opening ${newKeyURL()} in your browser...\n`);
+        openInBrowser(newKeyURL());
+      }
     }
     if (!process.stdin.isTTY) {
       throw new Error(
@@ -613,6 +658,22 @@ async function cmdLogin(keyArg: string | undefined, options: LoginOptions): Prom
   const stored = await saveLogin(key, defaultEndpoint ? { defaultEndpoint } : {});
   const active = await selectedProfile();
   const inProfile = active.implicit ? "" : ` (profile ${active.name})`;
+  if (format === "json") {
+    process.stdout.write(
+      `${JSON.stringify(
+        {
+          loggedIn: true,
+          viaDevice,
+          configPath: authFilePath(),
+          ...(defaultEndpoint ? { defaultEndpoint } : stored.defaultEndpoint ? { defaultEndpoint: stored.defaultEndpoint } : {}),
+          ...(pickedEndpoint ? { pickedEndpoint } : {}),
+        },
+        null,
+        2,
+      )}\n`,
+    );
+    return;
+  }
   process.stdout.write(`${viaDevice ? "Logged in. " : ""}Saved key to ${authFilePath()}\n`);
   if (defaultEndpoint) {
     process.stdout.write(`Default endpoint: ${defaultEndpoint}${inProfile}\n`);
@@ -1680,6 +1741,10 @@ your own space or an app space.`,
     .argument("[key]", "Ditto API key (omit to sign in through the browser)")
     .option("--paste", "open the key creation page and paste a key instead of the device flow")
     .option("--stdin", "read the API key from stdin")
+    .option("--headless", "start device login in the background, print the sign-in URL and code, and exit immediately (default when stdin is not a TTY)")
+    .option("--wait", "wait in the foreground for browser approval even without a TTY")
+    .option("--no-open", "do not automatically open the sign-in URL in a local browser")
+    .option("--json", "print machine-readable JSON output")
     .option("--keys", "also let this sign-in manage your provider keys ('heyditto keys')")
     .option("--permission <id>", "ask for a scope or group wildcard on the consent screen; repeatable (e.g. files:trash, files:*)", (v: string, prev: string[] = []) => [...prev, v])
     .option("--hotkey <wallet/hotkey>", "log in with a Bittensor hotkey from a btcli wallet (saves the wallet reference, never the key)")
