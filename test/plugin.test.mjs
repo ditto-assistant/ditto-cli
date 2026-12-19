@@ -34,7 +34,7 @@ test("standalone plugin requires an existing unambiguous endpoint and never sile
     assert.equal(stub.calls.some(c=>c.method==="POST"),false);
   } finally {
     for(const [k,v] of Object.entries(original)) v===undefined?delete process.env[k]:process.env[k]=v;
-    await stub.close();await rm(config,{recursive:true,force:true});
+    await stub.close();await rm(config,{recursive:true,force:true,maxRetries:10,retryDelay:20});
   }
 });
 
@@ -54,7 +54,7 @@ test("standalone plugin registers a native Channels session with existing login 
     assert.deepEqual(registrations[0].body,{sessionId:session.sessionId,endpointId:"11111111-1111-1111-1111-111111111111",harness:"claude-code",inference:"native",transport:"channels",title:`${path.basename(os.tmpdir())} · ${session.sessionId.slice(0,8)}`});
   } finally {
     for(const [k,v] of Object.entries(original)) v===undefined?delete process.env[k]:process.env[k]=v;
-    await stub.close();await rm(config,{recursive:true,force:true});
+    await stub.close();await rm(config,{recursive:true,force:true,maxRetries:10,retryDelay:20});
   }
 });
 
@@ -136,7 +136,7 @@ test("invalid explicit endpoint guidance identifies the override and stale store
     assert.equal(stub.calls.some(c=>c.method==="POST"),false,"unavailable defaults must not silently place a session elsewhere");
   } finally {
     for(const [k,v] of Object.entries(original)) v===undefined?delete process.env[k]:process.env[k]=v;
-    await stub.close();await rm(config,{recursive:true,force:true});
+    await stub.close();await rm(config,{recursive:true,force:true,maxRetries:10,retryDelay:20});
   }
 });
 
@@ -179,6 +179,6 @@ test("registration alone cannot announce a host before MCP initialization, inclu
     for(const server of servers)server.onclose?.();Server.prototype.connect=connect;
     for(const [signal,before] of signals)for(const listener of process.listeners(signal))if(!before.has(listener))process.removeListener(signal,listener);
     for(const [k,v] of Object.entries(original))v===undefined?delete process.env[k]:process.env[k]=v;
-    await stub.close();await rm(config,{recursive:true,force:true});
+    await stub.close();await rm(config,{recursive:true,force:true,maxRetries:10,retryDelay:20});
   }
 });

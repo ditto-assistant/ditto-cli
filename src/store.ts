@@ -1,4 +1,5 @@
-import { chmod, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { randomBytes } from "node:crypto";
+import { chmod, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { authFilePath } from "./config.js";
 import { type EndpointProfile, profileView, setProfileEndpointPatch } from "./profile-state.js";
@@ -84,9 +85,9 @@ export interface StoredAuth {
   };
 }
 
-export async function readStoredAuth(): Promise<StoredAuth | undefined> {
+export async function readStoredAuth(filePath = authFilePath()): Promise<StoredAuth | undefined> {
   try {
-    const raw = await readFile(authFilePath(), "utf-8");
+    const raw = await readFile(filePath, "utf-8");
     const parsed = JSON.parse(raw) as StoredAuth;
     return parsed;
   } catch (err) {
@@ -101,26 +102,33 @@ export async function readStoredKey(): Promise<string | undefined> {
   return key && key.length > 0 ? key : undefined;
 }
 
-export async function writeStoredAuth(auth: StoredAuth): Promise<void> {
+async function writeConfigFileAtomically(filePath: string, payload: StoredAuth): Promise<void> {
+  await mkdir(dirname(filePath), { recursive: true, mode: 0o700 });
+  const tmpPath = `${filePath}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
+  await writeFile(tmpPath, `${JSON.stringify(payload, null, 2)}\n`, { mode: 0o600 });
+  await chmod(tmpPath, 0o600);
+  try {
+    await rename(tmpPath, filePath);
+  } catch (err) {
+    await rm(tmpPath, { force: true }).catch(() => undefined);
+    throw err;
+  }
+}
+
+export async function writeStoredAuth(auth: StoredAuth, filePath = authFilePath()): Promise<void> {
   const cleaned = auth.apiKey?.trim();
   if (!cleaned) throw new Error("refusing to store empty api key");
-  const path = authFilePath();
-  await mkdir(dirname(path), { recursive: true, mode: 0o700 });
-  await writeFile(path, `${JSON.stringify({ ...auth, apiKey: cleaned }, null, 2)}\n`, { mode: 0o600 });
-  await chmod(path, 0o600);
+  await writeConfigFileAtomically(filePath, { ...auth, apiKey: cleaned });
 }
 
 /** Merge fields into the stored auth file without dropping the saved key or agent fields. */
-export async function updateStoredAuth(partial: Partial<StoredAuth>): Promise<StoredAuth> {
-  const current = (await readStoredAuth()) ?? {};
+export async function updateStoredAuth(partial: Partial<StoredAuth>, filePath = authFilePath()): Promise<StoredAuth> {
+  const current = (await readStoredAuth(filePath)) ?? {};
   const merged: StoredAuth = { ...current, ...partial };
   for (const [k, v] of Object.entries(partial)) {
     if (v === undefined) delete (merged as Record<string, unknown>)[k];
   }
-  const path = authFilePath();
-  await mkdir(dirname(path), { recursive: true, mode: 0o700 });
-  await writeFile(path, `${JSON.stringify(merged, null, 2)}\n`, { mode: 0o600 });
-  await chmod(path, 0o600);
+  await writeConfigFileAtomically(filePath, merged);
   return merged;
 }
 
@@ -136,9 +144,10 @@ export async function writeStoredKey(key: string): Promise<void> {
  * fields from a previous `heyditto init` are cleared (the key now belongs to a
  * person, not a claimable agent).
  */
-export async function saveLogin(key: string, extra: { defaultEndpoint?: string } = {}): Promise<StoredAuth> {
+export async function saveLogin(key: string, extra: { defaultEndpoint?: string; filePath?: string } = {}): Promise<StoredAuth> {
   const cleaned = key.trim();
   if (!cleaned) throw new Error("refusing to store empty api key");
+  const filePath = extra.filePath ?? authFilePath();
   const partial: Partial<StoredAuth> = {
     apiKey: cleaned,
     hotkey: undefined,
@@ -152,10 +161,10 @@ export async function saveLogin(key: string, extra: { defaultEndpoint?: string }
   if (extra.defaultEndpoint) {
     // Saved into the active profile (and its `defaultEndpoint` mirror), so a
     // re-login cannot silently desynchronize the two.
-    const current = await readStoredAuth();
+    const current = await readStoredAuth(filePath);
     Object.assign(partial, setProfileEndpointPatch(current, profileView(current).active, extra.defaultEndpoint));
   }
-  return updateStoredAuth(partial);
+  return updateStoredAuth(partial, filePath);
 }
 
 /**

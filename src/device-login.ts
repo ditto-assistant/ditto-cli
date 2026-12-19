@@ -1,4 +1,14 @@
-import { type CLIPermission, type DeviceIntent, type SelectedEndpoint, pollDeviceToken, requestDeviceCode } from "./api.js";
+import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import {
+  type CLIPermission,
+  type DeviceCode,
+  type DeviceIntent,
+  type SelectedEndpoint,
+  pollDeviceToken,
+  requestDeviceCode,
+} from "./api.js";
+import { authFilePath, configDir } from "./config.js";
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
@@ -26,6 +36,35 @@ export interface DeviceLoginResult {
   setDefault?: boolean;
 }
 
+export interface PollDeviceOptions {
+  /** Called once per pending poll. */
+  onWaiting?: () => void;
+  /** Keep polling past transient network/5xx errors until deadline. */
+  retryTransientErrors?: boolean;
+}
+
+export interface HeadlessDeviceLoginOptions {
+  intent: DeviceIntent;
+  permissions?: CLIPermission[];
+  endpoint?: string;
+}
+
+export interface HeadlessDeviceLoginResult {
+  status: "pending";
+  url: string;
+  userCode: string;
+  expiresIn: number;
+  pid?: number;
+  configPath: string;
+}
+
+export interface DeviceLoginWorkerPayload {
+  deviceCode: string;
+  expiresIn: number;
+  interval: number;
+  authPath: string;
+}
+
 /**
  * Builds the URL to open: the backend's complete URI, else the bare page plus
  * the code, with the requested endpoint appended when there is one.
@@ -45,25 +84,35 @@ function withParam(url: string, name: string, value: string): string {
 }
 
 /**
- * Runs the browser device-login flow and resolves to the minted API key plus
- * whatever the browser chose for the CLI. Polls once quickly, then at the
- * server's interval (backing off on slow_down) until approval, denial, or expiry.
+ * Polls `/api/v2/mcp/device-token` for a previously requested device code
+ * until approval, denial, or expiry. Shared between foreground `deviceLogin`
+ * and the detached headless login worker.
  */
-export async function deviceLogin(hooks: DeviceLoginHooks): Promise<DeviceLoginResult> {
-  const code = await requestDeviceCode({ intent: hooks.intent, permissions: hooks.permissions });
-  hooks.onCode(code.user_code, verificationLink(code, hooks.endpoint));
+export async function pollDeviceLogin(
+  code: Pick<DeviceCode, "device_code" | "expires_in" | "interval">,
+  options: PollDeviceOptions = {},
+): Promise<DeviceLoginResult> {
   const deadline = Date.now() + Math.max(30, code.expires_in || 600) * 1000;
-  let interval = Math.max(2, code.interval || 5) * 1000;
-  let wait = 1000;
+  let interval = Math.max(1, code.interval || 5) * 1000;
+  let wait = Math.min(1000, interval);
   while (Date.now() < deadline) {
     await sleep(wait);
     wait = interval;
-    const result = await pollDeviceToken(code.device_code);
+    let result;
+    try {
+      result = await pollDeviceToken(code.device_code);
+    } catch (err) {
+      if (options.retryTransientErrors) {
+        options.onWaiting?.();
+        continue;
+      }
+      throw err;
+    }
     switch (result.status) {
       case "ok":
         return { apiKey: result.accessToken, endpoint: result.endpoint, setDefault: result.setDefault };
       case "pending":
-        hooks.onWaiting?.();
+        options.onWaiting?.();
         break;
       case "slow_down":
         interval += 5000;
@@ -76,4 +125,76 @@ export async function deviceLogin(hooks: DeviceLoginHooks): Promise<DeviceLoginR
     }
   }
   throw new Error("timed out waiting for browser approval; run `heyditto login` again");
+}
+
+/**
+ * Runs the browser device-login flow and resolves to the minted API key plus
+ * whatever the browser chose for the CLI. Polls once quickly, then at the
+ * server's interval (backing off on slow_down) until approval, denial, or expiry.
+ */
+export async function deviceLogin(hooks: DeviceLoginHooks): Promise<DeviceLoginResult> {
+  const code = await requestDeviceCode({ intent: hooks.intent, permissions: hooks.permissions });
+  hooks.onCode(code.user_code, verificationLink(code, hooks.endpoint));
+  return pollDeviceLogin(code, { onWaiting: hooks.onWaiting });
+}
+
+/**
+ * Starts a headless browser device-login flow: requests the device code in the
+ * foreground, hands the polling secret via stdin to a detached self-terminating
+ * background worker that saves the minted key on approval (or exits on
+ * denial/expiry), and immediately returns the tappable URL and user code.
+ */
+export async function startHeadlessDeviceLogin(
+  options: HeadlessDeviceLoginOptions,
+): Promise<HeadlessDeviceLoginResult> {
+  const code = await requestDeviceCode({ intent: options.intent, permissions: options.permissions });
+  const url = verificationLink(code, options.endpoint);
+  const expiresIn = Math.max(30, code.expires_in || 600);
+  const interval = Math.max(1, code.interval || 5);
+  const configPath = authFilePath();
+  const workerPath = fileURLToPath(new URL("./device-login-worker.js", import.meta.url));
+  const payload: DeviceLoginWorkerPayload = {
+    deviceCode: code.device_code,
+    expiresIn,
+    interval,
+    authPath: configPath,
+  };
+
+  const child = spawn(process.execPath, [workerPath], {
+    detached: true,
+    stdio: ["pipe", "ignore", "ignore"],
+    env: {
+      ...process.env,
+      DITTO_CLI_AUTO_UPDATE: "0",
+      DITTO_CONFIG_DIR: configDir(),
+    },
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    const onError = (err: Error) => {
+      cleanup();
+      reject(new Error(`failed to start background login watcher: ${err.message}`));
+    };
+    const cleanup = () => {
+      child.off("error", onError);
+      child.stdin?.off("error", onError);
+    };
+    child.once("error", onError);
+    child.stdin.once("error", onError);
+    child.stdin.end(`${JSON.stringify(payload)}\n`, "utf-8", () => {
+      cleanup();
+      resolve();
+    });
+  });
+
+  child.unref();
+
+  return {
+    status: "pending",
+    url,
+    userCode: code.user_code,
+    expiresIn,
+    pid: child.pid,
+    configPath,
+  };
 }
