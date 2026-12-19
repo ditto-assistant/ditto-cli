@@ -34,6 +34,7 @@ export interface ReviewSkipRules {
 }
 
 export interface ReviewRepository {
+  repoId?: number;
   skipRules?: ReviewSkipRules;
   id: string;
   fullName: string;

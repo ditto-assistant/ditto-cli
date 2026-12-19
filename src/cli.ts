@@ -36,6 +36,7 @@ import { NO_KEY_MESSAGE, formatCLIPermissionHelp, parseCLIPermissions } from "./
 import { openInBrowser } from "./browser.js";
 import { runConsent } from "./consent.js";
 import { registerOrgCommands } from "./org-commands.js";
+import { registerGarden } from "./garden.js";
 import { registerReviewCommands } from "./review-commands.js";
 import { registerCodeCommands } from "./code-commands.js";
 import { registerComputerCommands } from "./computer-commands.js";
@@ -1777,6 +1778,8 @@ your own space or an app space.`,
   registerAppCommands(program, addExamples, outputOption);
   registerOrgCommands(program, addExamples, outputOption, orgOption,
     (name, args, output) => callAndPrint(name, args, parseOutputFormat(output), true));
+  registerGarden(program, outputOption,
+    (name, args, output, render) => callToolRendered(name, args, parseOutputFormat(output), render), withMcp);
   registerReviewCommands(program, addExamples, outputOption, orgOption);
   registerComputerCommands(program, addExamples, outputOption);
   registerVMCommands(program, addExamples, outputOption, orgOption);

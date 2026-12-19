@@ -543,3 +543,34 @@ unlabeled key. Store only references in Git. Repository billing is independent
 of machine-local overrides. Running unattended requires preauthorizing the
 budgeted tool explicitly. If the service lacks that tool, apply the server
 update before scheduling paid work.
+
+### Ditto Garden quality workflows
+
+A company manager chooses one enrolled repository, its Review Space and a job budget.
+The GitHub installation must already grant access. Use `heyditto review access`
+to inspect it and `heyditto garden add owner/repo --org acme` for a new registration.
+A staff member with Backroom access can pin `review_memories` and `ditto_garden`
+individually with `heyditto garden flag --org acme --key NAME --state on --confirm`.
+Both must be enabled. Review memory stores titles, paths and dismissal decisions
+in the bound Space. Disabling writes keeps historical records.
+
+```sh
+heyditto garden memory acme/widgets --org acme --space acme/dev
+heyditto garden configure acme/widgets --org acme --space acme/dev --task regression --weekly-cents 500
+```
+
+Configure defaults to a dry run. Add `--apply` to authorize the budgeted tool,
+and `--weekly` to run on Mondays at 14:00 UTC. Omitting `--weekly` sets a manual schedule.
+Choose `regression`, `property`, `e2e`, `simulation`, `simplify` or `cleanup`.
+Reconfiguring the same registration in the same Space updates its workflow.
+Budget applies to one job per workflow per UTC week. A failed dispatch can use
+that reservation. Search and other tools may incur separate charges.
+
+Use the returned workflow UUID for `garden status`, `test`, `run`, `runs`, `pause`
+or `resume`, each with `--space acme/dev`. Test requests simulation. Run can
+spend the allowance even if the schedule is paused. A run with no matching
+merged fixes stops before dispatch. The search samples recent memories and
+returns PR references only. Check historical dismissals against current policy.
+Inspect the job with `heyditto code status JOB_ID` and verify any resulting PR
+with `heyditto garden gate 42 --repository acme/widgets --org acme`.
+The gate reports readiness and leaves the merge decision to the operator.
