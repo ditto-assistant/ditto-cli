@@ -107,6 +107,26 @@ test("spaces create --help exposes description, parent, and app options", () => 
   const conflict = run(["spaces", "create", "Demo", "--parent", "acme/cases", "--app", "app-1"]);
   assert.notEqual(conflict.status, 0);
   assert.match(conflict.stderr, /either --parent or --app, not both/);
+  const emptyParent = run(["spaces", "create", "Demo", "--parent", "   "]);
+  assert.notEqual(emptyParent.status, 0);
+  assert.match(emptyParent.stderr, /--parent must not be empty/);
+  const emptyApp = run(["spaces", "create", "Demo", "--app", ""]);
+  assert.notEqual(emptyApp.status, 0);
+  assert.match(emptyApp.stderr, /--app must not be empty/);
+});
+
+test("explicitly empty --space or --kg fails before auth", () => {
+  for (const args of [
+    ["delete", "mem-1", "--confirm", "--space", ""],
+    ["delete", "mem-1", "--confirm", "--space", "   "],
+    ["delete", "mem-1", "--confirm", "--kg", ""],
+    ["search", "notes", "--space", ""],
+    ["archive", "mem-1", "--space", "  "],
+  ]) {
+    const result = run(args);
+    assert.notEqual(result.status, 0, args.join(" "));
+    assert.match(result.stderr, /must not be empty/, args.join(" "));
+  }
 });
 
 test("spaces add --help and graphs add --help print subcommand help", () => {

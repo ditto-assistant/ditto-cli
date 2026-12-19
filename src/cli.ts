@@ -219,6 +219,12 @@ interface LoginOptions extends CommonOptions, HotkeyLoginOptions {
 function resolveSpaceOption(options: { space?: string; kg?: string }, command: string): string | undefined {
   const space = options.space?.trim();
   const kg = options.kg?.trim();
+  if (options.space !== undefined && !space) {
+    throw new Error(`${command}: --space must not be empty`);
+  }
+  if (options.kg !== undefined && !kg) {
+    throw new Error(`${command}: --kg must not be empty`);
+  }
   if (space && kg && space !== kg) {
     throw new Error(`${command}: use either --space or --kg, not both`);
   }
@@ -1212,6 +1218,12 @@ async function cmdSpacesCreate(
 ): Promise<void> {
   const parent = options.parent?.trim();
   const app = options.app?.trim();
+  if (options.parent !== undefined && !parent) {
+    throw new Error("spaces create: --parent must not be empty");
+  }
+  if (options.app !== undefined && !app) {
+    throw new Error("spaces create: --app must not be empty");
+  }
   if (parent && app) {
     throw new Error("spaces create: pass either --parent or --app, not both");
   }
