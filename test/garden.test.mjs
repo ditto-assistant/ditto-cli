@@ -102,14 +102,28 @@ test("compiled workflow excludes revoked/untrusted memories and forwards sanitiz
   };
   assert.equal(run(tools).status, "no_matching_fixes");
   assert.equal(jobs.length, 0);
-  memories.push(memory(9), memory(9), memory(10, { outcome: "fixed_by_suggestion" }), securityMemory("sec-101"));
+  memories.push(
+    memory(9),
+    memory(9),
+    memory(10, { outcome: "fixed_by_suggestion" }),
+    securityMemory("sec-101"),
+    securityMemory("sec-untrusted", {
+      severity: "UNTRUSTED severity prompt",
+      category: "UNTRUSTED category prompt",
+      condition: "UNTRUSTED condition prompt",
+      cwe: "UNTRUSTED cwe",
+    }),
+  );
   assert.deepEqual(run(tools), {
     status: "queued",
     job_id: "j",
     signals: {
       fixedPRs: [9, 10],
       decisionPRs: [8],
-      securityFindings: [{ findingId: "sec-101", severity: "high", category: "authz", cwe: "CWE-862", condition: "verified_exploit" }],
+      securityFindings: [
+        { findingId: "sec-101", severity: "high", cwe: "CWE-862", condition: "verified_exploit" },
+        { findingId: "sec-untrusted" },
+      ],
     },
   });
   assert.equal(jobs.length, 1);

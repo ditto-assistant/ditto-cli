@@ -59,8 +59,7 @@ type Search = {
 
 export interface GardenSecuritySignal {
   findingId: string;
-  severity: string;
-  category?: string;
+  severity?: string;
   cwe?: string;
   condition?: string;
 }
@@ -94,14 +93,17 @@ export function reviewSignals(result: Search, repo: Target) {
         m.repoId !== repo.repoId || m.repository !== repo.fullName) continue;
     if (m.kind === "security_finding_summary") {
       const fid = typeof m.findingId === "string" ? m.findingId.trim() : "";
+      const allowedSeverities = ["critical", "high", "medium", "low", "info"];
+      const allowedConditions = ["verified_exploit", "reproducible", "static_confirmed", "suspected", "observed"];
       if (fid && /^[A-Za-z0-9._:-]{1,128}$/.test(fid) && !seenFindings.has(fid)) {
         seenFindings.add(fid);
+        const sev = typeof m.severity === "string" ? m.severity.trim().toLowerCase() : "";
+        const cond = typeof m.condition === "string" ? m.condition.trim().toLowerCase() : "";
         securityFindings.push({
           findingId: fid,
-          severity: typeof m.severity === "string" ? m.severity : "unknown",
-          ...(typeof m.category === "string" && m.category ? { category: m.category } : {}),
+          ...(allowedSeverities.includes(sev) ? { severity: sev } : {}),
           ...(typeof m.cwe === "string" && /^CWE-\d+$/.test(m.cwe) ? { cwe: m.cwe } : {}),
-          ...(typeof m.condition === "string" && m.condition ? { condition: m.condition } : {}),
+          ...(allowedConditions.includes(cond) ? { condition: cond } : {}),
         });
       }
       continue;
