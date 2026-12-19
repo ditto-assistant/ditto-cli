@@ -1,8 +1,109 @@
 import { randomBytes } from "node:crypto";
-import { chmod, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
-import { dirname } from "node:path";
+import { chmod, mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { dirname, resolve } from "node:path";
 import { authFilePath } from "./config.js";
 import { type EndpointProfile, profileView, setProfileEndpointPatch } from "./profile-state.js";
+
+const LOCK_TIMEOUT_MS = 10_000;
+const STALE_LOCK_MS = 10_000;
+const inProcessLocks = new Map<string, Promise<void>>();
+
+const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+
+function isPidDead(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) return false;
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "ESRCH";
+  }
+}
+
+async function tryReclaimStaleLock(lockPath: string): Promise<boolean> {
+  try {
+    const info = await stat(lockPath);
+    const ageMs = Date.now() - info.mtimeMs;
+    if (ageMs > STALE_LOCK_MS) {
+      await rm(lockPath, { force: true });
+      return true;
+    }
+    if (ageMs > 100 && process.platform !== "win32") {
+      const content = (await readFile(lockPath, "utf-8")).trim();
+      const holderPid = Number.parseInt(content.split(":")[0] ?? "", 10);
+      if (isPidDead(holderPid)) {
+        await rm(lockPath, { force: true });
+        return true;
+      }
+    }
+  } catch {
+    // Lock disappeared or could not be inspected; caller will retry acquire.
+  }
+  return false;
+}
+
+/**
+ * Serializes read-merge-write operations on a config file across both
+ * concurrent promises in the same process and separate CLI processes (e.g. a
+ * detached headless-login worker and an interactive command).
+ */
+async function withAuthFileLock<T>(filePath: string, fn: () => Promise<T>): Promise<T> {
+  const key = resolve(filePath);
+  const previous = inProcessLocks.get(key) ?? Promise.resolve();
+  let releaseInProcess!: () => void;
+  const current = new Promise<void>((r) => {
+    releaseInProcess = r;
+  });
+  const chained = previous.then(() => current);
+  inProcessLocks.set(key, chained);
+
+  await previous;
+  try {
+    await mkdir(dirname(filePath), { recursive: true, mode: 0o700 });
+    const lockPath = `${filePath}.lock`;
+    const token = `${process.pid}:${randomBytes(8).toString("hex")}`;
+    const deadline = Date.now() + LOCK_TIMEOUT_MS;
+
+    while (true) {
+      try {
+        await writeFile(lockPath, `${token}\n`, { flag: "wx", mode: 0o600 });
+        break;
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        if (code === "ENOENT") {
+          await mkdir(dirname(filePath), { recursive: true, mode: 0o700 });
+          continue;
+        }
+        if (code !== "EEXIST") throw err;
+        if (Date.now() >= deadline) {
+          throw new Error(`timed out waiting for auth config lock (${lockPath})`);
+        }
+        const reclaimed = await tryReclaimStaleLock(lockPath);
+        if (!reclaimed) {
+          await sleep(10 + Math.floor(Math.random() * 20));
+        }
+      }
+    }
+
+    try {
+      return await fn();
+    } finally {
+      try {
+        const held = (await readFile(lockPath, "utf-8")).trim();
+        if (held === token) {
+          await rm(lockPath, { force: true });
+        }
+      } catch {
+        // Lock was already cleaned up.
+      }
+    }
+  } finally {
+    releaseInProcess();
+    if (inProcessLocks.get(key) === chained) {
+      inProcessLocks.delete(key);
+    }
+  }
+}
 
 /**
  * A Bittensor hotkey saved by `heyditto login --hotkey`. Only a reference to
@@ -118,18 +219,25 @@ async function writeConfigFileAtomically(filePath: string, payload: StoredAuth):
 export async function writeStoredAuth(auth: StoredAuth, filePath = authFilePath()): Promise<void> {
   const cleaned = auth.apiKey?.trim();
   if (!cleaned) throw new Error("refusing to store empty api key");
-  await writeConfigFileAtomically(filePath, { ...auth, apiKey: cleaned });
+  await withAuthFileLock(filePath, () => writeConfigFileAtomically(filePath, { ...auth, apiKey: cleaned }));
 }
 
-/** Merge fields into the stored auth file without dropping the saved key or agent fields. */
-export async function updateStoredAuth(partial: Partial<StoredAuth>, filePath = authFilePath()): Promise<StoredAuth> {
-  const current = (await readStoredAuth(filePath)) ?? {};
+function applyAuthPatch(current: StoredAuth, partial: Partial<StoredAuth>): StoredAuth {
   const merged: StoredAuth = { ...current, ...partial };
   for (const [k, v] of Object.entries(partial)) {
     if (v === undefined) delete (merged as Record<string, unknown>)[k];
   }
-  await writeConfigFileAtomically(filePath, merged);
   return merged;
+}
+
+/** Merge fields into the stored auth file without dropping the saved key or agent fields. */
+export async function updateStoredAuth(partial: Partial<StoredAuth>, filePath = authFilePath()): Promise<StoredAuth> {
+  return withAuthFileLock(filePath, async () => {
+    const current = (await readStoredAuth(filePath)) ?? {};
+    const merged = applyAuthPatch(current, partial);
+    await writeConfigFileAtomically(filePath, merged);
+    return merged;
+  });
 }
 
 export async function writeStoredKey(key: string): Promise<void> {
@@ -148,23 +256,27 @@ export async function saveLogin(key: string, extra: { defaultEndpoint?: string; 
   const cleaned = key.trim();
   if (!cleaned) throw new Error("refusing to store empty api key");
   const filePath = extra.filePath ?? authFilePath();
-  const partial: Partial<StoredAuth> = {
-    apiKey: cleaned,
-    hotkey: undefined,
-    agentMode: undefined,
-    agentAccountID: undefined,
-    agentUserID: undefined,
-    agentCaller: undefined,
-    claimURL: undefined,
-    createdAt: new Date().toISOString(),
-  };
-  if (extra.defaultEndpoint) {
-    // Saved into the active profile (and its `defaultEndpoint` mirror), so a
-    // re-login cannot silently desynchronize the two.
-    const current = await readStoredAuth(filePath);
-    Object.assign(partial, setProfileEndpointPatch(current, profileView(current).active, extra.defaultEndpoint));
-  }
-  return updateStoredAuth(partial, filePath);
+  return withAuthFileLock(filePath, async () => {
+    const current = (await readStoredAuth(filePath)) ?? {};
+    const partial: Partial<StoredAuth> = {
+      apiKey: cleaned,
+      hotkey: undefined,
+      agentMode: undefined,
+      agentAccountID: undefined,
+      agentUserID: undefined,
+      agentCaller: undefined,
+      claimURL: undefined,
+      createdAt: new Date().toISOString(),
+    };
+    if (extra.defaultEndpoint) {
+      // Saved into the active profile (and its `defaultEndpoint` mirror), so a
+      // re-login cannot silently desynchronize the two.
+      Object.assign(partial, setProfileEndpointPatch(current, profileView(current).active, extra.defaultEndpoint));
+    }
+    const merged = applyAuthPatch(current, partial);
+    await writeConfigFileAtomically(filePath, merged);
+    return merged;
+  });
 }
 
 /**

@@ -6,11 +6,15 @@
  * `/api/v2/mcp/device-token` until approved, denied, or expired, saves the
  * minted API key into the captured config path, and exits.
  */
-import { type DeviceLoginWorkerPayload, pollDeviceLogin } from "./device-login.js";
+import {
+  type DeviceLoginWorkerPayload,
+  normalizeHeadlessExpiresIn,
+  normalizeHeadlessInterval,
+  pollDeviceLogin,
+} from "./device-login.js";
 import { saveLogin } from "./store.js";
 
 const STDIN_TIMEOUT_MS = 5000;
-const MAX_EXPIRES_IN_SECONDS = 3600;
 
 async function readPayload(): Promise<DeviceLoginWorkerPayload | undefined> {
   return new Promise((resolve) => {
@@ -39,11 +43,8 @@ async function readPayload(): Promise<DeviceLoginWorkerPayload | undefined> {
           finish(undefined);
           return;
         }
-        const expiresIn = Math.min(
-          MAX_EXPIRES_IN_SECONDS,
-          Math.max(30, Number(parsed.expiresIn) || 600),
-        );
-        const interval = Math.min(60, Math.max(1, Number(parsed.interval) || 5));
+        const expiresIn = normalizeHeadlessExpiresIn(parsed.expiresIn);
+        const interval = normalizeHeadlessInterval(parsed.interval);
         finish({
           deviceCode: parsed.deviceCode.trim(),
           expiresIn,

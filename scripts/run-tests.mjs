@@ -27,17 +27,33 @@ const cleanup = () => {
   }
 };
 
+let forwardedSignal;
+const signalHandlers = new Map();
 for (const signal of ["SIGINT", "SIGTERM"]) {
-  process.on(signal, () => {
+  const handler = () => {
+    forwardedSignal ??= signal;
     child.kill(signal);
-  });
+  };
+  signalHandlers.set(signal, handler);
+  process.on(signal, handler);
 }
 
 child.on("close", (code, signal) => {
   cleanup();
-  if (signal) {
-    process.kill(process.pid, signal);
-    return;
+  // Drop our forwarding handlers before re-raising so the signal terminates
+  // this wrapper instead of being swallowed by the handler above.
+  for (const [sig, handler] of signalHandlers) {
+    process.off(sig, handler);
+  }
+  const termSignal = signal ?? forwardedSignal;
+  if (termSignal) {
+    try {
+      process.kill(process.pid, termSignal);
+    } catch {
+      // Fall through to conventional 128 + signum exit below.
+    }
+    const sigNum = os.constants.signals[termSignal];
+    process.exit(typeof sigNum === "number" ? 128 + sigNum : 1);
   }
   process.exit(code ?? 1);
 });

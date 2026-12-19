@@ -242,7 +242,9 @@ export class HostClient {
     if (frame.hostId && !this.pinnedHostId && frame.hostId !== this.hostId) {
       this.hostId = frame.hostId;
       const targetPath = this.authPath ?? authFilePath();
-      this.pendingHostIdSave = updateStoredAuth({ hostId: frame.hostId }, targetPath)
+      const previous = this.pendingHostIdSave ?? Promise.resolve();
+      this.pendingHostIdSave = previous
+        .then(() => updateStoredAuth({ hostId: frame.hostId }, targetPath))
         .then(() => undefined)
         .catch(() => undefined);
     }
