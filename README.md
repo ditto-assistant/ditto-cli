@@ -544,33 +544,33 @@ of machine-local overrides. Running unattended requires preauthorizing the
 budgeted tool explicitly. If the service lacks that tool, apply the server
 update before scheduling paid work.
 
-### Ditto Garden quality workflows
+### Ditto Garden quality, security, and augmentation workflows
 
 A company manager chooses one enrolled repository, its Review Space and a job budget.
 The GitHub installation must already grant access. Use `heyditto review access`
 to inspect it and `heyditto garden add owner/repo --org acme` for a new registration.
-A staff member with Backroom access can pin `review_memories` and `ditto_garden`
-individually with `heyditto garden flag --org acme --key NAME --state on --confirm`.
-Both must be enabled. Review memory stores titles, paths and dismissal decisions
-in the bound Space. Disabling writes keeps historical records.
+A staff member with Backroom access can pin `review_memories`, `ditto_garden`, and
+`agentic_pentest` individually with `heyditto garden flag --org acme --key NAME --state on --confirm`.
 
 ```sh
+heyditto garden org-status --org acme
+heyditto garden policy acme/widgets --org acme --auto-merge on --merge-method squash --max-prs-per-day 2 --max-merges-per-day 2 --daily-budget-cents 500 --security-sweep on --augmentation on
 heyditto garden memory acme/widgets --org acme --space acme/dev
+heyditto garden memories acme/widgets --org acme --status active
+heyditto garden revoke-memory PAIR_ID --repository acme/widgets --org acme --reason "rule overturned"
 heyditto garden configure acme/widgets --org acme --space acme/dev --task regression --weekly-cents 500
+heyditto garden configure acme/widgets --org acme --space acme/dev --task security --sweep-scope org --apply
+heyditto garden security-sweep --org acme --mode local_sandbox
+heyditto garden pulls acme/widgets --org acme
+heyditto garden merge 42 --repository acme/widgets --org acme --dry-run
+heyditto garden audit --org acme
 ```
 
 Configure defaults to a dry run. Add `--apply` to authorize the budgeted tool,
-and `--weekly` to run on Mondays at 14:00 UTC. Omitting `--weekly` sets a manual schedule.
-Choose `regression`, `property`, `e2e`, `simulation`, `simplify` or `cleanup`.
-Reconfiguring the same registration in the same Space updates its workflow.
-Budget applies to one job per workflow per UTC week. A failed dispatch can use
-that reservation. Search and other tools may incur separate charges.
-
-Use the returned workflow UUID for `garden status`, `test`, `run`, `runs`, `pause`
-or `resume`, each with `--space acme/dev`. Test requests simulation. Run can
-spend the allowance even if the schedule is paused. A run with no matching
-merged fixes stops before dispatch. The search samples recent memories and
-returns PR references only. Check historical dismissals against current policy.
-Inspect the job with `heyditto code status JOB_ID` and verify any resulting PR
-with `heyditto garden gate 42 --repository acme/widgets --org acme`.
-The gate reports readiness and leaves the merge decision to the operator.
+`--weekly` to run on Mondays at 14:00 UTC, and `--auto-merge` to opt the workflow
+into the server-side closed-loop merge rail (only active when repository policy
+explicitly enables `auto_merge`). Choose `regression`, `property`, `e2e`,
+`simulation`, `simplify`, `cleanup`, `security`, or `augmentation`.
+Inspect tracked PRs with `heyditto garden pulls`, evaluate readiness with
+`heyditto garden gate 42 --repository acme/widgets --org acme`, and execute or
+dry-run exact-head merges with `heyditto garden merge`.
