@@ -80,6 +80,7 @@ interface SaveOptions extends CommonOptions {
   sourceContext?: string;
   response?: string;
   vendorId?: string;
+  space?: string;
 }
 
 interface SearchOptions extends CommonOptions {
@@ -90,6 +91,7 @@ interface SearchOptions extends CommonOptions {
   until?: string;
   timezone?: string;
   filter?: string;
+  space?: string;
 }
 
 interface AggregateOptions extends CommonOptions {
@@ -99,11 +101,13 @@ interface AggregateOptions extends CommonOptions {
   until?: string;
   timezone?: string;
   filter?: string;
+  space?: string;
   kg?: string;
 }
 
 interface FetchOptions extends CommonOptions {
   memoryFormat?: string;
+  space?: string;
 }
 
 interface ListOptions extends CommonOptions {
@@ -113,6 +117,7 @@ interface ListOptions extends CommonOptions {
   source?: string;
   archived?: boolean;
   includeArchived?: boolean;
+  space?: string;
 }
 
 interface UpdateOptions extends CommonOptions {
@@ -123,6 +128,7 @@ interface UpdateOptions extends CommonOptions {
   editsJson?: string;
   editsFile?: string;
   baseRevision?: string;
+  space?: string;
 }
 
 interface PublishOptions extends CommonOptions {
@@ -137,14 +143,17 @@ interface UnpublishOptions extends CommonOptions {
 
 interface SubjectsOptions extends CommonOptions {
   topK?: string;
+  space?: string;
 }
 
 interface MemoriesOptions extends CommonOptions {
   query?: string;
+  space?: string;
 }
 
 interface NetworkOptions extends CommonOptions {
   limit?: string;
+  space?: string;
 }
 
 interface MyMemoriesOptions extends CommonOptions {
@@ -153,9 +162,11 @@ interface MyMemoriesOptions extends CommonOptions {
   source?: string;
   archived?: boolean;
   includeArchived?: boolean;
+  space?: string;
 }
 
 interface SubjectEdgesOptions extends CommonOptions {
+  space?: string;
   kg?: string;
   limit?: string;
   minWeight?: string;
@@ -170,11 +181,19 @@ interface GraphSharingOptions extends CommonOptions {
 
 interface DeleteOptions extends CommonOptions {
   confirm?: boolean;
+  space?: string;
   kg?: string;
 }
 
 interface ArchiveOptions extends CommonOptions {
+  space?: string;
   kg?: string;
+}
+
+interface SpaceCreateOptions extends CommonOptions {
+  description?: string;
+  parent?: string;
+  app?: string;
 }
 
 interface InitOptions extends CommonOptions {
@@ -195,6 +214,23 @@ interface LoginOptions extends CommonOptions, HotkeyLoginOptions {
   approve?: string;
   yes?: boolean;
   expires?: string;
+}
+
+function resolveSpaceOption(options: { space?: string; kg?: string }, command: string): string | undefined {
+  const space = options.space?.trim();
+  const kg = options.kg?.trim();
+  if (space && kg && space !== kg) {
+    throw new Error(`${command}: use either --space or --kg, not both`);
+  }
+  return space || kg || undefined;
+}
+
+function spaceAliasOption(): Option {
+  return new Option("--space <alias>", "space alias from 'heyditto spaces available' (default: main)");
+}
+
+function legacyKgOption(): Option {
+  return new Option("--kg <alias>", "deprecated alias for --space").hideHelp();
 }
 
 function outputOption(): Option {
@@ -465,7 +501,7 @@ function agentChatArgs(options: AgentChatOptions): Record<string, unknown> {
 }
 
 function spaceOption(): Option {
-  return new Option("--space <alias>", "space whose agents to use, e.g. a company space (heyditto knowledge-graphs lists them); default: your own");
+  return new Option("--space <alias>", "space whose agents to use, e.g. a company space (heyditto spaces available lists them); default: your own");
 }
 
 async function readKeyFromStdin(): Promise<string> {
@@ -774,6 +810,8 @@ async function cmdSave(content: string[], options: SaveOptions): Promise<void> {
   };
   if (options.response) args.response = options.response;
   if (options.vendorId) args.vendorId = options.vendorId;
+  const space = resolveSpaceOption(options, "save");
+  if (space) args.space = space;
   await callAndPrint("save_memory", args, format);
 }
 
@@ -788,6 +826,8 @@ async function cmdSearch(queries: string[], options: SearchOptions): Promise<voi
   if (options.until) args.until = options.until;
   if (options.timezone) args.timezone = options.timezone;
   if (options.filter) args.filter = parseJSONOption(options.filter, "--filter");
+  const space = resolveSpaceOption(options, "search");
+  if (space) args.space = space;
   await callUnified("search_memories", args, format);
 }
 
@@ -801,14 +841,18 @@ async function cmdAggregate(groupBy: string, options: AggregateOptions): Promise
   if (options.until) args.until = options.until;
   if (options.timezone) args.timezone = options.timezone;
   if (options.filter) args.filter = parseJSONOption(options.filter, "--filter");
-  if (options.kg) args.space = options.kg;
+  const space = resolveSpaceOption(options, "aggregate");
+  if (space) args.space = space;
   await callAndPrint("aggregate_memories", args, format);
 }
 
 async function cmdFetch(ids: string[], options: FetchOptions): Promise<void> {
   const format = parseOutputFormat(options.output);
   const memoryFormat = parseMemoryFormat(options.memoryFormat);
-  await callUnified("fetch_memories", { ids, format: memoryFormat }, format);
+  const args: Record<string, unknown> = { ids, format: memoryFormat };
+  const space = resolveSpaceOption(options, "fetch");
+  if (space) args.space = space;
+  await callUnified("fetch_memories", args, format);
 }
 
 async function cmdList(options: ListOptions): Promise<void> {
@@ -822,6 +866,8 @@ async function cmdList(options: ListOptions): Promise<void> {
   if (options.source) args.source = options.source;
   const archived = archiveListFilter(options, "list");
   if (archived) args.archived = archived;
+  const space = resolveSpaceOption(options, "list");
+  if (space) args.space = space;
   await callAndPrint("list_memories", args, format);
 }
 
@@ -859,6 +905,8 @@ async function cmdUpdate(id: string, options: UpdateOptions): Promise<void> {
   if (options.contentFile) args.content = await readTextFile(options.contentFile, "--content-file");
   if (options.title !== undefined) args.title = options.title;
   if (options.sourceContext !== undefined) args.sourceContext = options.sourceContext;
+  const space = resolveSpaceOption(options, "update");
+  if (space) args.space = space;
 
   if (options.editsJson || options.editsFile) {
     const raw = options.editsJson ?? (await readTextFile(options.editsFile!, "--edits-file"));
@@ -906,6 +954,8 @@ async function cmdSubjects(query: string[], options: SubjectsOptions): Promise<v
   const args: Record<string, unknown> = { query: query.join(" ") };
   const topK = parseIntegerOption(options.topK, "--top-k");
   if (topK !== undefined) args.topK = topK;
+  const space = resolveSpaceOption(options, "subjects");
+  if (space) args.space = space;
   await callAndPrint("search_subjects", args, format);
 }
 
@@ -913,6 +963,8 @@ async function cmdMemories(subjectIds: string[], options: MemoriesOptions): Prom
   const format = parseOutputFormat(options.output);
   const args: Record<string, unknown> = { subjectIds };
   if (options.query) args.query = options.query;
+  const space = resolveSpaceOption(options, "memories");
+  if (space) args.space = space;
   await callAndPrint("search_memories_in_subjects", args, format);
 }
 
@@ -921,6 +973,8 @@ async function cmdNetwork(pairId: string, options: NetworkOptions): Promise<void
   const args: Record<string, unknown> = { pairId };
   const limit = parseIntegerOption(options.limit, "--limit");
   if (limit !== undefined) args.limit = limit;
+  const space = resolveSpaceOption(options, "network");
+  if (space) args.space = space;
   await callAndPrint("get_memory_network", args, format);
 }
 
@@ -941,12 +995,15 @@ async function cmdMyMemories(options: MyMemoriesOptions): Promise<void> {
   if (options.source) args.source = options.source;
   const archived = archiveListFilter(options, "my-memories");
   if (archived) args.archived = archived;
+  const space = resolveSpaceOption(options, "my-memories");
+  if (space) args.space = space;
   await callAndPrint("list_memories", args, parseOutputFormat(options.output));
 }
 
 async function cmdSubjectEdges(subjectId: string, options: SubjectEdgesOptions): Promise<void> {
   const args: Record<string, unknown> = { subjectId };
-  if (options.kg) args.space = options.kg;
+  const space = resolveSpaceOption(options, "subject-edges");
+  if (space) args.space = space;
   const limit = parseIntegerOption(options.limit, "--limit");
   if (limit !== undefined) args.limit = limit;
   const minWeight = parseNumberOption(options.minWeight, "--min-weight");
@@ -971,7 +1028,8 @@ async function cmdDelete(memoryId: string, options: DeleteOptions): Promise<void
     throw new Error("delete: pass --confirm to permanently delete this memory");
   }
   const args: Record<string, unknown> = { memoryId, confirm: true };
-  if (options.kg) args.space = options.kg;
+  const space = resolveSpaceOption(options, "delete");
+  if (space) args.space = space;
   await callAndPrint("delete_memory", args, parseOutputFormat(options.output));
 }
 
@@ -979,7 +1037,8 @@ async function cmdDelete(memoryId: string, options: DeleteOptions): Promise<void
 // restores memories through set_memory_archived (DITTO-4035).
 async function cmdSetArchived(archived: boolean, memoryIds: string[], options: ArchiveOptions): Promise<void> {
   const args: Record<string, unknown> = { memoryIds, archived };
-  if (options.kg) args.space = options.kg;
+  const space = resolveSpaceOption(options, "archive");
+  if (space) args.space = space;
   await callAndPrint("set_memory_archived", args, parseOutputFormat(options.output), true);
 }
 
@@ -1144,15 +1203,22 @@ function cmdConfig(options: CommonOptions): void {
   process.stdout.write(`${JSON.stringify(config, null, 2)}\n`);
 }
 
-// These commands mirror the MCP subscription tools. Subscriptions only ever
-// cover other users' public workspaces by @username; this cannot touch the account's
-// own workspace or app workspace, since those are not subscriptions.
-async function cmdGraphsCreate(
+// These commands mirror the MCP space & subscription tools. Subscriptions only ever
+// cover other users' public spaces by @username; they do not modify your own
+// space or an app space.
+async function cmdSpacesCreate(
   nameParts: string[],
-  options: CommonOptions & { app?: string },
+  options: SpaceCreateOptions,
 ): Promise<void> {
-  const args: Record<string, unknown> = { name: nameParts.join(" ") };
+  const parent = options.parent?.trim();
   const app = options.app?.trim();
+  if (parent && app) {
+    throw new Error("spaces create: pass either --parent or --app, not both");
+  }
+  const args: Record<string, unknown> = { name: nameParts.join(" ") };
+  const description = options.description?.trim();
+  if (description) args.description = description;
+  if (parent) args.parent = parent;
   if (app) args.app = app;
   await callAndPrint(
     "create_space",
@@ -1250,17 +1316,18 @@ Coding agents:
         "--vendor-id <id>",
         "caller-stable id for deduplication (e.g. session::turn-id)",
       )
+      .addOption(spaceAliasOption())
       .addOption(outputOption())
       .action(cmdSave),
     `  heyditto save "Project X uses Bun + SolidJS"
-  heyditto save "$(cat note.md)" --source document --source-context note.md`,
+  heyditto save "$(cat note.md)" --source document --source-context note.md --space work`,
   );
 
   addExamples(
     program
       .command("search")
-      .description("search private memories, optionally public workspaces")
-      .summary("search private memories, optionally public workspaces")
+      .description("search private memories, optionally public spaces")
+      .summary("search private memories, optionally public spaces")
       .argument("<query...>", "one or more search queries")
       .option("--include-public", "include public DittoHub memories")
       .option("--filter-username <username>", "scope public results to a username")
@@ -1269,6 +1336,7 @@ Coding agents:
       .option("--until <expression>", 'time upper bound, e.g. "2026-04"')
       .option("--timezone <iana>", 'IANA timezone, e.g. "America/New_York"')
       .option("--filter <json>", "structured filter object as JSON")
+      .addOption(spaceAliasOption())
       .addOption(outputOption())
       .action(cmdSearch),
     `  heyditto search "typescript preferences"
@@ -1291,7 +1359,8 @@ Coding agents:
       .option("--until <expression>", 'time upper bound')
       .option("--timezone <iana>", 'IANA timezone')
       .option("--filter <json>", "structured filter object as JSON")
-      .option("--kg <alias>", "knowledge graph alias")
+      .addOption(spaceAliasOption())
+      .addOption(legacyKgOption())
       .addOption(outputOption())
       .action(cmdAggregate),
     `  heyditto aggregate source --limit 20 --output json
@@ -1304,6 +1373,7 @@ Coding agents:
     .summary("fetch memories by id")
     .argument("<id...>", "memory ids or public share ids")
     .addOption(memoryFormatOption())
+    .addOption(spaceAliasOption())
     .addOption(outputOption())
     .action(cmdFetch);
 
@@ -1317,6 +1387,7 @@ Coding agents:
     .option("--source <source>", "filter by memory source")
     .option("--archived", "list only archived memories")
     .option("--include-archived", "include archived memories")
+    .addOption(spaceAliasOption())
     .addOption(outputOption())
     .action(cmdList);
 
@@ -1330,6 +1401,7 @@ Coding agents:
     .option("--source <source>", "filter by memory source")
     .option("--archived", "list only archived memories")
     .option("--include-archived", "include archived memories")
+    .addOption(spaceAliasOption())
     .addOption(outputOption())
     .action(cmdMyMemories);
 
@@ -1345,6 +1417,7 @@ Coding agents:
     .option("--edits-json <json>", "structured block edits as JSON")
     .option("--edits-file <path>", "path to structured block edits JSON")
     .option("--base-revision <number>", "base memory revision")
+    .addOption(spaceAliasOption())
     .addOption(outputOption())
     .addHelpText(
       "after",
@@ -1385,7 +1458,8 @@ Examples:
     .summary("permanently delete a saved memory")
     .argument("<memory-id>", "memory id")
     .requiredOption("--confirm", "confirm permanent deletion")
-    .option("--kg <alias>", "workspace alias")
+    .addOption(spaceAliasOption())
+    .addOption(legacyKgOption())
     .addOption(outputOption())
     .action(cmdDelete);
 
@@ -1395,7 +1469,8 @@ Examples:
     .description("archive memories: hide them from recall and search without deleting them")
     .summary("archive memories (reversible hide)")
     .argument("<memory-id...>", "memory ids (up to 20)")
-    .option("--kg <alias>", "workspace alias")
+    .addOption(spaceAliasOption())
+    .addOption(legacyKgOption())
     .addOption(outputOption())
     .addHelpText(
       "after",
@@ -1415,7 +1490,8 @@ Examples:
     .description("restore archived memories so recall and search use them again")
     .summary("restore archived memories")
     .argument("<memory-id...>", "memory ids (up to 20)")
-    .option("--kg <alias>", "workspace alias")
+    .addOption(spaceAliasOption())
+    .addOption(legacyKgOption())
     .addOption(outputOption())
     .action((ids: string[], options: ArchiveOptions) => cmdSetArchived(false, ids, options));
 
@@ -1425,6 +1501,7 @@ Examples:
     .summary("search the subject graph")
     .argument("<query...>", "subject search query")
     .option("--top-k <number>", "maximum number of subjects")
+    .addOption(spaceAliasOption())
     .addOption(outputOption())
     .action(cmdSubjects);
 
@@ -1434,7 +1511,8 @@ Examples:
     .description("list related subjects for a subject")
     .summary("list related subjects for a subject")
     .argument("<subject-id>", "subject id")
-    .option("--kg <alias>", "workspace alias")
+    .addOption(spaceAliasOption())
+    .addOption(legacyKgOption())
     .option("--limit <number>", "maximum number of related subjects")
     .option("--min-weight <number>", "minimum edge weight from 0 to 1")
     .addOption(outputOption())
@@ -1446,6 +1524,7 @@ Examples:
     .summary("fetch memory previews for subjects")
     .argument("<subject-id...>", "subject ids")
     .option("--query <query>", "optional search query")
+    .addOption(spaceAliasOption())
     .addOption(outputOption())
     .action(cmdMemories);
 
@@ -1455,6 +1534,7 @@ Examples:
     .summary("traverse related memories")
     .argument("<pair-id>", "memory pair id")
     .option("--limit <number>", "maximum number of related memories")
+    .addOption(spaceAliasOption())
     .addOption(outputOption())
     .action(cmdNetwork);
 
@@ -1470,8 +1550,8 @@ Examples:
     .command("knowledge-graphs")
     .alias("list_knowledge_graphs")
     .alias("list_spaces")
-    .description("list readable workspaces")
-    .summary("list readable workspaces")
+    .description("list readable spaces")
+    .summary("list readable spaces")
     .addOption(outputOption())
     .action(cmdKnowledgeGraphs);
 
@@ -1479,79 +1559,91 @@ Examples:
     .command("graph-sharing")
     .alias("set_knowledge_graph_sharing")
     .alias("set_space_sharing")
-    .description("configure whether others can subscribe to your workspace")
-    .summary("configure workspace sharing")
-    .option("--enable", "allow public subscriptions to your workspace")
-    .option("--disable", "disable public subscriptions to your workspace")
-    .option("--title <title>", "subscribable workspace title")
-    .option("--description <description>", "subscribable workspace description")
+    .description("configure whether others can subscribe to your space")
+    .summary("configure space sharing")
+    .option("--enable", "allow public subscriptions to your space")
+    .option("--disable", "disable public subscriptions to your space")
+    .option("--title <title>", "subscribable space title")
+    .option("--description <description>", "subscribable space description")
     .addOption(outputOption())
     .action(cmdGraphSharing);
 
-  const graphs = program
-    .command("graphs")
-    .description("manage workspace subscriptions")
-    .summary("manage workspace subscriptions")
+  const spaces = program
+    .command("spaces")
+    .alias("graphs")
+    .description("create and manage Ditto spaces and subscriptions")
+    .summary("create and manage spaces and subscriptions")
     .showHelpAfterError()
     .addHelpText(
       "after",
       `
-Subscriptions cover other users' public workspaces by @username. They do not modify
-your own workspace or an app workspace.`,
+Subscriptions cover other users' public spaces by @username. They do not modify
+your own space or an app space.`,
     );
 
-  graphs
-    .command("create")
-    .description("create a dedicated workspace you own (optionally owned by an app)")
-    .argument("<name...>", "workspace name")
-    .option(
-      "--app <appId>",
-      "create the workspace OWNED BY one of your apps (an app can own many workspaces)",
-    )
-    .addOption(outputOption())
-    .action(cmdGraphsCreate);
+  addExamples(
+    spaces
+      .command("create")
+      .description("create a Ditto space you own (standalone, sub-space, or app-owned)")
+      .argument("<name...>", "space name")
+      .option("--description <text>", "optional short description (max 1000 characters)")
+      .option(
+        "--parent <alias>",
+        "parent space alias (e.g. acme/cases) to create a sub-space under; requires write/admin on parent",
+      )
+      .option(
+        "--app <appId>",
+        "create the space OWNED BY one of your apps (an app can own many spaces)",
+      )
+      .addOption(outputOption())
+      .action(cmdSpacesCreate),
+    `  heyditto spaces create "Trial Prep"
+  heyditto spaces create "Case 42" --parent acme/cases --description "Trial prep notes"`,
+  );
 
-  graphs
+  spaces
     .command("list")
-    .description("list public workspaces you're subscribed to")
+    .description("list public spaces you're subscribed to")
     .addOption(outputOption())
     .action(cmdGraphsList);
 
-  graphs
+  spaces
     .command("available")
+    .alias("list_spaces")
     .alias("list_knowledge_graphs")
-    .description("list readable workspaces")
+    .description("list readable spaces")
     .addOption(outputOption())
     .action(cmdKnowledgeGraphs);
 
-  graphs
+  spaces
     .command("add")
-    .description("subscribe to a public workspace")
-    .argument("<username>", "public workspace username, with or without @")
+    .description("subscribe to a public space")
+    .argument("<username>", "public space username, with or without @")
     .addOption(outputOption())
     .action(cmdGraphsAdd);
 
-  graphs
+  spaces
     .command("remove")
-    .description("unsubscribe from a public workspace")
-    .argument("<username>", "public workspace username, with or without @")
+    .description("unsubscribe from a public space")
+    .argument("<username>", "public space username, with or without @")
     .addOption(outputOption())
     .action(cmdGraphsRemove);
 
-  graphs
+  spaces
     .command("subscribers")
-    .description("list who is subscribed to your workspace")
+    .description("list who is subscribed to your space")
     .addOption(outputOption())
     .action(cmdGraphsSubscribers);
 
-  graphs
+  spaces
     .command("sharing")
+    .alias("set_space_sharing")
     .alias("set_knowledge_graph_sharing")
-    .description("configure whether others can subscribe to your workspace")
-    .option("--enable", "allow public subscriptions to your workspace")
-    .option("--disable", "disable public subscriptions to your workspace")
-    .option("--title <title>", "subscribable workspace title")
-    .option("--description <description>", "subscribable workspace description")
+    .description("configure whether others can subscribe to your space")
+    .option("--enable", "allow public subscriptions to your space")
+    .option("--disable", "disable public subscriptions to your space")
+    .option("--title <title>", "subscribable space title")
+    .option("--description <description>", "subscribable space description")
     .addOption(outputOption())
     .action(cmdGraphSharing);
 
@@ -1861,7 +1953,7 @@ async function main(): Promise<void> {
   const argv = [...process.argv];
   const args = argv.slice(2);
   if (
-    args[0] === "graphs" &&
+    (args[0] === "spaces" || args[0] === "graphs") &&
     (args.length === 1 || (args[1].startsWith("-") && args[1] !== "-h" && args[1] !== "--help"))
   ) {
     argv.splice(3, 0, "list");
