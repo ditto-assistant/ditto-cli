@@ -76,26 +76,27 @@ Run `heyditto --help` or `heyditto <command> --help` for full flags. Most comman
 ### Memory & Knowledge Graph
 
 ```bash
-heyditto save "Project X uses Bun + SolidJS" [--source document --source-context note.md]
-heyditto search "typescript preferences" [--include-public --filter-username <u>]
-heyditto fetch <id>... [--memory-format full|outline|blocks]
-heyditto list [--username <u> --limit <n> --offset <n> --source <s>]
-heyditto my-memories [--limit <n> --source <s>]
-heyditto update <id> [--content <text>|--content-file <path>|--edits-file <path> --base-revision <n>]
+heyditto save "Project X uses Bun + SolidJS" [--source document --source-context note.md --space <alias>]
+heyditto search "typescript preferences" [--include-public --filter-username <u> --space <alias>]
+heyditto fetch <id>... [--memory-format full|outline|blocks --space <alias>]
+heyditto list [--username <u> --limit <n> --offset <n> --source <s> --space <alias>]
+heyditto my-memories [--limit <n> --source <s> --space <alias>]
+heyditto update <id> [--content <text>|--content-file <path>|--edits-file <path> --base-revision <n> --space <alias>]
 heyditto publish <id> [--title <t> --privacy-mode <mode>]
 heyditto unpublish <id>
-heyditto delete <memory-id> --confirm
-heyditto subjects <query> [--top-k <n>]
-heyditto subject-edges <subject-id> [--limit <n> --min-weight <n> --kg <alias>]
-heyditto memories <subject-id>... [--query <q>]
-heyditto network <pair-id> [--limit <n>]
+heyditto delete <memory-id> --confirm [--space <alias>]
+heyditto subjects <query> [--top-k <n> --space <alias>]
+heyditto subject-edges <subject-id> [--limit <n> --min-weight <n> --space <alias>]
+heyditto memories <subject-id>... [--query <q> --space <alias>]
+heyditto network <pair-id> [--limit <n> --space <alias>]
 heyditto friends
-heyditto graphs list | available | create <name> | add <@user> | remove <@user> | subscribers | sharing
+heyditto spaces create <name...> [--description <text> --parent <alias>|--app <appId>]
+heyditto spaces available | list | add <@user> | remove <@user> | subscribers | sharing   # alias: graphs
 ```
 
 ### Space files (`files`)
 
-Use `heyditto knowledge-graphs` to find your Space aliases. With your HeyDitto account login, browse files across agents, read Markdown, HTML or CSV, and copy a specific revision to another Space. Listing, reading and copying stay in the signed-in primary account, even when other accounts are linked. A copy has its own ID. The original and its share link stay in place. Members of the destination Space can access the copy.
+Use `heyditto spaces available` to find your Space aliases. With your HeyDitto account login, browse files across agents, read Markdown, HTML or CSV, and copy a specific revision to another Space. Listing, reading and copying stay in the signed-in primary account, even when other accounts are linked. A copy has its own ID. The original and its share link stay in place. Members of the destination Space can access the copy.
 
 ```bash
 heyditto files list --space main --query map --output json

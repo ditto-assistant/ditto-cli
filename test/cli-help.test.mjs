@@ -25,7 +25,7 @@ test("global --help prints command list", () => {
   assert.match(result.stdout, /Commands:/);
   assert.match(result.stdout, /\bsave\b/);
   assert.match(result.stdout, /\bsearch\b/);
-  assert.match(result.stdout, /\bgraphs\b/);
+  assert.match(result.stdout, /\bspaces\|graphs\b/);
   assert.match(result.stdout, /\btools\b/);
 });
 
@@ -83,20 +83,59 @@ test("update --help prints file and revision options", () => {
   assert.match(result.stdout, /--base-revision/);
 });
 
-test("graphs --help prints graph subcommands", () => {
-  const result = run(["graphs", "--help"]);
-  assert.equal(result.status, 0);
-  assert.match(result.stdout, /create/);
-  assert.match(result.stdout, /list/);
-  assert.match(result.stdout, /add/);
-  assert.match(result.stdout, /remove/);
-  assert.match(result.stdout, /subscribers/);
+test("spaces --help and graphs --help alias print space subcommands", () => {
+  for (const cmd of ["spaces", "graphs"]) {
+    const result = run([cmd, "--help"]);
+    assert.equal(result.status, 0);
+    assert.match(result.stdout, /create/);
+    assert.match(result.stdout, /available/);
+    assert.match(result.stdout, /list/);
+    assert.match(result.stdout, /add/);
+    assert.match(result.stdout, /remove/);
+    assert.match(result.stdout, /subscribers/);
+    assert.match(result.stdout, /sharing/);
+  }
 });
 
-test("graphs add --help prints subcommand help", () => {
-  const result = run(["graphs", "add", "--help"]);
+test("spaces create --help exposes description, parent, and app options", () => {
+  const result = run(["spaces", "create", "--help"]);
   assert.equal(result.status, 0);
-  assert.match(result.stdout, /Usage: heyditto graphs add/);
+  assert.match(result.stdout, /Usage: heyditto spaces create/);
+  assert.match(result.stdout, /--description/);
+  assert.match(result.stdout, /--parent/);
+  assert.match(result.stdout, /--app/);
+  const conflict = run(["spaces", "create", "Demo", "--parent", "acme/cases", "--app", "app-1"]);
+  assert.notEqual(conflict.status, 0);
+  assert.match(conflict.stderr, /either --parent or --app, not both/);
+  const emptyParent = run(["spaces", "create", "Demo", "--parent", "   "]);
+  assert.notEqual(emptyParent.status, 0);
+  assert.match(emptyParent.stderr, /--parent must not be empty/);
+  const emptyApp = run(["spaces", "create", "Demo", "--app", ""]);
+  assert.notEqual(emptyApp.status, 0);
+  assert.match(emptyApp.stderr, /--app must not be empty/);
+});
+
+test("explicitly empty --space or --kg fails before auth", () => {
+  for (const args of [
+    ["delete", "mem-1", "--confirm", "--space", ""],
+    ["delete", "mem-1", "--confirm", "--space", "   "],
+    ["delete", "mem-1", "--confirm", "--kg", ""],
+    ["search", "notes", "--space", ""],
+    ["archive", "mem-1", "--space", "  "],
+  ]) {
+    const result = run(args);
+    assert.notEqual(result.status, 0, args.join(" "));
+    assert.match(result.stderr, /must not be empty/, args.join(" "));
+  }
+});
+
+test("spaces add --help and graphs add --help print subcommand help", () => {
+  const result = run(["spaces", "add", "--help"]);
+  assert.equal(result.status, 0);
+  assert.match(result.stdout, /Usage: heyditto spaces add/);
+  const alias = run(["graphs", "add", "--help"]);
+  assert.equal(alias.status, 0);
+  assert.match(alias.stdout, /Usage: heyditto spaces add/);
 });
 
 test("new MCP-backed command help is exposed", () => {
@@ -140,10 +179,13 @@ test("delete requires explicit confirmation before auth", () => {
   assert.match(result.stderr, /required option '--confirm'/);
 });
 
-test("graphs available help exposes readable graph listing", () => {
-  const result = run(["graphs", "available", "--help"]);
+test("spaces available help exposes readable space listing", () => {
+  const result = run(["spaces", "available", "--help"]);
   assert.equal(result.status, 0);
-  assert.match(result.stdout, /list readable workspaces/);
+  assert.match(result.stdout, /list readable spaces/);
+  const alias = run(["graphs", "available", "--help"]);
+  assert.equal(alias.status, 0);
+  assert.match(alias.stdout, /list readable spaces/);
 });
 
 test("init help defaults to agent setup without showing legacy flag", () => {

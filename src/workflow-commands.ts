@@ -32,7 +32,7 @@ export function workflowRef(ref: string, space?: string): Record<string, unknown
 }
 
 function spaceOption(): Option {
-  return new Option("--space <alias>", "space the workflow lives in, e.g. acme/research (heyditto knowledge-graphs lists them); default: personal");
+  return new Option("--space <alias>", "space the workflow lives in, e.g. acme/research (heyditto spaces available lists them); default: personal");
 }
 
 function collect(value: string, prev: string[] = []): string[] {
