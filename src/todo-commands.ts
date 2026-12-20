@@ -7,12 +7,12 @@ type Args = Record<string, unknown>;
 
 async function board(call: McpCall, space: string | undefined, write: boolean): Promise<Args> {
   if (space === undefined || space === "main") return {};
-  if (/^app_\S+_\S+$/.test(space)) return { space };
+  const direct = /^app_\S+_\S+$/.test(space);
   if (!space.trim()) throw new Error("Choose an exact Space alias or graph ID.");
   const result = await call("list_spaces", {});
   if (result.isError) throw new Error(result.text);
-  const rows = JSON.parse(result.text).spaces as Array<{ alias: string; kgId: string; canRead: boolean; canWrite: boolean }>;
-  const matches = rows.filter((row) => row.alias === space && row.canRead && row.kgId.startsWith("app_"));
+  const rows = JSON.parse(result.text).spaces as Array<{ alias: string; kgId?: string; canRead: boolean; canWrite: boolean }>;
+  const matches = rows.filter((row) => (direct ? row.kgId : row.alias) === space && row.canRead && row.kgId?.startsWith("app_"));
   if (matches.length !== 1) throw new Error("No unique accessible Space. Run heyditto knowledge-graphs.");
   if (write && !matches[0].canWrite) throw new Error("This board is read only.");
   return { space: matches[0].kgId };
@@ -49,7 +49,12 @@ export function registerTodos(program: Command, withMcp: WithMcp, print: (s: str
       const result = await call(name, { ...scope, ...fields, ...positional });
       if (result.isError) throw new Error(result.text);
       if (!json && name === "list_todos") {
-        const items = JSON.parse(result.text).todos;
+        let items: unknown;
+        try {
+          items = JSON.parse(result.text)?.todos;
+        } catch {
+          // Text-only MCP responses fall through to the original output.
+        }
         if (Array.isArray(items)) {
           print(items.map((t) => [t.key, t.status, t.title].join("\t")).join("\n") || "No matching to-dos.");
           return;

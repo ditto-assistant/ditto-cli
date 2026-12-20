@@ -7,7 +7,7 @@ function run(argv, writes = true) {
   const calls = [], output = [], program = new Command().exitOverride();
   registerTodos(program, async (fn) => fn(async (name, args) => {
     calls.push([name,args]);
-    return { isError:false, text: JSON.stringify({spaces:[{alias:"team/work",kgId:"app_test_owner",canRead:true,canWrite:writes}],todos:[]}) };
+    return { isError:false, text: JSON.stringify({spaces:[{alias:"missing",canRead:true},{alias:"team/work",kgId:"app_test_owner",canRead:true,canWrite:writes}],todos:[]}) };
   }), (s) => output.push(s));
   return program.parseAsync(["todos",...argv],{from:"user"}).then(()=>({calls,output}));
 }
@@ -25,4 +25,15 @@ test("uses native MCP tools and typed arguments", async () => {
   assert.deepEqual((await run(["close","QA-2"])).calls,[["update_todo",{id:"QA-2",status:"done"}]]);
   await assert.rejects(run(["list","--limit","201"]),/integer/);
   await assert.rejects(run(["comment","QA-2"]),/body/);
+});
+test("validates direct IDs and incomplete rows before calling MCP writes", async () => {
+  await assert.rejects(run(["close","QA-1","--space","app_test_owner"],false),/read only/);
+  await assert.rejects(run(["close","QA-1","--space","missing"]),/accessible/);
+  assert.equal((await run(["close","QA-1","--space","app_test_owner"])).calls[1][1].space,"app_test_owner");
+});
+test("prints non-JSON list output as received", async () => {
+  const output = [], program = new Command();
+  registerTodos(program, async (fn) => fn(async () => ({isError:false,text:"No matches"})), s=>output.push(s));
+  await program.parseAsync(["todos","list"],{from:"user"});
+  assert.deepEqual(output,["No matches"]);
 });
