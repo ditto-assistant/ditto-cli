@@ -574,3 +574,20 @@ explicitly enables `auto_merge`). Choose `regression`, `property`, `e2e`,
 Inspect tracked PRs with `heyditto garden pulls`, evaluate readiness with
 `heyditto garden gate 42 --repository acme/widgets --org acme`, and execute or
 dry-run exact-head merges with `heyditto garden merge`.
+
+### Shared to-dos
+
+Use the same personal MCP connection and Space permissions as Ditto. Omit
+`--space` for personal tasks. Use `heyditto knowledge-graphs` to find aliases.
+
+```sh
+heyditto todos list --space team/work --limit 50 --json
+heyditto todos create "Verify totals" --project QA --notes-file notes.md --space team/work
+heyditto todos get QA-1 --history --space team/work
+heyditto todos comment QA-1 --file results.md --space team/work
+heyditto todos update QA-1 --priority 2 --status doing --space team/work
+heyditto todos close QA-1 --space team/work
+```
+
+Closing changes Ditto status. External changes depend on an explicitly configured mirror.
+After a timeout check history before resubmitting comments or creates.
