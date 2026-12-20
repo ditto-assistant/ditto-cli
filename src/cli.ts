@@ -35,6 +35,7 @@ import { type ActiveSession, markSessionUsed, resolveActiveSession, sessionHeade
 import { NO_KEY_MESSAGE, formatCLIPermissionHelp, parseCLIPermissions } from "./api.js";
 import { openInBrowser } from "./browser.js";
 import { runConsent } from "./consent.js";
+import { registerTodos } from "./todo-commands.js";
 import { registerOrgCommands } from "./org-commands.js";
 import { registerGarden } from "./garden.js";
 import { registerReviewCommands } from "./review-commands.js";
@@ -1780,6 +1781,7 @@ your own space or an app space.`,
     (name, args, output) => callAndPrint(name, args, parseOutputFormat(output), true));
   registerGarden(program, outputOption,
     (name, args, output, render) => callToolRendered(name, args, parseOutputFormat(output), render), withMcp);
+  registerTodos(program, withMcp);
   registerReviewCommands(program, addExamples, outputOption, orgOption);
   registerComputerCommands(program, addExamples, outputOption);
   registerVMCommands(program, addExamples, outputOption, orgOption);
