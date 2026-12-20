@@ -591,7 +591,7 @@ export const CLI_PERMISSION_GROUPS = [
   {
     id: "memories",
     title: "Memories",
-    scopes: ["memories:read", "memories:write", "memories:delete"],
+    scopes: ["memories:read", "memories:write", "memories:import_todos", "memories:delete"],
   },
   {
     id: "spaces",
