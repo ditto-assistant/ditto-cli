@@ -95,6 +95,7 @@ test("login --permission is validated, expands group wildcards, and is sent on t
     "files:purge",
     "billing:read",
   ]);
+  assert.deepEqual(parseCLIPermissions(["memories:import_todos"]), ["memories:import_todos"]);
   assert.throws(() => parseCLIPermissions(["files:nonexistent"]), /unknown --permission/);
   assert.throws(() => parseCLIPermissions(["nope:*"]), /unknown --permission group/);
   assert.equal(parseCLIPermissions(undefined), undefined);
