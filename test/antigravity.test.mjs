@@ -629,7 +629,7 @@ console.log(JSON.stringify({
     assert.equal(JSON.parse(noMcp.stdout).mcpAuth, null);
     const nativeNoMcp = await runCli(["antigravity", "--mcp-only", "--no-mcp", "--endpoint", ALPHA.slug, "--dry-run"]);
     assert.equal(nativeNoMcp.status, 1);
-    assert.match(nativeNoMcp.stderr, /--mcp-only requires Claude Code or Antigravity with MCP tools enabled/);
+    assert.match(nativeNoMcp.stderr, /--mcp-only requires .*Antigravity with MCP tools enabled/);
 
     // 4. Resume retains CLIProxy; --no-cliproxy switches to Router; --mcp-only switches to native (persisting mcpOnly: true); --no-mcp-only switches back to Router; --cliproxy switches back to CLIProxy.
     const convId = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";

@@ -44,6 +44,7 @@ import {
 import { type AntigravityRouterBridge, startAntigravityRouterBridge } from "./antigravity-router-bridge.js";
 import { planCodex } from "./codex.js";
 import { createCursorChat, planCursor, writeCursorPlugin } from "./cursor.js";
+import { GEMINI_SYSTEM_SETTINGS_ENV, planGemini, removeGeminiSettings, writeGeminiSettings } from "./gemini.js";
 import { findOpencodeSession, planOpencode } from "./opencode.js";
 import { AUTO_MODE_CLASSIFIER_ENV, cliProxyClassifierModel, cliProxyModel, resolveCliProxy } from "./cliproxy.js";
 import { readHarnessVersion } from "./harness-headers.js";
@@ -199,13 +200,16 @@ const DRY_RUN_KEY = "ditto_inf_<minted-at-launch>";
 export const DEFAULT_GAMMA_CLAUDE_MAX_OUTPUT_TOKENS = "16384";
 
 /** Harnesses that can attach an endpoint's tools as their own MCP servers. */
-export const MCP_HARNESSES: readonly Harness[] = ["claude", "codex", "grok", "cursor", "opencode", "antigravity"];
+export const MCP_HARNESSES: readonly Harness[] = ["claude", "codex", "grok", "gemini", "cursor", "opencode", "antigravity"];
 
 /**
  * Harnesses whose own service runs inference: Ditto supplies only the
- * endpoint's tools as MCP servers, so a launch without them is pointless.
+ * endpoint's tools as MCP servers (and remote control for Gemini CLI).
  */
-const MCP_ONLY_HARNESSES: readonly Harness[] = ["cursor"];
+const MCP_ONLY_HARNESSES: readonly Harness[] = ["cursor", "gemini"];
+
+/** Harnesses that support `--mcp-only` (native BYOS inference + Ditto MCP tools). */
+const MCP_ONLY_CAPABLE: readonly Harness[] = ["claude", "codex", "grok", "gemini", "antigravity"];
 
 /**
  * Harnesses without a hook bridge (remote/hooks.ts): Remote Control needs
@@ -290,6 +294,7 @@ const AGENT_LABELS: Record<Harness, string> = {
   claude: "Claude Code",
   codex: "Codex",
   grok: "Grok",
+  gemini: "Gemini CLI",
   cursor: "Cursor CLI",
   opencode: "OpenCode",
   antigravity: "Antigravity",
@@ -315,9 +320,11 @@ function planFor(
   cursorPlugin?: string,
   antigravityMcpDir?: string,
   antigravityBridge?: AntigravityRouterBridge,
+  geminiSettingsPath?: string,
 ): HarnessPlan {
   if (harness === "claude") return planClaude(input);
   if (harness === "grok") return planGrok(input, grokHome ?? "");
+  if (harness === "gemini") return planGemini(input, geminiSettingsPath);
   if (harness === "cursor") return planCursor(input, cursorPlugin);
   if (harness === "opencode") return planOpencode(input);
   if (harness === "antigravity") return planAntigravity(input, antigravityMcpDir, antigravityBridge);
@@ -797,7 +804,7 @@ export async function launchHarness(harness: Harness, rawArgs: string[], options
   const budget = parseBudget(options.budget);
   const expiresIn = parseExpiry(options.expires);
   if (options.plan && harness === "codex") throw new Error("--plan is not supported for codex");
-  if (harness === "cursor" && options.mcp === false) throw new Error(`${AGENT_LABELS[harness]} gets Ditto only as MCP tools; --no-mcp would attach nothing`);
+  if (MCP_ONLY_HARNESSES.includes(harness) && options.mcp === false) throw new Error(`${AGENT_LABELS[harness]} gets Ditto only as MCP tools; --no-mcp would attach nothing`);
   if (LOCAL_ONLY_HARNESSES.includes(harness) && options.headless) {
     throw new Error(`--headless is not supported for ${AGENT_LABELS[harness]} yet`);
   }
@@ -953,8 +960,8 @@ export async function launchHarness(harness: Harness, rawArgs: string[], options
   if (harness === "antigravity") options = resolveAntigravityLaunchDefaults(options, endpoint.providerOptions);
   const mcpOnlyHarness = MCP_ONLY_HARNESSES.includes(harness);
   if (!options.mcpOnly && !proxy && !mcpOnlyHarness) await assertEndpointActive(endpoint);
-  if (options.mcpOnly && ((harness !== "claude" && harness !== "antigravity") || options.mcp === false)) {
-    throw new Error("--mcp-only requires Claude Code or Antigravity with MCP tools enabled");
+  if (options.mcpOnly && (!MCP_ONLY_CAPABLE.includes(harness) || options.mcp === false)) {
+    throw new Error("--mcp-only requires Claude Code, Codex, Grok, Gemini CLI, or Antigravity with MCP tools enabled");
   }
   if (options.remoteTransport === "channels" && (!options.mcpOnly || options.headless || remoteMode(options) === "off" || options.prompt !== undefined)) throw new Error("MCP Channels requires an interactive `heyditto claude --mcp-only` session with remote control enabled");
 
@@ -1055,6 +1062,7 @@ export async function launchHarness(harness: Harness, rawArgs: string[], options
         plan: options.plan,
         passthrough,
         mcp,
+        mcpOnly: options.mcpOnly,
         unattended: options.prompt !== undefined || options.headless,
         env: process.env,
       })
@@ -1063,7 +1071,7 @@ export async function launchHarness(harness: Harness, rawArgs: string[], options
   // Read once per launch and reused by every turn.
   const harnessVersion = await harnessVersionProbe;
 
-  if ((mcpOnlyHarness || (harness === "antigravity" && options.mcpOnly)) && !mcp && key) {
+  if (LOCAL_ONLY_HARNESSES.includes(harness) && (mcpOnlyHarness || options.mcpOnly) && !mcp && key) {
     if (!options.keepKey) await revokeKey(endpoint.id, key.id).catch(() => log(`could not revoke session key …${key.keyHint}; it expires in ${expiresIn}`));
     throw new Error(`${endpoint.slug} has no tools to attach, and ${AGENT_LABELS[harness]} gets nothing else from Ditto`);
   }
@@ -1092,10 +1100,18 @@ export async function launchHarness(harness: Harness, rawArgs: string[], options
   // clean up every resource and revoke the key.
   let antigravityMcpDir: string | undefined;
   let antigravityBridge: AntigravityRouterBridge | undefined;
+  let geminiSettingsPath: string | undefined;
   let plan: HarnessPlan;
   let explicitLaunchTitle: string | undefined;
   let nextRecord: SessionRecord | undefined;
   try {
+    if (harness === "gemini" && !options.dryRun && mcp) {
+      geminiSettingsPath = writeGeminiSettings({
+        mcp,
+        unattended: options.prompt !== undefined || Boolean(options.headless),
+        env: process.env,
+      });
+    }
     if (harness === "antigravity" && mcp && key?.key) {
       antigravityMcpDir = writeAntigravityMcpDir(mcp, key.key, options.prompt !== undefined || Boolean(options.headless));
     }
@@ -1135,7 +1151,7 @@ export async function launchHarness(harness: Harness, rawArgs: string[], options
       remoteTransport: options.remoteTransport,
       cwd,
       env: process.env,
-    }, grokHome, cursorPlugin, antigravityMcpDir, antigravityBridge);
+    }, grokHome, cursorPlugin, antigravityMcpDir, antigravityBridge, geminiSettingsPath);
 
     // Cursor's -p rejects every MCP call it cannot ask about unless --force (planCursor).
     const cursorPRejectsMcp = harness === "cursor" && Boolean(mcp) && options.prompt !== undefined && !options.yolo;
@@ -1183,7 +1199,7 @@ export async function launchHarness(harness: Harness, rawArgs: string[], options
             sessionId,
             // A dry run reads no catalog, so the plan above is the router's; say
             // which surface a real launch would ask for, separately.
-            toolSurface: mcp ? "mcp" : proxy || mcpOnlyHarness ? "none" : "router",
+            toolSurface: mcp ? "mcp" : proxy || options.mcpOnly || mcpOnlyHarness ? "none" : "router",
             toolSurfaceRequested: wantMcp ? "mcp" : proxy ? "none" : "router",
             inference: proxy ? "cliproxy" : options.mcpOnly || mcpOnlyHarness ? "native" : "router",
             remoteTransport: options.remoteTransport ?? "cli",
@@ -1222,6 +1238,7 @@ export async function launchHarness(harness: Harness, rawArgs: string[], options
   } catch (err) {
     await antigravityBridge?.close();
     removeAntigravityMcpDir(antigravityMcpDir);
+    removeGeminiSettings(geminiSettingsPath);
     if (key && !options.keepKey) {
       await revokeKey(endpoint.id, key.id).catch(() => log(`could not revoke session key …${key.keyHint}; it expires in ${expiresIn}`));
     }
@@ -1281,18 +1298,20 @@ export async function launchHarness(harness: Harness, rawArgs: string[], options
         options,
         record: nextRecord,
         grokHome,
+        geminiSettingsPath,
         mcp,
         hooks: hooks?.attachment,
         claudeStarted: harness === "claude" && !resumeLast ? Boolean(transcript) : undefined,
       });
     } else if (remote === "tui") {
-      exitCode = await runInTerminalWithRemote(harness, plan, { cwd, sessionId, harnessSessionId, record: nextRecord, announce });
+      exitCode = await runInTerminalWithRemote(harness, plan, { cwd, sessionId, harnessSessionId, record: nextRecord, announce, mcp });
     } else {
       exitCode = await terminalFallback(plan, { cwd, sessionId, harnessSessionId, record: nextRecord, announce });
     }
   } finally {
     await antigravityBridge?.close();
     removeAntigravityMcpDir(antigravityMcpDir);
+    removeGeminiSettings(geminiSettingsPath);
     titleWatcher?.stop();
     process.stderr.write("\n");
     if (key.expiresAt && Date.parse(key.expiresAt) <= Date.now()) {
@@ -1370,9 +1389,9 @@ function remoteMode(options: LaunchOptions): RemoteMode {
 /** The hook flags that make a harness report its turn boundaries to `hooks`. */
 function hookArgs(harness: Harness, hooks: HookServer): string[] {
   if (harness === "claude") return ["--settings", claudeHookSettings(hooks.socketPath)];
-  // grok takes its hooks from $GROK_HOME/hooks/*.json, which ensureGrokHome
-  // writes after the hook server is up — there are no argv overrides.
-  if (harness === "grok") return [];
+  // grok takes its hooks from $GROK_HOME/hooks/*.json and gemini takes its
+  // hooks from its GEMINI_CLI_SYSTEM_SETTINGS_PATH file — no argv overrides.
+  if (harness === "grok" || harness === "gemini") return [];
   return ["-c", codexNotifyOverride(hooks.socketPath)];
 }
 
@@ -1398,6 +1417,8 @@ interface RemoteRunContext {
   record: SessionRecord;
   /** Extra session.announce fields (v1.2): start request, model, route. */
   announce?: RemoteAnnounceExtras;
+  /** gemini: MCP attachment to merge alongside Remote Control hooks in TUI mode. */
+  mcp?: ClaudeMcpAttachment;
 }
 
 /**
@@ -1438,6 +1459,19 @@ async function runInTerminalWithRemote(harness: Harness, plan: HarnessPlan, ctx:
   const hooks = await startHookServer();
   // Only the hooks change: the launch wrote this session's model and MCP servers.
   if (harness === "grok") await ensureGrokHome(configDir(), ctx.sessionId, undefined, { socketPath: hooks.socketPath, scriptPath: hookScriptPath(), nodePath: process.execPath });
+  let geminiTuiSettings: string | undefined;
+  let spawnPlan = plan;
+  if (harness === "gemini") {
+    geminiTuiSettings = writeGeminiSettings({
+      mcp: ctx.mcp,
+      unattended: false,
+      hookServer: { socketPath: hooks.socketPath, scriptPath: hookScriptPath(), nodePath: process.execPath },
+      env: process.env,
+    });
+    if (geminiTuiSettings) {
+      spawnPlan = { ...plan, envSet: { ...plan.envSet, [GEMINI_SYSTEM_SETTINGS_ENV]: geminiTuiSettings } };
+    }
+  }
   const session = new RemoteSession(
     {
       harness,
@@ -1454,12 +1488,13 @@ async function runInTerminalWithRemote(harness: Harness, plan: HarnessPlan, ctx:
   );
   let pty: PtySession;
   try {
-    pty = await spawnInPty(plan.command, withHookArgs(harness, plan.args, hookArgs(harness, hooks)), {
+    pty = await spawnInPty(spawnPlan.command, withHookArgs(harness, spawnPlan.args, hookArgs(harness, hooks)), {
       cwd: ctx.cwd,
-      env: childEnv(plan, process.env),
+      env: childEnv(spawnPlan, process.env),
       harness,
     });
   } catch (err) {
+    removeGeminiSettings(geminiTuiSettings);
     await hooks.close();
     log(`${c("yellow", "remote control off:")} ${err instanceof Error ? err.message : String(err)}`);
     return terminalFallback(plan, ctx);
@@ -1485,6 +1520,7 @@ async function runInTerminalWithRemote(harness: Harness, plan: HarnessPlan, ctx:
     process.off("SIGHUP", onTerm);
     await session.stop();
     await hooks.close();
+    removeGeminiSettings(geminiTuiSettings);
   }
 }
 
@@ -1500,7 +1536,9 @@ interface HeadlessRunContext extends RemoteRunContext {
   options: LaunchOptions;
   /** grok: the launch GROK_HOME reused by every headless turn. */
   grokHome?: string;
-  /** claude, codex: the endpoint's tools as MCP servers, attached to every turn. */
+  /** gemini: per-launch system settings file reused by every headless turn. */
+  geminiSettingsPath?: string;
+  /** claude, codex, grok, gemini: the endpoint's tools as MCP servers, attached to every turn. */
   mcp?: ClaudeMcpAttachment;
   /** claude: Ditto's hooks from the repository profile, attached to every turn. */
   hooks?: ClaudeHookAttachment;
@@ -1520,12 +1558,30 @@ async function runHeadless(harness: Harness, ctx: HeadlessRunContext): Promise<n
   // grok's hooks come from its launch GROK_HOME; refresh the socket path —
   // it changes every process, and the home persists across launches.
   if (harness === "grok") await ensureGrokHome(configDir(), ctx.sessionId, undefined, { socketPath: hooks.socketPath, scriptPath: hookScriptPath(), nodePath: process.execPath });
+  // gemini's hooks live in its system-settings overlay; write a headless
+  // settings file that includes both MCP servers (if any) and the live hook
+  // server, and always remove it on exit.
+  let headlessGeminiSettingsPath: string | undefined;
+  if (harness === "gemini") {
+    headlessGeminiSettingsPath = writeGeminiSettings({
+      mcp: ctx.mcp,
+      unattended: true,
+      env: process.env,
+      hookServer: { socketPath: hooks.socketPath, scriptPath: hookScriptPath(), nodePath: process.execPath },
+    });
+  }
+  try {
   // Claude's first turn creates the session under our id; later turns resume it.
   let claudeStarted = ctx.claudeStarted ?? ctx.record.launches > 1;
   let codexStarted = ctx.record.launches > 1;
   // grok always pins its session id with -s, so every headless turn lands in
   // the same grok session without resume bookkeeping.
   let grokStarted = ctx.record.launches > 1;
+  // gemini emits its own session_id in the stream-json `init` event; record
+  // it on turn 1 so turn 2+ passes `--resume <id>`. If no session_id was
+  // captured, start a fresh session rather than `--resume latest`, which could
+  // attach to an unrelated Gemini conversation in the same project.
+  let geminiSessionId = ctx.harnessSessionId;
   let running = false;
   const session = new RemoteSession(
     {
@@ -1543,7 +1599,10 @@ async function runHeadless(harness: Harness, ctx: HeadlessRunContext): Promise<n
   );
   const runTurn = (prompt: string) => {
     running = true;
-    const resumeId = harness === "claude" && claudeStarted ? (ctx.harnessSessionId ?? ctx.sessionId) : undefined;
+    const resumeId =
+      harness === "claude" && claudeStarted ? (ctx.harnessSessionId ?? ctx.sessionId)
+      : harness === "gemini" && geminiSessionId ? geminiSessionId
+      : undefined;
     const resumeLast = harness === "codex" && codexStarted;
     const turn = startHeadlessTurn({
       harness,
@@ -1570,6 +1629,13 @@ async function runHeadless(harness: Harness, ctx: HeadlessRunContext): Promise<n
       resumeLast,
       grokHome: ctx.grokHome,
       grokResume: harness === "grok" && grokStarted,
+      geminiSettingsPath: headlessGeminiSettingsPath ?? ctx.geminiSettingsPath,
+      onSessionId: harness === "gemini"
+        ? (sid) => {
+            geminiSessionId = sid;
+            ctx.record.harnessSessionId = sid;
+          }
+        : undefined,
       cwd: ctx.cwd,
       extraArgs: harness === "codex" ? hookArgs(harness, hooks) : [],
       onProgress: (line) => process.stderr.write(`${c("dim", "  ›")} ${line}\n`),
@@ -1577,7 +1643,7 @@ async function runHeadless(harness: Harness, ctx: HeadlessRunContext): Promise<n
     void turn.exit.then(() => {
       running = false;
       if (harness === "claude") claudeStarted = true;
-      else codexStarted = true;
+      else if (harness === "codex") codexStarted = true;
       grokStarted = true;
     });
     return turn;
@@ -1604,6 +1670,9 @@ async function runHeadless(harness: Harness, ctx: HeadlessRunContext): Promise<n
     process.once("SIGTERM", stop);
   });
   await session.stop();
-  await hooks.close();
   return 0;
+  } finally {
+    removeGeminiSettings(headlessGeminiSettingsPath);
+    await hooks.close();
+  }
 }

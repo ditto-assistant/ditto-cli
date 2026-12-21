@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -9,7 +9,7 @@ import { collectInventory, formatInventory, inventoryProjects } from "../dist/ag
 import { remoteAnnounceExtras } from "../dist/agents/launch.js";
 import { sameInventory, startSession } from "../dist/remote/daemon.js";
 import { hostIdOverride } from "../dist/remote/host.js";
-import { inferenceRoute, planSessionStart, resolveProject, supportedRoutes } from "../dist/remote/start.js";
+import { CHAT_WORKSPACE_PROJECT, chatWorkspaceDir, inferenceRoute, planSessionStart, resolveProject, supportedRoutes } from "../dist/remote/start.js";
 
 const REQUEST = "6f1c2e4a-1b2c-4d5e-8f90-1234567890ab";
 const SESSION = "0d9e8f7a-6b5c-4d3e-9f2a-abcdefabcdef";
@@ -26,10 +26,10 @@ function tempProjects(t) {
 }
 
 function fakeDeps(overrides = {}) {
-  const installed = new Set(overrides.installed ?? ["claude", "codex", "grok", "cursor-agent"]);
+  const installed = new Set(overrides.installed ?? ["claude", "codex", "grok", "gemini", "cursor-agent"]);
   return {
-    env: { PATH: "/fake/bin" },
-    home: "/nonexistent-home",
+    env: overrides.env ?? { PATH: "/fake/bin" },
+    home: overrides.home ?? "/nonexistent-home",
     which: (command) => (installed.has(command) ? `/fake/bin/${command}` : undefined),
     version: async (command) => (command.endsWith("claude") ? "2.1.40" : "1.0.0"),
     claudeSignedIn: async () => overrides.claudeSignedIn ?? true,
@@ -49,12 +49,16 @@ const frame = (overrides = {}) => ({ type: "session.start", requestId: REQUEST, 
 
 test("routes follow what heyditto can launch for each harness", () => {
   assert.deepEqual(supportedRoutes("claude-code"), ["router", "cliproxy", "native"]);
-  assert.deepEqual(supportedRoutes("codex"), ["router", "cliproxy"]);
-  assert.deepEqual(supportedRoutes("grok"), ["router"]);
+  assert.deepEqual(supportedRoutes("codex"), ["router", "cliproxy", "native"]);
+  assert.deepEqual(supportedRoutes("grok"), ["router", "native"]);
+  assert.deepEqual(supportedRoutes("gemini"), ["native"]);
   assert.deepEqual(supportedRoutes("cursor"), ["native"]);
   assert.deepEqual(supportedRoutes("pi"), []);
   assert.equal(inferenceRoute("claude", { cliproxy: true }), "cliproxy");
   assert.equal(inferenceRoute("claude", { mcpOnly: true }), "native");
+  assert.equal(inferenceRoute("codex", { mcpOnly: true }), "native");
+  assert.equal(inferenceRoute("grok", { mcpOnly: true }), "native");
+  assert.equal(inferenceRoute("gemini", {}), "native");
   assert.equal(inferenceRoute("cursor", {}), "native");
   assert.equal(inferenceRoute("codex", {}), "router");
 });
@@ -84,7 +88,8 @@ test("without CLIProxy or a Ditto sign-in, those routes disappear", async (t) =>
   const claude = inv.harnesses.find((h) => h.id === "claude-code");
   assert.deepEqual(claude.inference, ["native"]);
   assert.equal(inv.cliproxy.detail, "CLIProxy is not running");
-  assert.equal(inv.harnesses.find((h) => h.id === "grok").startable, false, "grok has only the Router route");
+  assert.equal(inv.harnesses.find((h) => h.id === "grok").startable, false, "grok has no routes when signed out of both Grok and Ditto");
+  assert.equal(inv.harnesses.find((h) => h.id === "gemini").startable, false, "gemini is not startable when signed out of Gemini");
 });
 
 test("a start request becomes the same heyditto launch a terminal would run", async (t) => {
@@ -100,7 +105,14 @@ test("a start request becomes the same heyditto launch a terminal would run", as
   assert.deepEqual(planSessionStart(frame({ endpoint: "team" }), { ...inv, router: { available: true } }, SESSION).args.slice(6), ["--cliproxy", "--endpoint", "team"]);
   assert.throws(() => planSessionStart(frame(), { ...inv, router: { available: true } }, SESSION), (err) => err.code === "router_unavailable" && /no Ditto endpoint/.test(err.message));
   assert.deepEqual(planSessionStart(frame({ inference: "native", permissionMode: "bypass" }), inv, SESSION).args.slice(6), ["--mcp-only", "--yolo"]);
-  assert.deepEqual(planSessionStart(frame({ harness: "codex", inference: "router" }), inv, SESSION).args.slice(0, 1).concat(planSessionStart(frame({ harness: "codex", inference: "router" }), inv, SESSION).args.slice(6)), ["codex", "--no-cliproxy"]);
+  assert.deepEqual(
+    planSessionStart(frame({ harness: "codex", inference: "router" }), inv, SESSION).args.slice(0, 1).concat(planSessionStart(frame({ harness: "codex", inference: "router" }), inv, SESSION).args.slice(6)),
+    ["codex", "--no-cliproxy", "--no-mcp-only"],
+  );
+  assert.deepEqual(
+    planSessionStart(frame({ harness: "grok", inference: "router" }), inv, SESSION).args.slice(0, 1).concat(planSessionStart(frame({ harness: "grok", inference: "router" }), inv, SESSION).args.slice(6)),
+    ["grok", "--no-mcp-only"],
+  );
   const sub = planSessionStart(frame({ project: path.join(inv.projects[0].path, "packages", "web") }), inv, SESSION);
   assert.equal(sub.cwd, inv.projects[0].path, "a path inside a project resolves to that project");
 });
@@ -392,4 +404,171 @@ test("fleet grant binds a device's real project and both UUIDs, refuses a stale,
   ]) assert.throws(() => planSessionStart({ ...request, ...change }, inv, SESSION), /fleet/);
   inv.collectedAt = "invalid";
   assert.throws(() => planSessionStart(request, inv, SESSION), /fleet/);
+});
+
+test("native BYOS route (--mcp-only) works across claude-code, codex, grok, and gemini when signed in", async (t) => {
+  const { root, app } = tempProjects(t);
+  const home = path.join(root, "home");
+  mkdirSync(path.join(home, ".codex"), { recursive: true });
+  mkdirSync(path.join(home, ".grok"), { recursive: true });
+  mkdirSync(path.join(home, ".gemini"), { recursive: true });
+  writeFileSync(path.join(home, ".codex", "auth.json"), JSON.stringify({ token: "secret-codex-do-not-leak" }));
+  writeFileSync(path.join(home, ".grok", "auth.json"), JSON.stringify({ token: "secret-grok-do-not-leak" }));
+  writeFileSync(path.join(home, ".gemini", "oauth_creds.json"), JSON.stringify({ access_token: "secret-gemini-do-not-leak" }));
+
+  const inv = await collectInventory({ projects: [app] }, fakeDeps({ home }));
+  const serialized = JSON.stringify(inv);
+  assert.ok(!serialized.includes("secret-codex-do-not-leak") && !serialized.includes("secret-grok-do-not-leak") && !serialized.includes("secret-gemini-do-not-leak"), "inventory never leaks credential file contents");
+
+  const byId = Object.fromEntries(inv.harnesses.map((h) => [h.id, h]));
+  assert.equal(byId.codex.signedIn, true);
+  assert.deepEqual(byId.codex.inference, ["router", "cliproxy", "native"]);
+  assert.ok(byId.codex.models?.native?.length > 0);
+  assert.equal(byId.grok.signedIn, true);
+  assert.deepEqual(byId.grok.inference, ["router", "native"]);
+  assert.ok(byId.grok.models?.native?.length > 0);
+  assert.equal(byId.gemini.name, "Gemini CLI");
+  assert.equal(byId.gemini.signedIn, true);
+  assert.equal(byId.gemini.startable, true);
+  assert.deepEqual(byId.gemini.inference, ["native"]);
+  assert.ok(byId.gemini.models?.native?.length > 0);
+
+  for (const [harness, launcher] of [["claude-code", "claude"], ["codex", "codex"], ["grok", "grok"], ["gemini", "gemini"]]) {
+    const planned = planSessionStart(frame({ harness, inference: "native" }), inv, SESSION);
+    assert.equal(planned.args[0], launcher);
+    assert.equal(planned.route, "native");
+    assert.ok(planned.args.includes("--mcp-only"), `${harness} native start passes --mcp-only`);
+  }
+  // Gemini defaults to native even when the profile default is cliproxy and inference is omitted.
+  const geminiDefault = planSessionStart(frame({ harness: "gemini" }), inv, SESSION);
+  assert.equal(geminiDefault.route, "native");
+  assert.ok(geminiDefault.args.includes("--mcp-only"));
+
+  // Gemini also detects sign-in via GEMINI_API_KEY env without reading or leaking it.
+  const invEnv = await collectInventory({ projects: [app] }, fakeDeps({ home: "/nonexistent-home", env: { PATH: "/fake/bin", GEMINI_API_KEY: "secret-env-key" } }));
+  const gemEnv = invEnv.harnesses.find((h) => h.id === "gemini");
+  assert.equal(gemEnv.signedIn, true);
+  assert.equal(gemEnv.startable, true);
+  assert.ok(!JSON.stringify(invEnv).includes("secret-env-key"));
+
+  // Signed-out codex/grok/gemini refuse native with not_signed_in.
+  const invOut = await collectInventory({ projects: [app] }, fakeDeps({ home: "/nonexistent-home" }));
+  for (const harness of ["codex", "grok", "gemini"]) {
+    assert.throws(
+      () => planSessionStart(frame({ harness, inference: "native" }), invOut, SESSION),
+      (err) => err.code === "not_signed_in",
+      `${harness} signed out refuses native with not_signed_in`,
+    );
+  }
+  assert.throws(
+    () => planSessionStart(frame({ harness: "gemini", inference: "router" }), inv, SESSION),
+    (err) => err.code === "unsupported_inference",
+  );
+});
+
+test("zero-repo chat workspace and hybrid coding+chat mode", async (t) => {
+  const { root, app } = tempProjects(t);
+  const customChatDir = path.join(root, "chat-ws");
+  const invZeroProjects = await collectInventory({ projects: [] }, fakeDeps());
+  assert.deepEqual(invZeroProjects.projects, []);
+
+  // 1. project: "__ditto_chat__" resolves to the built-in chat workspace even with zero projects.
+  const bySentinel = planSessionStart(
+    frame({ project: CHAT_WORKSPACE_PROJECT }),
+    invZeroProjects,
+    SESSION,
+    "bypass",
+    { chatWorkspace: customChatDir },
+  );
+  assert.equal(bySentinel.cwd, customChatDir);
+  assert.equal(bySentinel.chatWorkspace, true);
+
+  // 2. sessionMode: "chat" with omitted or empty project resolves to the built-in chat workspace.
+  const byModeOmitted = planSessionStart(
+    frame({ project: undefined, sessionMode: "chat" }),
+    invZeroProjects,
+    SESSION,
+    "bypass",
+    { chatWorkspace: customChatDir },
+  );
+  assert.equal(byModeOmitted.cwd, customChatDir);
+  assert.equal(byModeOmitted.chatWorkspace, true);
+
+  const byModeEmpty = planSessionStart(
+    frame({ project: "   ", sessionMode: "chat" }),
+    invZeroProjects,
+    SESSION,
+    "bypass",
+    { chatWorkspace: customChatDir },
+  );
+  assert.equal(byModeEmpty.cwd, customChatDir);
+  assert.equal(byModeEmpty.chatWorkspace, true);
+
+  // 3. Default chatWorkspaceDir follows XDG_CONFIG_HOME / ~/.config/heyditto/chat-workspace.
+  assert.equal(chatWorkspaceDir({ XDG_CONFIG_HOME: "/tmp/xdg" }, "/home/u"), path.join("/tmp/xdg", "heyditto", "chat-workspace"));
+  assert.equal(chatWorkspaceDir({}, "/home/u"), path.join("/home/u", ".config", "heyditto", "chat-workspace"));
+
+  // 4. Worktree is refused cleanly in the chat workspace (not a git repo).
+  assert.throws(
+    () => planSessionStart(frame({ project: CHAT_WORKSPACE_PROJECT, worktree: true }), invZeroProjects, SESSION, "bypass", { chatWorkspace: customChatDir }),
+    (err) => err.code === "invalid_request" && /not a git repository/.test(err.message),
+  );
+  assert.throws(
+    () => planSessionStart(frame({ project: undefined, sessionMode: "chat", worktree: "feat" }), invZeroProjects, SESSION, "bypass", { chatWorkspace: customChatDir }),
+    (err) => err.code === "invalid_request",
+  );
+
+  // 5. Omitting project in default ("code") mode still refuses cleanly.
+  assert.throws(
+    () => planSessionStart(frame({ project: undefined }), invZeroProjects, SESSION, "bypass", { chatWorkspace: customChatDir }),
+    (err) => err.code === "unknown_project",
+  );
+  assert.throws(
+    () => planSessionStart(frame({ sessionMode: "invalid" }), invZeroProjects, SESSION, "bypass", { chatWorkspace: customChatDir }),
+    (err) => err.code === "invalid_request",
+  );
+
+  // 6. Hybrid mode: sessionMode: "chat" paired with a real project uses that project (and allows worktree).
+  const invWithApp = await collectInventory({ projects: [app] }, fakeDeps());
+  const hybrid = planSessionStart(
+    frame({ project: "app", sessionMode: "chat", worktree: true }),
+    invWithApp,
+    SESSION,
+    "bypass",
+    { chatWorkspace: customChatDir },
+  );
+  assert.equal(hybrid.cwd, app);
+  assert.equal(hybrid.chatWorkspace, false);
+  assert.ok(hybrid.args.includes("--worktree"));
+
+  // 7. startSession creates the chat workspace directory on demand before spawning.
+  assert.equal(existsSync(customChatDir), false);
+  const spawned = [];
+  const spawnImpl = (command, args, options) => {
+    spawned.push({ command, args, options });
+    const child = new EventEmitter();
+    child.pid = 7777;
+    child.unref = () => {};
+    return child;
+  };
+  const logDir = mkdtempSync(path.join(os.tmpdir(), "heyditto-chat-log-"));
+  t.after(() => rmSync(logDir, { recursive: true, force: true }));
+  const started = startSession(
+    frame({ project: undefined, sessionMode: "chat" }),
+    invZeroProjects,
+    { spawnImpl, entry: "/opt/heyditto/dist/entry.js", logDir, chatWorkspace: customChatDir, newSessionId: () => SESSION },
+  );
+  assert.equal(started.result.ok, true);
+  assert.equal(existsSync(customChatDir), true, "chat workspace created on demand");
+  assert.equal(spawned[0].options.cwd, customChatDir);
+  if (process.platform !== "win32") {
+    chmodSync(customChatDir, 0o755);
+    const restarted = startSession(
+      frame({ requestId: "22222222-2222-4222-8222-222222222222", project: undefined, sessionMode: "chat" }),
+      invZeroProjects,
+      { spawnImpl, entry: "/opt/heyditto/dist/entry.js", logDir, chatWorkspace: customChatDir, newSessionId: () => SESSION },
+    );
+    assert.equal(restarted.result.ok, true);
+    assert.equal(statSync(customChatDir).mode & 0o777, 0o700, "existing permissive chat workspace tightened to 0700");
+  }
 });

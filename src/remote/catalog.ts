@@ -27,6 +27,10 @@ function grokHome(): string {
   return process.env.GROK_HOME?.trim() || path.join(os.homedir(), ".grok");
 }
 
+function geminiHome(): string {
+  return path.join(process.env.GEMINI_CLI_HOME?.trim() || os.homedir(), ".gemini");
+}
+
 /**
  * Claude Code 2.1.x builtins. `headless` is true only for the ones that are
  * prompt expansions (they work under `claude -p`); the rest drive the TUI.
@@ -98,6 +102,18 @@ const GROK_BUILTINS: Array<[string, string, string?]> = [
   ["hooks-trust", "grant hooks/MCP/LSP trust for this folder"],
   ["privacy", "coding data, retention, and training settings"],
   ["help", "show help and available commands"],
+];
+
+/** Gemini CLI builtins; interactive TUI commands. */
+const GEMINI_BUILTINS: Array<[string, string, string?]> = [
+  ["help", "show help and available commands"],
+  ["clear", "clear the screen and conversation history"],
+  ["compress", "summarize the conversation to save context"],
+  ["model", "switch the session model", "[model]"],
+  ["mcp", "list configured MCP servers and tools"],
+  ["memory", "manage Gemini memory context"],
+  ["stats", "show session token usage and stats"],
+  ["quit", "exit Gemini CLI"],
 ];
 
 /** `key: value` lines between the leading `---` fences; enough for command and skill files. */
@@ -241,6 +257,14 @@ export function catalogDirs(harness: Harness, cwd: string): string[] {
       path.join(grokHome(), "agents"),
     ];
   }
+  if (harness === "gemini") {
+    return [
+      path.join(cwd, ".gemini", "commands"),
+      path.join(cwd, ".gemini", "skills"),
+      path.join(geminiHome(), "commands"),
+      path.join(geminiHome(), "skills"),
+    ];
+  }
   return [
     path.join(codexHome(), "prompts"),
     path.join(codexHome(), "skills"),
@@ -285,6 +309,20 @@ export async function discoverCommands(harness: Harness, cwd: string): Promise<C
     add(await skillDirs(path.join(grokHome(), "skills"), "skill", "$"));
     add(
       GROK_BUILTINS.map(([name, description, argsHint]) => ({
+        name,
+        description,
+        source: "builtin" as const,
+        ...(argsHint ? { argsHint } : {}),
+        headless: false,
+      })),
+    );
+    return out;
+  }
+  if (harness === "gemini") {
+    add(await skillDirs(path.join(cwd, ".gemini", "skills"), "skill"));
+    add(await skillDirs(path.join(geminiHome(), "skills"), "skill"));
+    add(
+      GEMINI_BUILTINS.map(([name, description, argsHint]) => ({
         name,
         description,
         source: "builtin" as const,

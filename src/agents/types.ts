@@ -3,9 +3,9 @@
 import type { ClaudeHookAttachment } from "./claude-hooks.js";
 import type { ClaudeMcpAttachment } from "./claude-mcp.js";
 
-export type Harness = "claude" | "codex" | "grok" | "cursor" | "opencode" | "antigravity";
+export type Harness = "claude" | "codex" | "grok" | "gemini" | "cursor" | "opencode" | "antigravity";
 
-export const HARNESSES: readonly Harness[] = ["claude", "codex", "grok", "cursor", "opencode", "antigravity"];
+export const HARNESSES: readonly Harness[] = ["claude", "codex", "grok", "gemini", "cursor", "opencode", "antigravity"];
 
 export const KEY_EXPIRIES = [
   "1h",
@@ -89,7 +89,7 @@ export interface PlanInput {
   mcp?: ClaudeMcpAttachment;
   /** Ditto's own Claude Code hooks from the repository profile (claude-hooks.ts); Claude only. */
   hooks?: ClaudeHookAttachment;
-  /** Keep model inference on the user's native Claude Code account. */
+  /** Keep model inference on the user's native harness subscription/account (Ditto supplies MCP tools and remote control). */
   mcpOnly?: boolean;
   remoteTransport?: "cli" | "channels";
   /** Where the harness runs; relative paths in its passthrough argv mean files there. */

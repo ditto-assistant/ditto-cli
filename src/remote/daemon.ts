@@ -18,13 +18,13 @@
 
 import { type ChildProcess, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { closeSync, mkdirSync, openSync } from "node:fs";
+import { chmodSync, closeSync, mkdirSync, openSync } from "node:fs";
 import path from "node:path";
 import { apiBaseURL, configDir, resolveApiKey } from "../config.js";
 import { collectInventory } from "../agents/inventory.js";
 import { HostClient } from "./host.js";
 import type { HostInventory, SessionStartFrame, SessionStartResultFrame } from "./protocol.js";
-import { STARTABLE_HARNESSES, SessionStartRefusal, planSessionStart } from "./start.js";
+import { STARTABLE_HARNESSES, SessionStartRefusal, chatWorkspaceDir, planSessionStart } from "./start.js";
 
 /** How long a start request's result is remembered for retries. */
 export const REQUEST_RETENTION_MS = 24 * 60 * 60_000;
@@ -36,6 +36,8 @@ export interface StartDeps {
   entry?: string;
   spawnImpl?: typeof spawn;
   logDir?: string;
+  /** Override for the built-in zero-repo chat workspace directory. */
+  chatWorkspace?: string;
   env?: NodeJS.ProcessEnv;
   newSessionId?: () => string;
 }
@@ -48,10 +50,25 @@ export function startSession(frame: SessionStartFrame, inventory: HostInventory,
   const requestId = typeof frame?.requestId === "string" ? frame.requestId : "";
   let planned;
   try {
-    planned = planSessionStart(frame, inventory, (deps.newSessionId ?? randomUUID)(), deps.maxPermission);
+    const chatWorkspace = deps.chatWorkspace ?? (deps.env ? chatWorkspaceDir(deps.env) : undefined);
+    planned = planSessionStart(
+      frame,
+      inventory,
+      (deps.newSessionId ?? randomUUID)(),
+      deps.maxPermission,
+      chatWorkspace ? { chatWorkspace } : {},
+    );
   } catch (err) {
     const code = err instanceof SessionStartRefusal ? err.code : "launch_failed";
     return { result: { requestId, ok: false, error: { code, message: err instanceof Error ? err.message : String(err) } } };
+  }
+  if (planned.chatWorkspace) {
+    try {
+      mkdirSync(planned.cwd, { recursive: true, mode: 0o700 });
+      if (process.platform !== "win32") chmodSync(planned.cwd, 0o700);
+    } catch (err) {
+      return { result: { requestId, ok: false, error: { code: "launch_failed", message: `could not create chat workspace ${planned.cwd}: ${err instanceof Error ? err.message : String(err)}` } } };
+    }
   }
   const env = { ...(deps.env ?? process.env) };
   let log: number | "ignore" = "ignore";
@@ -123,9 +140,8 @@ export interface HostDaemonOptions {
 export async function runHostDaemon(options: HostDaemonOptions): Promise<void> {
   const key = await resolveApiKey();
   if (!key.key) throw new Error("not signed in; run `heyditto login` first");
-  if (!options.projects.length) throw new Error("name at least one project: heyditto host --project <dir>");
   let inventory = await collectInventory({ projects: options.projects, fleet: options.fleet });
-  if (!inventory.projects.length) throw new Error("none of the --project folders exist");
+  if (options.projects.length > 0 && !inventory.projects.length) throw new Error("none of the --project folders exist");
   const maxSessions = options.maxSessions ?? 4;
   const running = new Set<ChildProcess>();
   // Results are kept for the protocol's retry window, not by count, so a
@@ -189,8 +205,8 @@ export async function runHostDaemon(options: HostDaemonOptions): Promise<void> {
           }
           results.set(frame.requestId, { result, at: Date.now() });
           options.log(result.ok
-            ? `started ${frame.harness} session ${result.sessionId} in ${frame.project}`
-            : `refused ${frame.harness} session in ${frame.project}: ${result.error?.message}`);
+            ? `started ${frame.harness} session ${result.sessionId} in ${frame.project ?? "__ditto_chat__"}`
+            : `refused ${frame.harness} session in ${frame.project ?? "__ditto_chat__"}: ${result.error?.message}`);
           return result;
         })();
         starting.set(frame.requestId, attempt);
@@ -203,7 +219,10 @@ export async function runHostDaemon(options: HostDaemonOptions): Promise<void> {
   });
 
   await host.start();
-  options.log(`ready: Ditto can start sessions here in ${inventory.projects.map((p) => p.name).join(", ")} (Ctrl+C to stop)`);
+  const scope = inventory.projects.length
+    ? `in ${inventory.projects.map((p) => p.name).join(", ")} (plus chat workspace)`
+    : "in the personal chat workspace";
+  options.log(`ready: Ditto can start sessions here ${scope} (Ctrl+C to stop)`);
   const refresh = setInterval(() => {
     void collectInventory({ projects: options.projects, fleet: options.fleet }).then((next) => {
       if (!next.fleet && sameInventory(inventory, next)) return;

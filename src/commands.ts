@@ -1468,7 +1468,7 @@ export async function cmdSessions(options: SessionsOptions): Promise<void> {
     return;
   }
   if (shown.length === 0) {
-    process.stdout.write("No coding-agent sessions yet. Start one with `heyditto claude`, `heyditto codex`, or `heyditto grok`.\n");
+    process.stdout.write("No coding-agent sessions yet. Start one with `heyditto claude`, `heyditto codex`, `heyditto grok`, or `heyditto gemini`.\n");
     return;
   }
   for (const s of shown) {
@@ -1481,7 +1481,7 @@ export async function cmdSessions(options: SessionsOptions): Promise<void> {
   if (!options.all && records.length > shown.length) {
     process.stdout.write(`\n…and ${records.length - shown.length} more (use --all)\n`);
   }
-  process.stdout.write(`\nResume: heyditto <claude|codex|grok> --resume <id>  (claude: also a title, or no value to pick)\n`);
+  process.stdout.write(`\nResume: heyditto <claude|codex|grok|gemini> --resume <id>  (claude: also a title, or no value to pick)\n`);
 }
 
 export async function cmdSessionsRm(id: string): Promise<void> {
@@ -1490,11 +1490,12 @@ export async function cmdSessionsRm(id: string): Promise<void> {
   process.stdout.write(`Removed local session record ${id} (the Ditto thread and traces are kept).\n`);
 }
 
-/** Registers `claude` and `codex` on the program (which must have enablePositionalOptions()). */
+/** Registers `claude`, `codex`, `grok`, `gemini`, etc. on the program (which must have enablePositionalOptions()). */
 const HARNESS_LABELS: Record<Harness, string> = {
   claude: "Claude Code",
   codex: "Codex",
   grok: "Grok",
+  gemini: "Gemini CLI",
   cursor: "Cursor CLI",
   opencode: "OpenCode",
   antigravity: "Antigravity",
@@ -1502,7 +1503,7 @@ const HARNESS_LABELS: Record<Harness, string> = {
 
 /** The flag that makes a harness's headless output machine-readable. */
 function machineFlag(harness: Harness): string {
-  if (harness === "claude" || harness === "cursor" || harness === "antigravity") return "--output-format json";
+  if (harness === "claude" || harness === "gemini" || harness === "cursor" || harness === "antigravity") return "--output-format json";
   if (harness === "opencode") return "--format json";
   return "--json";
 }
@@ -1534,15 +1535,15 @@ export function registerHarnessCommands(program: Command, addExamples: (c: Comma
           : "resume a local session (default: the most recent one); mints a fresh key",
       )
       .option("-c, --continue", `continue the most recent ${harness} conversation in this directory`)
-      .option("--yolo", `bypass all permission prompts (${harness === "claude" || harness === "antigravity" ? "--dangerously-skip-permissions" : harness === "grok" ? "--always-approve" : harness === "cursor" ? "--force" : harness === "opencode" ? "--auto" : "--dangerously-bypass-approvals-and-sandbox"})`)
-      .option("--yellow", `auto-accept edits (${harness === "claude" ? "--permission-mode acceptEdits" : harness === "grok" ? "--permission-mode auto" : harness === "antigravity" ? "--mode accept-edits" : harness === "cursor" || harness === "opencode" ? "not supported" : "-a on-request -s workspace-write"})`)
+      .option("--yolo", `bypass all permission prompts (${harness === "claude" || harness === "antigravity" ? "--dangerously-skip-permissions" : harness === "grok" ? "--always-approve" : harness === "gemini" ? "--yolo" : harness === "cursor" ? "--force" : harness === "opencode" ? "--auto" : "--dangerously-bypass-approvals-and-sandbox"})`)
+      .option("--yellow", `auto-accept edits (${harness === "claude" ? "--permission-mode acceptEdits" : harness === "grok" ? "--permission-mode auto" : harness === "gemini" ? "--approval-mode auto_edit" : harness === "antigravity" ? "--mode accept-edits" : harness === "cursor" || harness === "opencode" ? "not supported" : "-a on-request -s workspace-write"})`)
       // The machine-readable flag differs per harness: Claude Code takes
       // --output-format, Codex takes --json. Naming the wrong one sends people
       // to "error: unexpected argument", which is what this used to do for
       // Codex.
       .option(
         "-p, --prompt <text>",
-        `headless run (${harness === "claude" ? "claude -p" : harness === "cursor" ? "cursor-agent -p" : harness === "opencode" ? "opencode run" : harness === "antigravity" ? "agy -p" : `${label.toLowerCase().replace(/ /g, "")} -p`}); pair with ${machineFlag(harness)} for machine-readable output`,
+        `headless run (${harness === "claude" ? "claude -p" : harness === "gemini" ? "gemini -p" : harness === "cursor" ? "cursor-agent -p" : harness === "opencode" ? "opencode run" : harness === "antigravity" ? "agy -p" : `${label.toLowerCase().replace(/ /g, "")} -p`}); pair with ${machineFlag(harness)} for machine-readable output`,
       )
       .option("-m, --model <id>", `model id (default: let the endpoint route ${label}'s own model ids)`)
       .option("-w, --worktree [name]", "run inside <repo>/.worktrees/<name> (created on a branch of the same name)")
@@ -1568,14 +1569,17 @@ export function registerHarnessCommands(program: Command, addExamples: (c: Comma
       );
       cmd.option("--no-cliproxy", "use the normal inference mode, overriding a resumed CLIProxy session");
     }
-    if (harness !== "codex") cmd.option("--plan", `start in plan mode (${harness === "cursor" ? "--plan" : harness === "opencode" ? "--agent plan" : harness === "antigravity" ? "--mode plan" : "--permission-mode plan"})`);
+    if (harness !== "codex") cmd.option("--plan", `start in plan mode (${harness === "cursor" ? "--plan" : harness === "opencode" ? "--agent plan" : harness === "antigravity" ? "--mode plan" : harness === "gemini" ? "--approval-mode plan" : "--permission-mode plan"})`);
     // --mcp first, then --no-mcp: neither flag leaves the endpoint's
     // <harness>_tool_surface default in charge (commander keeps it undefined).
     cmd.option("--mcp", `attach the endpoint's tools as ${label} MCP servers, one per app (default unless the endpoint sets ${harness}_tool_surface = "router")`);
     cmd.option("--no-mcp", "keep the endpoint's tools on the router for this session (Code Mode / injected tools)");
-    if (harness === "antigravity") {
-      cmd.option("--mcp-only", "use your native Antigravity subscription for inference; Ditto supplies selected MCP tools");
+    if (harness === "codex" || harness === "grok" || harness === "antigravity") {
+      cmd.option("--mcp-only", `use your native ${label} subscription for inference; Ditto supplies selected MCP tools${harness === "antigravity" ? "" : " and remote control"}`);
       cmd.option("--no-mcp-only", "use Ditto Router inference for this launch, overriding a resumed or saved native-account default");
+    }
+    if (harness === "gemini") {
+      cmd.option("--mcp-only", "use your native Gemini CLI subscription for inference (default for gemini); Ditto supplies selected MCP tools and remote control");
     }
     if (harness === "claude") {
       cmd.option("--no-hooks", "leave out the Claude Code hooks this repository's .ditto profile declares (claude_hooks)");
