@@ -95,3 +95,17 @@ test("wantsMcp: Codex follows --mcp, then codex_tool_surface, then native MCP", 
   assert.equal(wantsMcp({ mcp: false }, {}, "codex"), false);
   assert.equal(wantsMcp({ mcp: true }, { providerOptions: { codex_tool_surface: "router" } }, "codex"), true);
 });
+
+test("planCodex: --mcp-only (native BYOS) keeps Codex's own auth/provider and attaches Ditto MCP", () => {
+  const mcp = claudeMcpAttachment(catalog(false), "sess-1");
+  const plan = planCodex({ ...base, mcp, mcpApiKey: "mcp-key", mcpOnly: true, model: "gpt-5.4", prompt: "hi" });
+  assert.ok(plan.args.every((a) => !a.includes("model_provider")), "native BYOS must not override Codex's model provider");
+  assert.ok(plan.args.some((a) => a.startsWith("mcp_servers.ditto={")), "Ditto MCP server is still attached");
+  assert.ok(plan.args.includes("-m") && plan.args.includes("gpt-5.4"));
+  assert.equal(plan.args.at(-1), "hi");
+  assert.equal(plan.envSet[MCP_KEY_ENV], "mcp-key");
+  assert.equal(plan.envSet.DITTO_INFERENCE_API_KEY, undefined, "no Router inference key set in native mode");
+  assert.ok(plan.envUnset.includes("DITTO_INFERENCE_API_KEY"), "stale inherited Router key is unset");
+  assert.ok(!plan.envUnset.includes("OPENAI_API_KEY"), "user's own OpenAI credentials are preserved");
+  assert.ok(plan.args.every((a) => !a.includes("mcp-key") && !a.includes("inf-key")));
+});

@@ -10,7 +10,7 @@ export const PROTOCOL_VERSION = "1.2";
 export type HostKind = "cli" | "desktop";
 export type SessionMode = "tui" | "headless";
 export type SessionStatus = "idle" | "running";
-export type HarnessName = "claude-code" | "codex" | "grok" | "cursor" | "opencode" | "antigravity" | "pi";
+export type HarnessName = "claude-code" | "codex" | "grok" | "gemini" | "cursor" | "opencode" | "antigravity" | "pi";
 
 /**
  * How a session's model calls are paid for (v1.2): Ditto Router endpoint
@@ -284,14 +284,19 @@ export interface HostInventoryFrame {
   inventory: HostInventory;
 }
 
+/** Whether a remote start targets a coding project or a zero-repo chat workspace. */
+export type StartSessionMode = "code" | "chat";
+
 /** v1.2: the cloud asks this machine to start a session. */
 export interface SessionStartFrame {
   type: "session.start" | "session.fleet.start";
   fleet?: { orgId: string; workflowId: string };
   requestId: string;
   harness: HarnessName;
-  /** A project name (or path) from the inventory. */
-  project: string;
+  /** A project name (or path) from the inventory, `"__ditto_chat__"`, or omitted when `sessionMode === "chat"`. */
+  project?: string;
+  /** `"code"` (default, requires an inventory project) or `"chat"` (defaults to the built-in chat workspace when `project` is omitted). */
+  sessionMode?: StartSessionMode;
   model?: string;
   /** Omitted: the machine's profile default (inventory.defaultInference). */
   inference?: InferenceRoute;

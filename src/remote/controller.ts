@@ -123,7 +123,7 @@ export class RemoteSession {
       baseUrl: ctx.baseUrl,
       apiKey: ctx.apiKey,
       capabilities: {
-        harnesses: ["claude-code", "codex", "grok"],
+        harnesses: ["claude-code", "codex", "grok", "gemini"],
         attachments: true,
         headless: true,
         teleport: Boolean(ctx.checkpoint),
@@ -418,6 +418,20 @@ export class RemoteSession {
           if (payload.tool_name === "ask_user_question") this.requestQuestion(payload.tool_input);
           return;
         case "Stop":
+          this.turnEnded();
+          return;
+        default:
+          return;
+      }
+    }
+    if (event.source === "gemini") {
+      const name = String(payload.hook_event_name ?? payload.hookEventName ?? event.event);
+      switch (name) {
+        case "BeforeAgent":
+          this.clearPending();
+          this.host.status(this.ctx.sessionId, "running");
+          return;
+        case "AfterAgent":
           this.turnEnded();
           return;
         default:

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -105,4 +105,46 @@ test("wantsMcp: grok follows --mcp, then grok_tool_surface, then native MCP", ()
   assert.equal(wantsMcp({}, {}, "grok"), true);
   assert.equal(wantsMcp({}, { providerOptions: { grok_tool_surface: "router" } }, "grok"), false);
   assert.equal(wantsMcp({ mcp: false }, {}, "grok"), false);
+});
+
+test("ensureGrokHome & planGrok: --mcp-only (native BYOS) links user auth, omits Ditto model override, and preserves user XAI_API_KEY", async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "grok-mcp-native-"));
+  const fakeUserHome = path.join(dir, "user-home");
+  mkdirSync(path.join(fakeUserHome, ".grok"), { recursive: true });
+  const authSrc = path.join(fakeUserHome, ".grok", "auth.json");
+  writeFileSync(authSrc, JSON.stringify({ token: "native-user-token" }));
+
+  const mcp = claudeMcpAttachment(catalog(false), "sess-native");
+  const grokHome = await ensureGrokHome(
+    path.join(dir, "cfg"),
+    "sess-native",
+    { ...base, sessionId: "sess-native", mcp, mcpOnly: true },
+    undefined,
+    fakeUserHome,
+  );
+  const configToml = readFileSync(path.join(grokHome, "config.toml"), "utf8");
+  assert.ok(configToml.includes('[mcp_servers."ditto"]'), "Ditto MCP server is configured");
+  assert.ok(!configToml.includes("[model]"), "native mode must not override Grok's [model] provider");
+  assert.ok(!configToml.includes("inference.heyditto.ai"), "native mode must not point Grok at Ditto Router");
+  const linkedAuth = path.join(grokHome, "auth.json");
+  assert.ok(lstatSync(linkedAuth).isSymbolicLink(), "user's ~/.grok/auth.json is symlinked into GROK_HOME");
+  assert.equal(readlinkSync(linkedAuth), authSrc);
+
+  const plan = planGrok({ ...base, sessionId: "sess-native", mcp, mcpApiKey: "mcp-key", mcpOnly: true, model: "grok-4" }, grokHome);
+  assert.equal(plan.envSet.GROK_HOME, grokHome);
+  assert.equal(plan.envSet[MCP_KEY_ENV], "mcp-key");
+  assert.equal(plan.envSet.GROK_MODELS_BASE_URL, undefined);
+  assert.equal(plan.envSet.GROK_XAI_API_BASE_URL, undefined);
+  assert.equal(plan.envSet.XAI_API_KEY, undefined);
+  assert.equal(plan.envSet.DITTO_INFERENCE_API_KEY, undefined);
+  assert.ok(plan.envUnset.includes("GROK_MODELS_BASE_URL"));
+  assert.ok(plan.envUnset.includes("GROK_XAI_API_BASE_URL"));
+  assert.ok(plan.envUnset.includes("DITTO_INFERENCE_API_KEY"));
+  assert.ok(!plan.envUnset.includes("XAI_API_KEY"), "user's own XAI_API_KEY must not be scrubbed");
+  assert.ok(plan.args.includes("-m") && plan.args.includes("grok-4"));
+
+  // Switching the same session back to Router mode removes the native auth symlink.
+  await ensureGrokHome(path.join(dir, "cfg"), "sess-native", { ...base, sessionId: "sess-native", mcp, mcpOnly: false }, undefined, fakeUserHome);
+  assert.equal(existsSync(linkedAuth), false, "switching back to router mode removes auth.json symlink");
+  assert.ok(readFileSync(path.join(grokHome, "config.toml"), "utf8").includes("DITTO_INFERENCE_API_KEY"));
 });

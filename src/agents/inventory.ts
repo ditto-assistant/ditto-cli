@@ -24,6 +24,7 @@ const LABELS: Record<HarnessName, string> = {
   "claude-code": "Claude Code",
   codex: "Codex",
   grok: "Grok",
+  gemini: "Gemini CLI",
   cursor: "Cursor",
   opencode: "OpenCode",
   antigravity: "Antigravity",
@@ -34,6 +35,7 @@ const BINARIES: Record<HarnessName, string> = {
   "claude-code": "claude",
   codex: "codex",
   grok: "grok",
+  gemini: "gemini",
   cursor: "cursor-agent",
   opencode: "opencode",
   antigravity: "agy",
@@ -50,6 +52,9 @@ const CLIPROXY_MODELS: Partial<Record<HarnessName, (id: string) => boolean>> = {
 /** Model aliases the harness itself accepts on its own sign-in. */
 const NATIVE_MODELS: Partial<Record<HarnessName, string[]>> = {
   "claude-code": ["sonnet", "opus", "haiku"],
+  codex: ["gpt-5.4", "gpt-5.3-codex", "gpt-5.2-codex"],
+  grok: ["grok-4.5", "grok-4"],
+  gemini: ["auto", "pro", "flash", "gemini-2.5-pro", "gemini-2.5-flash"],
 };
 
 export interface InventoryDeps {
@@ -105,12 +110,14 @@ function claudeAuthStatus(command: string, env: NodeJS.ProcessEnv): Promise<bool
   });
 }
 
-/** Sign-in state from the files each CLI keeps; null when it cannot tell. */
+/** Sign-in state from the files each CLI keeps (or non-secret env presence); null when it cannot tell. */
 function fileSignIn(id: HarnessName, env: NodeJS.ProcessEnv, home: string): boolean | null {
+  if (id === "gemini" && Boolean(env.GEMINI_API_KEY?.trim())) return true;
   const xdgData = env.XDG_DATA_HOME || path.join(home, ".local", "share");
   const files: Partial<Record<HarnessName, string[]>> = {
     codex: [path.join(env.CODEX_HOME || path.join(home, ".codex"), "auth.json")],
     grok: [path.join(env.GROK_HOME || path.join(home, ".grok"), "auth.json")],
+    gemini: [path.join(env.GEMINI_CLI_HOME || home, ".gemini", "oauth_creds.json")],
     opencode: [path.join(xdgData, "opencode", "auth.json")],
     pi: [path.join(env.PI_CODING_AGENT_DIR || path.join(home, ".pi", "agent"), "auth.json")],
   };
