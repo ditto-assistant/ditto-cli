@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -561,4 +561,14 @@ test("zero-repo chat workspace and hybrid coding+chat mode", async (t) => {
   assert.equal(started.result.ok, true);
   assert.equal(existsSync(customChatDir), true, "chat workspace created on demand");
   assert.equal(spawned[0].options.cwd, customChatDir);
+  if (process.platform !== "win32") {
+    chmodSync(customChatDir, 0o755);
+    const restarted = startSession(
+      frame({ requestId: "22222222-2222-4222-8222-222222222222", project: undefined, sessionMode: "chat" }),
+      invZeroProjects,
+      { spawnImpl, entry: "/opt/heyditto/dist/entry.js", logDir, chatWorkspace: customChatDir, newSessionId: () => SESSION },
+    );
+    assert.equal(restarted.result.ok, true);
+    assert.equal(statSync(customChatDir).mode & 0o777, 0o700, "existing permissive chat workspace tightened to 0700");
+  }
 });

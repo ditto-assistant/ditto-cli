@@ -1558,6 +1558,19 @@ async function runHeadless(harness: Harness, ctx: HeadlessRunContext): Promise<n
   // grok's hooks come from its launch GROK_HOME; refresh the socket path —
   // it changes every process, and the home persists across launches.
   if (harness === "grok") await ensureGrokHome(configDir(), ctx.sessionId, undefined, { socketPath: hooks.socketPath, scriptPath: hookScriptPath(), nodePath: process.execPath });
+  // gemini's hooks live in its system-settings overlay; write a headless
+  // settings file that includes both MCP servers (if any) and the live hook
+  // server, and always remove it on exit.
+  let headlessGeminiSettingsPath: string | undefined;
+  if (harness === "gemini") {
+    headlessGeminiSettingsPath = writeGeminiSettings({
+      mcp: ctx.mcp,
+      unattended: true,
+      env: process.env,
+      hookServer: { socketPath: hooks.socketPath, scriptPath: hookScriptPath(), nodePath: process.execPath },
+    });
+  }
+  try {
   // Claude's first turn creates the session under our id; later turns resume it.
   let claudeStarted = ctx.claudeStarted ?? ctx.record.launches > 1;
   let codexStarted = ctx.record.launches > 1;
@@ -1565,8 +1578,9 @@ async function runHeadless(harness: Harness, ctx: HeadlessRunContext): Promise<n
   // the same grok session without resume bookkeeping.
   let grokStarted = ctx.record.launches > 1;
   // gemini emits its own session_id in the stream-json `init` event; record
-  // it on turn 1 so turn 2+ passes `--resume <id>` (falling back to `latest`).
-  let geminiStarted = ctx.record.launches > 1;
+  // it on turn 1 so turn 2+ passes `--resume <id>`. If no session_id was
+  // captured, start a fresh session rather than `--resume latest`, which could
+  // attach to an unrelated Gemini conversation in the same project.
   let geminiSessionId = ctx.harnessSessionId;
   let running = false;
   const session = new RemoteSession(
@@ -1589,9 +1603,7 @@ async function runHeadless(harness: Harness, ctx: HeadlessRunContext): Promise<n
       harness === "claude" && claudeStarted ? (ctx.harnessSessionId ?? ctx.sessionId)
       : harness === "gemini" && geminiSessionId ? geminiSessionId
       : undefined;
-    const resumeLast =
-      (harness === "codex" && codexStarted)
-      || (harness === "gemini" && geminiStarted && !geminiSessionId);
+    const resumeLast = harness === "codex" && codexStarted;
     const turn = startHeadlessTurn({
       harness,
       base: {
@@ -1617,7 +1629,7 @@ async function runHeadless(harness: Harness, ctx: HeadlessRunContext): Promise<n
       resumeLast,
       grokHome: ctx.grokHome,
       grokResume: harness === "grok" && grokStarted,
-      geminiSettingsPath: ctx.geminiSettingsPath,
+      geminiSettingsPath: headlessGeminiSettingsPath ?? ctx.geminiSettingsPath,
       onSessionId: harness === "gemini"
         ? (sid) => {
             geminiSessionId = sid;
@@ -1631,8 +1643,7 @@ async function runHeadless(harness: Harness, ctx: HeadlessRunContext): Promise<n
     void turn.exit.then(() => {
       running = false;
       if (harness === "claude") claudeStarted = true;
-      else if (harness === "gemini") geminiStarted = true;
-      else codexStarted = true;
+      else if (harness === "codex") codexStarted = true;
       grokStarted = true;
     });
     return turn;
@@ -1659,6 +1670,9 @@ async function runHeadless(harness: Harness, ctx: HeadlessRunContext): Promise<n
     process.once("SIGTERM", stop);
   });
   await session.stop();
-  await hooks.close();
   return 0;
+  } finally {
+    removeGeminiSettings(headlessGeminiSettingsPath);
+    await hooks.close();
+  }
 }

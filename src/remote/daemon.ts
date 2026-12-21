@@ -18,7 +18,7 @@
 
 import { type ChildProcess, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { closeSync, mkdirSync, openSync } from "node:fs";
+import { chmodSync, closeSync, mkdirSync, openSync } from "node:fs";
 import path from "node:path";
 import { apiBaseURL, configDir, resolveApiKey } from "../config.js";
 import { collectInventory } from "../agents/inventory.js";
@@ -65,6 +65,7 @@ export function startSession(frame: SessionStartFrame, inventory: HostInventory,
   if (planned.chatWorkspace) {
     try {
       mkdirSync(planned.cwd, { recursive: true, mode: 0o700 });
+      if (process.platform !== "win32") chmodSync(planned.cwd, 0o700);
     } catch (err) {
       return { result: { requestId, ok: false, error: { code: "launch_failed", message: `could not create chat workspace ${planned.cwd}: ${err instanceof Error ? err.message : String(err)}` } } };
     }
