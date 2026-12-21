@@ -30,7 +30,7 @@ import {
   mcpUnavailableLines,
 } from "./agents/claude-mcp.js";
 import { clientHeaders, packageName, packageVersion, resolveApiKey } from "./config.js";
-import { findProfileEndpoint, repoDefaultProfile } from "./dittoconfig/profiles.js";
+import { ProfileError, findProfileEndpoint, repoDefaultProfile } from "./dittoconfig/profiles.js";
 import { SESSION_ID_PATTERN, resolveActiveSession } from "./mcp-session.js";
 import { cmdMCPRefresh } from "./mcp-refresh-command.js";
 import { addProfileOption, explicitProfileEndpoint, readDefaultEndpoint, requestedProfile } from "./profiles.js";
@@ -97,7 +97,18 @@ export async function resolveToolsTarget(
     const repoProfile = await repoDefaultProfile(options.cwd ?? process.cwd());
     if (repoProfile) {
       const { endpoints, baseUrl } = await listEndpoints();
-      const endpoint = await findProfileEndpoint(repoProfile, endpoints);
+      let endpoint: InferenceEndpoint | undefined;
+      try {
+        endpoint = await findProfileEndpoint(repoProfile, endpoints);
+      } catch (err) {
+        if (err instanceof ProfileError) {
+          const baseMsg = err.message.replace(/\. Pass --endpoint to use another\.$/, "");
+          throw new ProfileError(
+            `${baseMsg}. Pass --personal to use your personal account, or --endpoint to use another.`,
+          );
+        }
+        throw err;
+      }
       if (!endpoint) {
         throw new Error(
           `Repository .ditto profile "${repoProfile.name}" has no applied endpoint; run heyditto repo apply (or pass --personal)`,

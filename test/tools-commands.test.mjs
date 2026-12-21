@@ -2228,3 +2228,90 @@ test("heyditto tools policy views and updates personal account MCP approval poli
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("heyditto tools suggests --personal when a Free user with no endpoints is inside an org repo", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "heyditto-tools-free-org-repo-"));
+  const mock = await startMockEcosystem({ endpoints: [] });
+  try {
+    const cfg = path.join(dir, "config");
+    const repoDir = path.join(dir, "org-repo");
+    const { mkdir } = await import("node:fs/promises");
+    await mkdir(cfg, { recursive: true });
+    await writeFile(path.join(cfg, "config.json"), JSON.stringify({ apiKey: PERSONAL_KEY }), "utf8");
+
+    await mkdir(path.join(repoDir, ".ditto", "endpoints"), { recursive: true });
+    await writeFile(
+      path.join(repoDir, ".ditto", "config.toml"),
+      'version = 1\n\n[repository]\nname = "org-repo"\ndefault_endpoint = "ditto-dev"\n',
+      "utf8",
+    );
+    await writeFile(
+      path.join(repoDir, ".ditto", "endpoints", "ditto-dev.toml"),
+      'managed = true\nname = "ditto-dev"\nslug = "ditto-dev"\n\n[settings]\nowner = "@omniaura"\n',
+      "utf8",
+    );
+
+    // 1. Bare `heyditto tools` inside an org repo tells a non-member Free user to pass --personal.
+    const blocked = await runCli(mock.base, ["tools"], {
+      cwd: repoDir,
+      env: { DITTO_CONFIG_DIR: cfg },
+    });
+    assert.notEqual(blocked.code, 0);
+    assert.match(blocked.stderr, /@omniaura/);
+    assert.match(blocked.stderr, /Pass --personal to use your personal account, or --endpoint to use another\./);
+
+    // 2. Passing --personal succeeds with 0 endpoints and 0 companies.
+    const personal = await runCli(mock.base, ["tools", "--personal", "--json"], {
+      cwd: repoDir,
+      env: { DITTO_CONFIG_DIR: cfg },
+    });
+    assert.equal(personal.code, 0, personal.stderr);
+    const parsed = JSON.parse(personal.stdout);
+    assert.equal(parsed.scope, "personal");
+    assert.equal(parsed.endpoint, null);
+    assert.equal(mock.state.keyCounter, 0, "Free user personal mode must not mint any endpoint key");
+  } finally {
+    await mock.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("heyditto tools policy set surfaces the backend --keys hint cleanly on 403", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "heyditto-tools-policy-403-"));
+  const server = http.createServer((req, res) => {
+    const urlPath = (req.url ?? "/").split("?")[0];
+    res.setHeader("content-type", "application/json");
+    if (urlPath === "/api/v5/inference/personal-mcp/policy" && req.method === "PATCH") {
+      res.statusCode = 403;
+      res.end(
+        JSON.stringify({
+          code: "personal_mcp_policy_key_not_granted",
+          message: "Updating your personal tool approval policy requires a CLI login with --keys. Run `heyditto login --keys` and try again.",
+        }),
+      );
+      return;
+    }
+    res.statusCode = 404;
+    res.end(JSON.stringify({ error: "not found" }));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+    const cfg = path.join(dir, "config");
+    const { mkdir } = await import("node:fs/promises");
+    await mkdir(cfg, { recursive: true });
+    await writeFile(path.join(cfg, "config.json"), JSON.stringify({ apiKey: PERSONAL_KEY }), "utf8");
+
+    const res = await runCli(base, ["tools", "policy", "set", "--approval-mode", "warn"], {
+      env: { DITTO_CONFIG_DIR: cfg },
+    });
+    assert.notEqual(res.code, 0);
+    assert.match(res.stderr, /heyditto login --keys/);
+  } finally {
+    await new Promise((done) => {
+      server.closeAllConnections();
+      server.close(done);
+    });
+    await rm(dir, { recursive: true, force: true });
+  }
+});
