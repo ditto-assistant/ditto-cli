@@ -726,7 +726,10 @@ export class RemoteSession {
         this.host.send({ type: "turn.started", turnId });
         release();
         const exitCode = await turn.exit;
-        this.finish(turnId, { exitCode, ...(active.interrupted ? { interrupted: true } : {}) });
+        this.finish(turnId, {
+          exitCode,
+          ...(active.interrupted ? { interrupted: true } : exitCode === 0 && turn.response ? { response: turn.response } : {}),
+        });
       } else {
         this.finish(turnId, { error: "no harness attached" });
       }

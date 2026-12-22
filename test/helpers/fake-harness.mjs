@@ -102,7 +102,10 @@ async function headless() {
   const prompt = args[args.length - 1];
   record({ mode: "headless", args, prompt });
   await sleep(turnMs);
-  process.stdout.write("fake codex exec: " + prompt + "\n");
+  if (args.includes("--json")) {
+    console.log(JSON.stringify({type:"item.completed", item:{type:"agent_message", text:"answer: " + prompt}}));
+    console.log(JSON.stringify({type:"item.completed", item:{type:"command_execution", text:"never forward"}}));
+  } else process.stdout.write("fake codex exec: " + prompt + "\n");
   await runCodexNotify(codexNotify(), { type: "agent-turn-complete", "turn-id": "fake", "last-assistant-message": "ok" });
   return 0;
 }
