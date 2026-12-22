@@ -42,6 +42,7 @@ export interface HeadlessTurnInput {
 export interface HeadlessTurn {
   child: ChildProcess;
   exit: Promise<number | null>;
+  readonly response?: string;
   interrupt(): void;
 }
 
@@ -131,6 +132,7 @@ export function startHeadlessTurn(input: HeadlessTurnInput): HeadlessTurn {
     passthrough:
       input.harness === "claude" ? ["--output-format", "stream-json", "--verbose"]
       : input.harness === "gemini" ? ["--output-format", "stream-json"]
+      : input.harness === "codex" ? ["--json"]
       : [],
   };
   const plan =
@@ -144,10 +146,29 @@ export function startHeadlessTurn(input: HeadlessTurnInput): HeadlessTurn {
     env: childEnv(plan, input.base.env),
     stdio: ["ignore", "pipe", "pipe"],
   });
+  // Only final assistant output belongs on the receipt. Never forward progress,
+  // tool payloads, stderr, or the raw event stream to the waiting workflow.
+  let response = "";
   let stdoutBuf = "";
   const handleStdoutLine = (raw: string) => {
     const line = raw.trim();
     if (!line) return;
+    if (input.harness === "grok") {
+      // Grok -p writes the answer as plain text.
+      response = (response ? response + "\n" + raw : raw).slice(0, 65536);
+    } else {
+      try {
+        const event = JSON.parse(line);
+        if (input.harness === "claude" && event?.type === "result" && !event.is_error && typeof event.result === "string") {
+          response = event.result.slice(0, 65536);
+        } else if (input.harness === "codex" && event?.type === "item.completed" && event.item?.type === "agent_message" && typeof event.item.text === "string") {
+          response = event.item.text.slice(0, 65536);
+        } else if (input.harness === "gemini" && event?.type === "message" && event.role === "assistant" && typeof event.content === "string") {
+          response = ((event.delta ? response : "") + event.content).slice(0, 65536);
+        }
+      } catch { /* ignore non-protocol output */ }
+    }
+    if (input.harness === "codex") return;
     if (input.harness === "gemini") {
       const sid = extractGeminiSessionId(line);
       if (sid) input.onSessionId?.(sid);
@@ -179,7 +200,7 @@ export function startHeadlessTurn(input: HeadlessTurnInput): HeadlessTurn {
   });
   const exit = new Promise<number | null>((resolve) => {
     child.on("error", () => resolve(null));
-    child.on("exit", (code, signal) => resolve(code ?? (signal ? 130 : null)));
+    child.on("close", (code, signal) => resolve(code ?? (signal ? 130 : null)));
   });
-  return { child, exit, interrupt: () => child.kill("SIGINT") };
+  return { child, exit, get response() { return response; }, interrupt: () => child.kill("SIGINT") };
 }
