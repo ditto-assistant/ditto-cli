@@ -1,3 +1,4 @@
+import { readAttachments, uploadAttachments, uuidPattern } from "./msg-attachments.js";
 import { readFile } from "node:fs/promises";
 import type { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import type { Command, Option } from "commander";
@@ -247,6 +248,9 @@ export function pickAccountFromListResponse(
     };
 
     if (wanted) {
+      if (locals.filter(matchLocal).length + clouds.filter(matchCloud).length > 1) {
+        throw new Error(`ambiguous ${platform} account; pass a unique --account ID`);
+      }
       const localHit = locals.find(matchLocal);
       if (localHit) {
         return { mode: "desktop", accountId: String(localHit.account_id ?? localHit.accountId), explicit: true };
@@ -294,11 +298,13 @@ export function pickAccountFromListResponse(
   const list = Array.isArray(payload) ? payload.filter(isRecord) : [];
   const pool = list.filter((c) => !c.status || c.status === "connected");
   if (wanted) {
-    const hit = pool.find((c) => {
+    const hits = pool.filter((c) => {
       const id = String(c.connection_id ?? c.id ?? "").toLowerCase();
       const label = String(c.label ?? "").toLowerCase();
       return id === wanted || label === wanted;
     });
+    if (hits.length > 1) throw new Error(`ambiguous ${platform} account; pass a unique --account ID`);
+    const hit = hits[0];
     if (!hit) {
       const inactive = list.find((c) => {
         const id = String(c.connection_id ?? c.id ?? "").toLowerCase();
@@ -996,6 +1002,7 @@ export function registerMsgCommands(
         .option("--reply <message-id>", "reply to a specific message ID in the same chat")
         .option("--literal-at-names", "Discord only: keep @names as plain text without mentioning users")
         .option("--stdin", "read multiline message text verbatim from stdin")
+        .option("-a, --attach <path>", "attach a local file (repeat for multiple files)", (value: string, files: string[]) => [...files, value], [] as string[])
         .option("--file <path>", "read message text verbatim from a UTF-8 file")
         .option("--operation-id <uuid>", "optional stable UUID for explicit retry idempotency")
         .option("--account <id|name>", "account or connection ID/handle when multiple accounts are connected")
@@ -1008,15 +1015,24 @@ export function registerMsgCommands(
             platformArg: string,
             chatArg: string,
             textParts: string[],
-            opts: MsgBaseOptions & { reply?: string; literalAtNames?: boolean; stdin?: boolean; file?: string; operationId?: string },
+            opts: MsgBaseOptions & { attach: string[]; reply?: string; literalAtNames?: boolean; stdin?: boolean; file?: string; operationId?: string },
           ) => {
             const spec = resolveChatPlatform(platformArg);
-            const text = await readTextBody(textParts, { stdin: opts.stdin, file: opts.file });
+            const attaching = opts.attach.length > 0;
+            const text = attaching && !textParts?.length && !opts.stdin && !opts.file
+              ? "" : await readTextBody(textParts, { stdin: opts.stdin, file: opts.file });
+            if (attaching && opts.operationId !== undefined && !uuidPattern.test(opts.operationId.trim())) {
+              throw new Error("--operation-id must be a UUID");
+            }
+            const files = attaching ? await readAttachments(spec.id, opts.attach, text) : [];
             checkDiscordText(spec.id, text, opts.literalAtNames);
             const data = await withPlatformClient(spec, opts, async ({ client, tools }) => {
               // GroupMe DMs use groupme_send_composed_message when available.
               const baseSendDef = tools.get(spec.sendTool);
-              const acct = await resolveAccountIfNeeded(client, spec, baseSendDef, opts.account);
+              const acct = await resolveAccountIfNeeded(client, spec, baseSendDef, opts.account, attaching);
+              if (attaching && spec.id === "telegram" && (acct.mode === "desktop" || acct.connectionId?.startsWith("desktop:"))) {
+                throw new Error("Telegram attachments require a cloud connection via --account");
+              }
               const chat = await resolveTargetChat(client, spec, tools, acct, chatArg, { forWrite: true });
               let toolName = spec.sendTool;
               if (spec.id === "groupme" && (chat.isDm || opts.reply) && tools.has("groupme_send_composed_message")) {
@@ -1034,8 +1050,35 @@ export function registerMsgCommands(
                   args.reply_to_message_id = opts.reply;
                 }
               }
+              if (attaching) {
+                if (!schemaHasProp(sendDef, "artifacts") || !schemaHasProp(sendDef, "operation_id")) {
+                  throw new Error(`${toolName} does not advertise retry-safe artifact uploads`);
+                }
+                if ((spec.id === "googlemessages" || spec.id === "discord") && acct.mode !== "desktop") {
+                  throw new Error(`${spec.id} attachments require a live Desktop account`);
+                }
+                if (acct.mode === "desktop" ? !args.account_id || !args.channel_id : !args.connection_id && !args.account_binding) {
+                  throw new Error(`cannot pin the selected account for ${toolName}`);
+                }
+                if (chat.isDm && !args.other_user_id) throw new Error("cannot target this GroupMe DM");
+                if (acct.mode === "desktop" && schemaHasProp(sendDef, "source")) args.source = "live";
+                if (opts.reply && !schemaHasProp(sendDef, toolName === "groupme_send_composed_message" ? "attachments" : "reply_to_message_id")) {
+                  throw new Error(`${toolName} does not support this reply`);
+                }
+              }
               attachOperationId(args, sendDef, opts.operationId);
-              return (await callMcpJson(client, toolName, args)).data;
+              if (attaching && !args.operation_id) throw new Error("missing operation_id for attachment send");
+              const refs = attaching ? await uploadAttachments(files) : [];
+              if (attaching) args.artifacts = refs;
+              const receipt = (await callMcpJson(client, toolName, args)).data;
+              if (!attaching) return receipt;
+              return {
+                operation_id: args.operation_id,
+                ...(isRecord(receipt) ? receipt : { receipt }),
+                uploaded_files: files.map(({ name, bytes }, index) => ({
+                  name, size_bytes: bytes.length, ...refs[index],
+                })),
+              };
             });
             printOut(opts, data, () => JSON.stringify(data, null, 2));
           },
@@ -1043,6 +1086,7 @@ export function registerMsgCommands(
     ),
     `  heyditto msg send discord "#sn118-updates" "PR #3703 is green!"
   heyditto msg send discord "#sn118-updates" --stdin <<'EOF'
+  heyditto msg send discord "#design" --attach diagram.svg --attach source.zip
   heyditto msg send slack general --reply C1:1700000001.000100 "on it"`,
   );
 

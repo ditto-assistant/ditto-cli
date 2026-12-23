@@ -56,7 +56,7 @@ async function requireKey(): Promise<string> {
 
 export async function apiFetch<T>(
   path: string,
-  init: { method?: string; body?: unknown; form?: FormData; auth?: boolean; signal?: AbortSignal; base?: string } = {},
+  init: { method?: string; body?: unknown; form?: FormData; attachment?: { name: string; bytes: Uint8Array<ArrayBuffer> }; auth?: boolean; signal?: AbortSignal; base?: string } = {},
 ): Promise<T> {
   const headers: Record<string, string> = {
     Accept: "application/json",
@@ -65,6 +65,10 @@ export async function apiFetch<T>(
   };
   if (init.body !== undefined && init.form !== undefined) throw new Error("apiFetch: pass body or form, not both");
   if (init.body !== undefined) headers["Content-Type"] = "application/json";
+  if (init.attachment) {
+    headers["Content-Type"] = "application/octet-stream";
+    headers["X-File-Name"] = encodeURIComponent(init.attachment.name);
+  }
   if (init.auth !== false) headers.Authorization = `Bearer ${await requireKey()}`;
   // `base` sends one request to another Ditto origin the API advertised (the
   // DNS-only upload host), with the same key and error handling.
@@ -72,7 +76,8 @@ export async function apiFetch<T>(
     method: init.method ?? "GET",
     headers,
     // A FormData body sets its own multipart boundary header.
-    body: init.form ?? (init.body === undefined ? undefined : JSON.stringify(init.body)),
+    ...(init.attachment ? { redirect: "error" as const } : {}),
+    body: init.attachment?.bytes ?? init.form ?? (init.body === undefined ? undefined : JSON.stringify(init.body)),
     signal: init.signal,
   });
   noteUpgradeNotice(response);

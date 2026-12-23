@@ -483,6 +483,32 @@ mode even inside a `.ditto` repository or when `DITTO_PROFILE` is set. Use `heyd
 to view or update your personal account `/v1/mcp` approval settings (for example
 `heyditto tools policy set --add-auto-approve 'discord_*'`).
 
+### Send local chat files
+
+```sh
+heyditto login --permission files:write
+heyditto msg send discord "#design" --attach drawing.svg
+heyditto msg send slack general "Review these" -a preview.png -a bundle.zip --json
+heyditto msg send telegram "Saved Messages" --account <connection-id> --file caption.txt -a data.bin
+```
+
+Repeat `-a` or `--attach` once per path. Quote paths with spaces. The optional caption can come from arguments, `--stdin`, or `--file` (UTF-8 text). Use `--account` to pin an account when several are available. Use `--reply` where the provider supports replies.
+
+| Destination | Files | MiB each / total | Delivery |
+| --- | ---: | ---: | --- |
+| Discord | 10 | 25 / 96 | Live Desktop with attachment support |
+| Google Messages (sms, rcs) | 5 | 10 / 25 | Live Desktop, MMS/RCS support required |
+| Slack | 10 | 50 / 50 | Personal connection |
+| Telegram | 10 | 50 / 50 | Cloud mirror only |
+| WhatsApp | 10 | 50 / 50 | PNG, JPEG and WebP up to 16 MiB |
+| GroupMe | 10 | 50 / 96 | Groups and DMs |
+
+Use nonempty regular files. Executable formats are restricted. Slack, Telegram and WhatsApp captions are limited to 1,024 characters. Provider settings, feature flags and carrier limits can further restrict delivery.
+
+The CLI uploads files to your private Ditto artifacts before asking the connected app to send. Uploads can remain even if a later file fails or approval is denied. Only owned revision references go into the normal gated send. The receipt includes `uploaded_files` and the operation ID. Upload success or a pending approval does not confirm delivery.
+
+If interrupted, check the approval and provider receipt first. Never retry an uncertain send with a new ID. For a safe retry use the same account, target, caption, filenames, bytes and order with `--operation-id <original-uuid>`. The CLI prints generated IDs on stderr before sending.
+
 ## Environment Variables
 
 - `DITTO_API_KEY`: static `ditto_mcp_` API key (overrides config file).
