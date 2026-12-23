@@ -22,7 +22,7 @@ import { chmodSync, closeSync, mkdirSync, openSync } from "node:fs";
 import path from "node:path";
 import { apiBaseURL, configDir, resolveApiKey } from "../config.js";
 import { collectInventory } from "../agents/inventory.js";
-import { HostClient } from "./host.js";
+import { HostClient, SESSION_ATTACH_TOKEN_ENV } from "./host.js";
 import type { HostInventory, SessionStartFrame, SessionStartResultFrame } from "./protocol.js";
 import { STARTABLE_HARNESSES, SessionStartRefusal, chatWorkspaceDir, planSessionStart } from "./start.js";
 
@@ -71,6 +71,9 @@ export function startSession(frame: SessionStartFrame, inventory: HostInventory,
     }
   }
   const env = { ...(deps.env ?? process.env) };
+  delete env[SESSION_ATTACH_TOKEN_ENV];
+  const attachToken = typeof frame.attachToken === "string" ? frame.attachToken.trim() : "";
+  if (attachToken) env[SESSION_ATTACH_TOKEN_ENV] = attachToken;
   let log: number | "ignore" = "ignore";
   try {
     const dir = deps.logDir ?? path.join(configDir(), "host-sessions");

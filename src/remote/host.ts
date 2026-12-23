@@ -43,10 +43,19 @@ export interface HostHandlers {
   onSessionStart?: (request: SessionStartFrame) => void;
 }
 
+/** Environment variable carrying a scoped attach token for a remote-started session. */
+export const SESSION_ATTACH_TOKEN_ENV = "DITTO_SESSION_ATTACH_TOKEN";
+
 /** A UUID host id from DITTO_HOST_ID: Ditto Desktop runs sessions as its own machine. */
 export function hostIdOverride(env: NodeJS.ProcessEnv = process.env): string | undefined {
   const value = env.DITTO_HOST_ID?.trim();
   return value && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value) ? value.toLowerCase() : undefined;
+}
+
+/** A scoped attach token from DITTO_SESSION_ATTACH_TOKEN for a remote-started session. */
+export function sessionAttachTokenOverride(env: NodeJS.ProcessEnv = process.env): string | undefined {
+  const value = env[SESSION_ATTACH_TOKEN_ENV]?.trim();
+  return value || undefined;
 }
 
 export interface HostClientOptions {
@@ -57,6 +66,10 @@ export interface HostClientOptions {
   name?: string;
   /** Default "cli". */
   kind?: "cli" | "desktop";
+  /** v1.2: the `session.start` request id this scoped session is answering. */
+  startRequestId?: string;
+  /** v1.2: short-lived scoped token issued for a remote-started session on an enrolled host. */
+  attachToken?: string;
   /** Called for status lines; defaults to silence. */
   log?: (line: string) => void;
   /**
@@ -170,6 +183,8 @@ export class HostClient {
         reject(new Error(message));
       };
       socket.addEventListener("open", () => {
+        const startRequestId = this.options.startRequestId?.trim();
+        const attachToken = this.options.attachToken?.trim();
         this.send({
           type: "hello",
           kind: this.options.kind ?? "cli",
@@ -178,6 +193,7 @@ export class HostClient {
           version: packageVersion,
           capabilities: this.options.capabilities,
           ...(this.hostId ? { hostId: this.hostId } : {}),
+          ...(startRequestId && attachToken ? { startRequestId, attachToken } : {}),
         });
       });
       socket.addEventListener("message", (event) => {
@@ -238,8 +254,10 @@ export class HostClient {
     this.connected = true;
     this.attempt = 0;
     this.missedPongs = 0;
-    // A pinned id (DITTO_HOST_ID) is Desktop's machine identity: never replaced.
-    if (frame.hostId && !this.pinnedHostId && frame.hostId !== this.hostId) {
+    // A pinned id (DITTO_HOST_ID) or scoped attachToken belongs to the parent
+    // host's machine identity: never replaced or persisted to auth.json.
+    const hasAttachToken = Boolean(this.options.attachToken?.trim());
+    if (frame.hostId && !this.pinnedHostId && !hasAttachToken && frame.hostId !== this.hostId) {
       this.hostId = frame.hostId;
       const targetPath = this.authPath ?? authFilePath();
       const previous = this.pendingHostIdSave ?? Promise.resolve();
