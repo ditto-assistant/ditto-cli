@@ -39,11 +39,16 @@ import {
   listEndpoints,
   listCompanies,
   listKeys,
+  moveChatAgent,
   resolveCompany,
   revokeKey,
   unarchiveEndpoint,
   updateEndpoint,
+  type ChatAgentMoveResult,
 } from "./api.js";
+import { type WithMcp } from "./dittoconfig/commands.js";
+import { resolveAgentReference, resolveSpaceKgId } from "./subnet-discord-commands.js";
+import { terminalSafe, terminalSafeJSON } from "./terminal-text.js";
 import { openInBrowser } from "./browser.js";
 import { endpointURL } from "./config.js";
 import { activationLink, formatActivation } from "./endpoint-format.js";
@@ -1878,4 +1883,114 @@ export function printAgentStatusChanges(verb: "archive" | "restore", results: Ag
   if (results.length > 1) {
     process.stdout.write(`${results.length - failed} of ${results.length} ${done}${failed ? `, ${failed} failed` : ""}\n`);
   }
+}
+
+export interface AgentMoveOptions {
+  to?: string;
+  space?: string;
+  output?: string;
+}
+
+export interface AgentMoveDeps {
+  moveChatAgent?: typeof moveChatAgent;
+  stdout?: (text: string) => void;
+}
+
+export function formatAgentMoveText(result: ChatAgentMoveResult, targetLabel: string): string {
+  const agent = result.agent;
+  const label = agent?.name && agent.name !== agent.id
+    ? `${terminalSafe(agent.name)} (${terminalSafe(agent.id)})`
+    : terminalSafe(agent?.id ?? "");
+  const dest = targetLabel === "main"
+    ? "your personal space (main)"
+    : agent?.kgId && agent.kgId !== targetLabel
+      ? `${terminalSafe(targetLabel)} (${terminalSafe(agent.kgId)})`
+      : terminalSafe(targetLabel);
+  const lines = [`Moved agent ${label} to ${dest}.`];
+  const m = result.moved;
+  if (m) {
+    const parts: string[] = [];
+    if (m.threads) parts.push(`${m.threads} thread(s)`);
+    if (m.pairs) parts.push(`${m.pairs} memory pair(s)`);
+    if (m.artifacts) parts.push(`${m.artifacts} file(s)`);
+    if (m.jobs) parts.push(`${m.jobs} job(s)`);
+    if (m.subjectsMoved) parts.push(`${m.subjectsMoved} memory subject(s)`);
+    if (m.subjectsCloned) parts.push(`${m.subjectsCloned} memory subject(s) cloned`);
+    if (m.endpoints) parts.push(`${m.endpoints} endpoint(s)`);
+    if (m.keys) parts.push(`${m.keys} key(s)`);
+    if (m.agents) parts.push(`${m.agents} agent(s)`);
+    if (parts.length > 0) {
+      lines.push(`  Moved: ${parts.join(", ")}`);
+    }
+  }
+  return `${lines.join("\n")}\n`;
+}
+
+/**
+ * `heyditto agents move <agent> --to <space> [--space <from-space>]`
+ *
+ * Resolves `<agent>` by id or name (in `--space` if given), resolves `--to`
+ * and `--space` via `list_spaces` when they are Space aliases (with `"main"` ->
+ * `""`), and calls `POST /api/v5/chat-agents/{agent_id}/move`.
+ */
+export async function cmdAgentMove(
+  rawAgent: string,
+  options: AgentMoveOptions,
+  withMcp: WithMcp,
+  deps?: AgentMoveDeps,
+): Promise<void> {
+  const agentRef = rawAgent.trim();
+  if (!agentRef) throw new Error("agents move: <agent> must not be empty");
+  if (agentRef.toLowerCase() === "main") {
+    throw new Error("agents move: the Main Agent cannot be moved");
+  }
+  const toRaw = options.to?.trim();
+  if (!toRaw) {
+    throw new Error("agents move: --to <space> is required (pass a space alias, kgId, or \"main\")");
+  }
+  if (options.space !== undefined && !options.space.trim()) {
+    throw new Error("agents move: --space must not be empty");
+  }
+  const fromRaw = options.space?.trim();
+
+  const { agentId, srcKg, targetKg, targetLabel } = await withMcp(async (call) => {
+    let cachedListSpaces: Promise<{ isError: boolean; text: string }> | undefined;
+    const cachedCall: typeof call = (name, args) => {
+      if (name === "list_spaces" && Object.keys(args).length === 0) {
+        return (cachedListSpaces ??= call(name, args));
+      }
+      return call(name, args);
+    };
+    const resolvedSrc = fromRaw ? await resolveSpaceKgId(cachedCall, { space: fromRaw }) : undefined;
+    const resolvedTarget = await resolveSpaceKgId(cachedCall, { space: toRaw });
+    const srcKgVal = resolvedSrc?.kgId ?? "";
+    const targetKgVal = resolvedTarget?.kgId ?? "";
+    if (srcKgVal === targetKgVal) {
+      throw new Error(
+        targetKgVal
+          ? `agents move: agent is already in space "${terminalSafe(resolvedTarget?.alias ?? targetKgVal)}"`
+          : "agents move: agent is already in your personal space (main)",
+      );
+    }
+    const resolvedAgent = await resolveAgentReference(cachedCall, agentRef, resolvedSrc?.agentSpace);
+    if (resolvedAgent.id.toLowerCase() === "main") {
+      throw new Error("agents move: the Main Agent cannot be moved");
+    }
+    return {
+      agentId: resolvedAgent.id,
+      srcKg: srcKgVal || undefined,
+      targetKg: targetKgVal,
+      targetLabel: resolvedTarget?.alias || (targetKgVal || "main"),
+    };
+  });
+
+  const move = deps?.moveChatAgent ?? moveChatAgent;
+  const stdout = deps?.stdout ?? ((text: string) => { process.stdout.write(text); });
+  const result = await move(agentId, targetKg, srcKg);
+
+  if (isJSON(options)) {
+    stdout(`${terminalSafeJSON(result)}\n`);
+    return;
+  }
+  stdout(formatAgentMoveText(result, targetLabel));
 }

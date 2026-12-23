@@ -224,6 +224,24 @@ export interface ResolvedAgent {
   name?: string;
 }
 
+export interface SpaceSummary {
+  alias: string;
+  kgId?: string;
+  kind?: string;
+  isMain?: boolean;
+  canRead?: boolean;
+  canWrite?: boolean;
+}
+
+export interface ResolvedSpace {
+  /** Raw kgId to send to subnet_discord_* (`""` for personal main). */
+  kgId: string;
+  /** Space alias or kgId passed to `list_agents` (`undefined` for personal main). */
+  agentSpace?: string;
+  /** Human-readable alias when known (e.g. `"omniaura/ditto/subnet"` or `"main"`). */
+  alias?: string;
+}
+
 export interface SubnetDiscordDeps {
   sleep?: (ms: number) => Promise<void>;
   now?: () => number;
@@ -351,6 +369,82 @@ function parseNonEmptyFlag(raw: string | undefined, flag: string): string | unde
   return trimmed;
 }
 
+function validateSpaceFlagPair(options: { space?: string; kg?: string }): { space?: string; kg?: string } {
+  const space = parseNonEmptyFlag(options.space, "--space");
+  const kg = parseNonEmptyFlag(options.kg, "--kg");
+  if (space !== undefined && kg !== undefined) {
+    throw new Error("use either --space or --kg, not both");
+  }
+  return { space, kg };
+}
+
+/**
+ * Resolves `--space <alias>` or `--kg <kgId>` to the backend `kg_id` and the
+ * `space` argument to pass to `list_agents`.
+ *
+ * - `"main"` (case-insensitive) -> `{ kgId: "", alias: "main" }` (personal space)
+ * - `--kg <kgId>` -> `{ kgId, agentSpace: kgId }` (or `""` if `"main"`)
+ * - `--space <alias>` -> looks up `list_spaces` by exact alias (or case-insensitive
+ *   alias, or matching `kgId` if a raw `kgId` was supplied), returning its `kgId`.
+ */
+export async function resolveSpaceKgId(
+  call: McpCall,
+  options: { space?: string; kg?: string },
+): Promise<ResolvedSpace | undefined> {
+  const { space, kg } = validateSpaceFlagPair(options);
+  if (space === undefined && kg === undefined) {
+    return undefined;
+  }
+
+  if (kg !== undefined) {
+    if (kg.toLowerCase() === "main") {
+      return { kgId: "", alias: "main" };
+    }
+    return { kgId: kg, agentSpace: kg };
+  }
+
+  const wanted = space!;
+  if (wanted.toLowerCase() === "main") {
+    return { kgId: "", alias: "main" };
+  }
+
+  const listed = await callMcpToolJson<{ spaces?: SpaceSummary[] }>(call, "list_spaces", {});
+  const spaces = Array.isArray(listed.spaces) ? listed.spaces : [];
+
+  const matchRow = (rows: SpaceSummary[]): SpaceSummary | undefined => {
+    const exactAlias = rows.find((s) => s.alias === wanted);
+    if (exactAlias) return exactAlias;
+    const exactKg = rows.find((s) => s.kgId === wanted);
+    if (exactKg) return exactKg;
+    const lower = wanted.toLowerCase();
+    const ciMatches = rows.filter((s) => s.alias.toLowerCase() === lower);
+    if (ciMatches.length === 1) return ciMatches[0];
+    if (ciMatches.length > 1) {
+      const choices = ciMatches.map((s) => terminalSafe(s.alias)).join(", ");
+      throw new Error(`ambiguous space alias "${terminalSafe(wanted)}": matches ${choices}`);
+    }
+    return undefined;
+  };
+
+  const row = matchRow(spaces);
+  if (!row) {
+    const available = spaces.map((s) => terminalSafe(s.alias)).filter(Boolean).join(", ");
+    throw new Error(
+      available
+        ? `no Space matching "${terminalSafe(wanted)}". Available spaces: ${available}`
+        : `no Space matching "${terminalSafe(wanted)}". Run \`heyditto spaces available\` to inspect available spaces.`,
+    );
+  }
+  if (row.isMain || row.alias.toLowerCase() === "main") {
+    return { kgId: "", alias: "main" };
+  }
+  const kgId = row.kgId?.trim();
+  if (!kgId) {
+    throw new Error(`space "${terminalSafe(row.alias)}" did not return a kgId from list_spaces`);
+  }
+  return { kgId, agentSpace: row.alias, alias: row.alias };
+}
+
 function parseMentionMode(options: { onlyWhenMentioned?: boolean; allMessages?: boolean }): boolean | undefined {
   if (options.onlyWhenMentioned && options.allMessages) {
     throw new Error("use either --only-when-mentioned or --all-messages, not both");
@@ -458,6 +552,7 @@ export async function callMcpToolJson<T>(
 export async function resolveAgentReference(
   call: McpCall,
   rawAgent: string,
+  space?: string,
 ): Promise<ResolvedAgent> {
   const wanted = rawAgent.trim();
   if (!wanted) {
@@ -467,7 +562,11 @@ export async function resolveAgentReference(
     return { id: "main", name: "Main Agent" };
   }
 
-  const listed = await callMcpToolJson<{ agents?: MCPAgentSummary[] }>(call, "list_agents", {});
+  const listArgs: Record<string, unknown> = {};
+  if (space?.trim()) {
+    listArgs.space = space.trim();
+  }
+  const listed = await callMcpToolJson<{ agents?: MCPAgentSummary[] }>(call, "list_agents", listArgs);
   const agents = Array.isArray(listed.agents) ? listed.agents : [];
 
   const exactId = agents.find((a) => a.id === wanted);
@@ -497,26 +596,71 @@ export async function resolveAgentReference(
   const available = agents
     .map((a) => `${terminalSafe(a.name)} (${terminalSafe(a.id)})`)
     .join(", ");
+  const inSpace = space?.trim() ? ` in space "${terminalSafe(space.trim())}"` : "";
+  const hintCmd = space?.trim() ? `heyditto agents --space ${terminalSafe(space.trim())}` : "heyditto agents";
   throw new Error(
     available
-      ? `no Ditto agent matching "${terminalSafe(wanted)}". Available agents: ${available}`
-      : `no Ditto agent matching "${terminalSafe(wanted)}". Run \`heyditto agents\` to inspect available agents.`,
+      ? `no Ditto agent matching "${terminalSafe(wanted)}"${inSpace}. Available agents: ${available}`
+      : `no Ditto agent matching "${terminalSafe(wanted)}"${inSpace}. Run \`${hintCmd}\` to inspect available agents.`,
   );
 }
 
-async function loadAgentNamesBestEffort(call: McpCall): Promise<Map<string, string>> {
+async function loadAgentNamesBestEffort(
+  call: McpCall,
+  spaces?: Iterable<string>,
+): Promise<Map<string, string>> {
   const names = new Map<string, string>([["main", "Main Agent"]]);
+  const targets = new Set<string>([""]);
+  if (spaces) {
+    for (const s of spaces) {
+      const trimmed = s.trim();
+      if (trimmed) targets.add(trimmed);
+    }
+  }
+  for (const space of targets) {
+    try {
+      const listed = await callMcpToolJson<{ agents?: MCPAgentSummary[] }>(
+        call,
+        "list_agents",
+        space ? { space } : {},
+      );
+      for (const agent of listed.agents ?? []) {
+        if (agent?.id && agent?.name) {
+          names.set(agent.id, agent.name);
+        }
+      }
+    } catch {
+      // Best-effort name enrichment: never fail status/confirm if list_agents is unavailable.
+    }
+  }
+  return names;
+}
+
+async function loadSpaceAliasesBestEffort(call: McpCall): Promise<Map<string, string>> {
+  const aliases = new Map<string, string>();
   try {
-    const listed = await callMcpToolJson<{ agents?: MCPAgentSummary[] }>(call, "list_agents", {});
-    for (const agent of listed.agents ?? []) {
-      if (agent?.id && agent?.name) {
-        names.set(agent.id, agent.name);
+    const listed = await callMcpToolJson<{ spaces?: SpaceSummary[] }>(call, "list_spaces", {});
+    for (const space of listed.spaces ?? []) {
+      const kgId = space?.kgId?.trim();
+      const alias = space?.alias?.trim();
+      if (kgId && alias) {
+        aliases.set(kgId, alias);
       }
     }
   } catch {
-    // Best-effort name enrichment: never fail status/confirm if list_agents is unavailable.
+    // Best-effort alias enrichment: fall back to raw kgId when list_spaces is unavailable.
   }
-  return names;
+  return aliases;
+}
+
+function formatSpaceLabel(kgId: string | undefined, spaceAliases?: Map<string, string>): string | undefined {
+  const trimmed = kgId?.trim();
+  if (!trimmed) return undefined;
+  const alias = spaceAliases?.get(trimmed);
+  if (alias && alias !== trimmed) {
+    return `${terminalSafe(alias)} (${terminalSafe(trimmed)})`;
+  }
+  return terminalSafe(trimmed);
 }
 
 function formatAgentLabel(agentId: string | undefined, agentNames?: Map<string, string>): string {
@@ -566,6 +710,7 @@ export function formatChallengeText(
   res: StartChallengeResult,
   agent?: ResolvedAgent,
   nowMs = Date.now(),
+  spaceAliases?: Map<string, string>,
 ): string {
   const lines: string[] = [];
   const conn = res.connection;
@@ -582,6 +727,10 @@ export function formatChallengeText(
   lines.push(`  Challenge ID:  ${terminalSafe(res.challengeId)}`);
   lines.push(`  Status:        ${terminalSafe(conn?.status ?? "pending")}`);
   lines.push(`  Ditto Agent:   ${formatAgentLabel(conn?.agentId ?? agent?.id, agentMap)}`);
+  const spaceLabel = formatSpaceLabel(conn?.kgId, spaceAliases);
+  if (spaceLabel) {
+    lines.push(`  Space:         ${spaceLabel}`);
+  }
   if (conn?.mentionRoleName) {
     lines.push(`  Mention Role:  @${terminalSafe(conn.mentionRoleName)}`);
   }
@@ -640,7 +789,11 @@ export function formatChallengeText(
   return lines.join("\n") + "\n";
 }
 
-export function formatConfirmText(res: ConfirmResult, agentNames?: Map<string, string>): string {
+export function formatConfirmText(
+  res: ConfirmResult,
+  agentNames?: Map<string, string>,
+  spaceAliases?: Map<string, string>,
+): string {
   const lines: string[] = [];
   const conn = res.connection;
   const label = conn?.subnetName ? `SN${conn.netuid} (${terminalSafe(conn.subnetName)})` : `SN${conn?.netuid ?? "?"}`;
@@ -654,6 +807,10 @@ export function formatConfirmText(res: ConfirmResult, agentNames?: Map<string, s
   lines.push(`  Status:        ${terminalSafe(res.status)}`);
   if (conn?.id) lines.push(`  Connection:    ${terminalSafe(conn.id)}`);
   lines.push(`  Ditto Agent:   ${formatAgentLabel(conn?.agentId, agentNames)}`);
+  const spaceLabel = formatSpaceLabel(conn?.kgId, spaceAliases);
+  if (spaceLabel) {
+    lines.push(`  Space:         ${spaceLabel}`);
+  }
 
   if (conn?.channelName || conn?.channelId) {
     const chName = conn.channelName ? `#${terminalSafe(conn.channelName)}` : "";
@@ -692,7 +849,11 @@ export function formatConfirmText(res: ConfirmResult, agentNames?: Map<string, s
   return lines.join("\n") + "\n";
 }
 
-export function formatConnectionBlock(conn: ConnectionView, agentNames?: Map<string, string>): string {
+export function formatConnectionBlock(
+  conn: ConnectionView,
+  agentNames?: Map<string, string>,
+  spaceAliases?: Map<string, string>,
+): string {
   const lines: string[] = [];
   const header = conn.subnetName
     ? `SN${conn.netuid} — ${terminalSafe(conn.subnetName)} [${terminalSafe(conn.status)}]`
@@ -700,6 +861,10 @@ export function formatConnectionBlock(conn: ConnectionView, agentNames?: Map<str
   lines.push(header);
   lines.push(`  Connection:    ${terminalSafe(conn.id)}`);
   lines.push(`  Ditto Agent:   ${formatAgentLabel(conn.agentId, agentNames)}`);
+  const spaceLabel = formatSpaceLabel(conn.kgId, spaceAliases);
+  if (spaceLabel) {
+    lines.push(`  Space:         ${spaceLabel}`);
+  }
 
   if (conn.channelName || conn.channelId) {
     const ch = [
@@ -757,12 +922,16 @@ export function formatConnectionBlock(conn: ConnectionView, agentNames?: Map<str
   return lines.join("\n");
 }
 
-export function formatStatusText(res: StatusResult, agentNames?: Map<string, string>): string {
+export function formatStatusText(
+  res: StatusResult,
+  agentNames?: Map<string, string>,
+  spaceAliases?: Map<string, string>,
+): string {
   const conns = res.connection ? [res.connection] : (res.connections ?? []);
   if (conns.length === 0) {
     return "No Bittensor Subnet Discord connections configured. Run `heyditto subnet-discord connect <netuid>` to connect a subnet.\n";
   }
-  return conns.map((c) => formatConnectionBlock(c, agentNames)).join("\n\n") + "\n";
+  return conns.map((c) => formatConnectionBlock(c, agentNames, spaceAliases)).join("\n\n") + "\n";
 }
 
 export function formatChannelsText(res: ListChannelsResult): string {
@@ -982,6 +1151,8 @@ async function pollConfirmUntilDone(
 
 interface ConnectOptions {
   agent?: string;
+  space?: string;
+  kg?: string;
   mentionRole?: string;
   onlyWhenMentioned?: boolean;
   allMessages?: boolean;
@@ -1009,6 +1180,8 @@ interface StatusOptions {
 interface ConfigureOptions {
   connection?: string;
   agent?: string;
+  space?: string;
+  kg?: string;
   mentionRole?: string;
   onlyWhenMentioned?: boolean;
   allMessages?: boolean;
@@ -1083,6 +1256,8 @@ Ditto's native MCP server (\`https://api.heyditto.ai/mcp\`, see \`heyditto confi
       .description("start a 15-minute Finney owner-remark challenge to connect a subnet Discord channel")
       .argument("<netuid>", "Bittensor subnet netuid (0-65535, e.g. 118)")
       .option("--agent <id-or-name>", "Ditto agent id or name to route inbound messages to (default: main)")
+      .option("--space <alias>", "Space alias (e.g. omniaura/ditto/subnet, or main for personal space)")
+      .option("--kg <kgId>", "raw Space kgId (e.g. app_..., or main for personal space)")
       .option("--mention-role <name>", "display name for the auto-created Discord @mention role (e.g. 'SN118 Agent')")
       .option("--only-when-mentioned", "deliver webhook events only when someone mentions the subnet role or replies")
       .option("--all-messages", "deliver all channel messages (only_when_mentioned=false)")
@@ -1097,6 +1272,7 @@ Ditto's native MCP server (\`https://api.heyditto.ai/mcp\`, see \`heyditto confi
       .action(async (netuidArg: string, options: ConnectOptions) => {
         const format = parseOutputMode(options.output);
         const netuid = parseNetuid(netuidArg);
+        const spaceFlags = validateSpaceFlagPair(options);
         const onlyWhenMentioned = parseMentionMode(options);
         const debounceMs = parseBoundedInt(options.debounceMs, "--debounce-ms", 0, MAX_DEBOUNCE_MS);
         const timeoutSeconds = parseBoundedInt(options.timeout, "--timeout", 1, MAX_WAIT_TIMEOUT_SECONDS);
@@ -1104,13 +1280,15 @@ Ditto's native MCP server (\`https://api.heyditto.ai/mcp\`, see \`heyditto confi
         const instructions = await resolveInstructionsOption(options);
 
         await withMcp(async (call) => {
+          const resolvedSpace = await resolveSpaceKgId(call, spaceFlags);
           const resolvedAgent = options.agent !== undefined
-            ? await resolveAgentReference(call, options.agent)
+            ? await resolveAgentReference(call, options.agent, resolvedSpace?.agentSpace)
             : undefined;
 
           const res = await callMcpToolJson<StartChallengeResult>(call, "subnet_discord_connect", {
             netuid,
             agent_id: resolvedAgent?.id,
+            kg_id: resolvedSpace?.kgId,
             mention_role_name: mentionRoleName,
             only_when_mentioned: onlyWhenMentioned,
             include_threads: options.includeThreads,
@@ -1118,11 +1296,16 @@ Ditto's native MCP server (\`https://api.heyditto.ai/mcp\`, see \`heyditto confi
             instructions,
           });
 
+          const spaceAliases = new Map<string, string>();
+          if (resolvedSpace?.kgId && resolvedSpace.alias) {
+            spaceAliases.set(resolvedSpace.kgId, resolvedSpace.alias);
+          }
+
           if (!options.wait) {
             if (format === "json") {
               deps.stdout(`${terminalSafeJSON(res)}\n`);
             } else {
-              deps.stdout(formatChallengeText(res, resolvedAgent, deps.now()));
+              deps.stdout(formatChallengeText(res, resolvedAgent, deps.now(), spaceAliases));
             }
             return;
           }
@@ -1131,7 +1314,7 @@ Ditto's native MCP server (\`https://api.heyditto.ai/mcp\`, see \`heyditto confi
             deps.stderr(`SN${res.netuid} Finney remark: ${terminalSafe(res.remark)} (expires ${terminalSafe(res.expiresAt)})\n`);
             deps.stderr("Waiting for on-chain confirmation...\n");
           } else {
-            deps.stdout(formatChallengeText(res, resolvedAgent, deps.now()));
+            deps.stdout(formatChallengeText(res, resolvedAgent, deps.now(), spaceAliases));
             deps.stderr("\nPolling gateway every 4s for Finney finalization...\n");
           }
 
@@ -1145,13 +1328,18 @@ Ditto's native MCP server (\`https://api.heyditto.ai/mcp\`, see \`heyditto confi
           if (format === "json") {
             deps.stdout(`${terminalSafeJSON({ challenge: res, confirmation })}\n`);
           } else {
-            const agentNames = await loadAgentNamesBestEffort(call);
+            const spaces = [resolvedSpace?.agentSpace, confirmation.connection?.kgId].filter((s): s is string => Boolean(s));
+            const agentNames = await loadAgentNamesBestEffort(call, spaces);
             if (resolvedAgent?.name) agentNames.set(resolvedAgent.id, resolvedAgent.name);
-            deps.stdout(`\n${formatConfirmText(confirmation, agentNames)}`);
+            const confirmAliases = confirmation.connection?.kgId && !spaceAliases.has(confirmation.connection.kgId)
+              ? await loadSpaceAliasesBestEffort(call)
+              : spaceAliases;
+            deps.stdout(`\n${formatConfirmText(confirmation, agentNames, confirmAliases)}`);
           }
         });
       }),
     `  heyditto subnet-discord connect 118 --agent "SN118 Bot" --mention-role "SN118 Agent"
+  heyditto subnet-discord connect 118 --space omniaura/ditto/subnet --agent subnet --only-when-mentioned
   heyditto subnet-discord connect 118 --agent main --only-when-mentioned --instructions-file ./sn118-prompt.md --wait`,
   );
 
@@ -1189,8 +1377,10 @@ Ditto's native MCP server (\`https://api.heyditto.ai/mcp\`, see \`heyditto confi
           if (format === "json") {
             deps.stdout(`${terminalSafeJSON(res)}\n`);
           } else {
-            const agentNames = await loadAgentNamesBestEffort(call);
-            deps.stdout(formatConfirmText(res, agentNames));
+            const kgId = res.connection?.kgId?.trim();
+            const spaceAliases = kgId ? await loadSpaceAliasesBestEffort(call) : undefined;
+            const agentNames = await loadAgentNamesBestEffort(call, kgId ? [spaceAliases?.get(kgId) ?? kgId] : undefined);
+            deps.stdout(formatConfirmText(res, agentNames, spaceAliases));
           }
         });
       }),
@@ -1219,8 +1409,12 @@ Ditto's native MCP server (\`https://api.heyditto.ai/mcp\`, see \`heyditto confi
           if (format === "json") {
             deps.stdout(`${terminalSafeJSON(res)}\n`);
           } else {
-            const agentNames = await loadAgentNamesBestEffort(call);
-            deps.stdout(formatStatusText(res, agentNames));
+            const conns = res.connection ? [res.connection] : (res.connections ?? []);
+            const kgIds = conns.map((c) => c.kgId?.trim()).filter((k): k is string => Boolean(k));
+            const spaceAliases = kgIds.length > 0 ? await loadSpaceAliasesBestEffort(call) : undefined;
+            const agentSpaces = kgIds.map((k) => spaceAliases?.get(k) ?? k);
+            const agentNames = await loadAgentNamesBestEffort(call, agentSpaces);
+            deps.stdout(formatStatusText(res, agentNames, spaceAliases));
           }
         });
       }),
@@ -1233,10 +1427,12 @@ Ditto's native MCP server (\`https://api.heyditto.ai/mcp\`, see \`heyditto confi
     group
       .command("configure")
       .alias("bind")
-      .description("bind or switch the Ditto agent, standing instructions, or webhook routing settings")
+      .description("bind or switch the Ditto agent, Space, standing instructions, or webhook routing settings")
       .argument("[netuid]", "optional Bittensor subnet netuid (0-65535)")
       .option("--connection <id>", "connection id")
       .option("--agent <id-or-name>", "Ditto agent id or name to bind")
+      .option("--space <alias>", "Space alias (e.g. omniaura/ditto/subnet, or main for personal space)")
+      .option("--kg <kgId>", "raw Space kgId (e.g. app_..., or main for personal space)")
       .option("--mention-role <name>", "display name for the Discord @mention role")
       .option("--only-when-mentioned", "deliver webhook events only when mentioned or replied to")
       .option("--all-messages", "deliver all channel messages (only_when_mentioned=false)")
@@ -1250,6 +1446,7 @@ Ditto's native MCP server (\`https://api.heyditto.ai/mcp\`, see \`heyditto confi
         const format = parseOutputMode(options.output);
         const netuid = parseOptionalNetuid(netuidArg);
         const connectionId = parseNonEmptyFlag(options.connection, "--connection");
+        const spaceFlags = validateSpaceFlagPair(options);
         const onlyWhenMentioned = parseMentionMode(options);
         const debounceMs = parseBoundedInt(options.debounceMs, "--debounce-ms", 0, MAX_DEBOUNCE_MS);
         const mentionRoleName = parseNonEmptyFlag(options.mentionRole, "--mention-role");
@@ -1257,6 +1454,8 @@ Ditto's native MCP server (\`https://api.heyditto.ai/mcp\`, see \`heyditto confi
 
         const hasUpdate =
           options.agent !== undefined ||
+          spaceFlags.space !== undefined ||
+          spaceFlags.kg !== undefined ||
           mentionRoleName !== undefined ||
           onlyWhenMentioned !== undefined ||
           options.includeThreads !== undefined ||
@@ -1264,19 +1463,21 @@ Ditto's native MCP server (\`https://api.heyditto.ai/mcp\`, see \`heyditto confi
           instructions !== undefined;
         if (!hasUpdate) {
           throw new Error(
-            "provide at least one setting to update (--agent, --mention-role, --only-when-mentioned/--all-messages, --include-threads/--no-include-threads, --debounce-ms, --instructions, or --instructions-file)",
+            "provide at least one setting to update (--agent, --space/--kg, --mention-role, --only-when-mentioned/--all-messages, --include-threads/--no-include-threads, --debounce-ms, --instructions, or --instructions-file)",
           );
         }
 
         await withMcp(async (call) => {
+          const resolvedSpace = await resolveSpaceKgId(call, spaceFlags);
           const resolvedAgent = options.agent !== undefined
-            ? await resolveAgentReference(call, options.agent)
+            ? await resolveAgentReference(call, options.agent, resolvedSpace?.agentSpace)
             : undefined;
 
           const res = await callMcpToolJson<ConfigureWebhookResult>(call, "subnet_discord_configure_webhook", {
             netuid,
             connection_id: connectionId,
             agent_id: resolvedAgent?.id,
+            kg_id: resolvedSpace?.kgId,
             mention_role_name: mentionRoleName,
             only_when_mentioned: onlyWhenMentioned,
             include_threads: options.includeThreads,
@@ -1287,13 +1488,27 @@ Ditto's native MCP server (\`https://api.heyditto.ai/mcp\`, see \`heyditto confi
           if (format === "json") {
             deps.stdout(`${terminalSafeJSON(res)}\n`);
           } else {
-            const agentNames = await loadAgentNamesBestEffort(call);
+            const spaceAliases = new Map<string, string>();
+            if (resolvedSpace?.kgId && resolvedSpace.alias) {
+              spaceAliases.set(resolvedSpace.kgId, resolvedSpace.alias);
+            }
+            const connKg = res.connection?.kgId?.trim();
+            if (connKg && !spaceAliases.has(connKg)) {
+              for (const [k, v] of await loadSpaceAliasesBestEffort(call)) {
+                spaceAliases.set(k, v);
+              }
+            }
+            const agentSpaces = [resolvedSpace?.agentSpace, connKg ? (spaceAliases.get(connKg) ?? connKg) : undefined]
+              .filter((s): s is string => Boolean(s));
+            const agentNames = await loadAgentNamesBestEffort(call, agentSpaces);
             if (resolvedAgent?.name) agentNames.set(resolvedAgent.id, resolvedAgent.name);
-            deps.stdout(`Updated Bittensor Subnet Discord configuration:\n${formatConnectionBlock(res.connection, agentNames)}\n`);
+            deps.stdout(`Updated Bittensor Subnet Discord configuration:\n${formatConnectionBlock(res.connection, agentNames, spaceAliases)}\n`);
           }
         });
       }),
     `  heyditto subnet-discord bind 118 --agent "SN118 Bot"
+  heyditto subnet-discord bind 118 --space omniaura/ditto/subnet --agent subnet
+  heyditto subnet-discord bind 118 --space main
   heyditto subnet-discord configure 118 --only-when-mentioned --debounce-ms 2000 --instructions-file ./instructions.md`,
   );
 

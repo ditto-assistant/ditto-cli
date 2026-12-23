@@ -14,6 +14,7 @@ import {
   parsePostArgs,
   registerSubnetDiscordCommands,
   resolveAgentReference,
+  resolveSpaceKgId,
 } from "../dist/subnet-discord-commands.js";
 
 const cliPath = fileURLToPath(new URL("../dist/cli.js", import.meta.url));
@@ -26,6 +27,19 @@ const SAMPLE_AGENTS = [
   { id: "main", name: "Main Agent" },
   { id: "agent-sn118", name: "SN118 Bot" },
   { id: "agent-ops", name: "Ops Helper" },
+];
+
+const ORG_SPACE_KG_ID = "app_subnet-f9fe90_rzI0yMsGyKSXZJ4MPYhP9NazTIH2";
+
+const SAMPLE_SPACES = [
+  { alias: "main", kgId: "user_memories_u1", kind: "main", isMain: true, canRead: true, canWrite: true },
+  { alias: "omniaura/ditto/subnet", kgId: ORG_SPACE_KG_ID, kind: "company", isMain: false, canRead: true, canWrite: true },
+  { alias: "omniaura/ops", kgId: "app_ops-111111_owner", kind: "company", isMain: false, canRead: true, canWrite: true },
+];
+
+const ORG_SPACE_AGENTS = [
+  { id: "main", name: "Main Agent" },
+  { id: "1787925927699", name: "subnet" },
 ];
 
 function makeConnection(overrides = {}) {
@@ -236,6 +250,87 @@ test("resolveAgentReference handles main, exact id, exact name, case-insensitive
 
   // Empty agent string
   await assert.rejects(resolveAgentReference(makeCall(SAMPLE_AGENTS), "   "), /--agent must not be empty/);
+
+  // Explicit space is forwarded to list_agents and surfaced in not-found errors
+  const spaceCalls = [];
+  const spaceCall = async (name, args) => {
+    spaceCalls.push({ name, args });
+    return { isError: false, text: JSON.stringify({ agents: ORG_SPACE_AGENTS }) };
+  };
+  assert.deepEqual(await resolveAgentReference(spaceCall, "subnet", "omniaura/ditto/subnet"), {
+    id: "1787925927699",
+    name: "subnet",
+  });
+  assert.deepEqual(spaceCalls, [{ name: "list_agents", args: { space: "omniaura/ditto/subnet" } }]);
+  await assert.rejects(
+    resolveAgentReference(spaceCall, "missing", "omniaura/ditto/subnet"),
+    /in space "omniaura\/ditto\/subnet"/,
+  );
+});
+
+test("resolveSpaceKgId handles main, --space alias, --kg raw id, ambiguity, and validation", async () => {
+  const calls = [];
+  const makeCall = (spaces) => async (name, args) => {
+    calls.push({ name, args });
+    return { isError: false, text: JSON.stringify({ spaces }) };
+  };
+
+  // Neither flag returns undefined without MCP calls
+  assert.equal(await resolveSpaceKgId(makeCall(SAMPLE_SPACES), {}), undefined);
+  assert.equal(calls.length, 0);
+
+  // "main" maps to "" without calling list_spaces
+  assert.deepEqual(await resolveSpaceKgId(makeCall(SAMPLE_SPACES), { space: "main" }), { kgId: "", alias: "main" });
+  assert.deepEqual(await resolveSpaceKgId(makeCall(SAMPLE_SPACES), { space: " MAIN " }), { kgId: "", alias: "main" });
+  assert.deepEqual(await resolveSpaceKgId(makeCall(SAMPLE_SPACES), { kg: "main" }), { kgId: "", alias: "main" });
+  assert.equal(calls.length, 0);
+
+  // --kg passes raw kgId directly without calling list_spaces
+  assert.deepEqual(await resolveSpaceKgId(makeCall(SAMPLE_SPACES), { kg: ORG_SPACE_KG_ID }), {
+    kgId: ORG_SPACE_KG_ID,
+    agentSpace: ORG_SPACE_KG_ID,
+  });
+  assert.equal(calls.length, 0);
+
+  // --space resolves alias via list_spaces
+  assert.deepEqual(await resolveSpaceKgId(makeCall(SAMPLE_SPACES), { space: "omniaura/ditto/subnet" }), {
+    kgId: ORG_SPACE_KG_ID,
+    agentSpace: "omniaura/ditto/subnet",
+    alias: "omniaura/ditto/subnet",
+  });
+  assert.deepEqual(calls, [{ name: "list_spaces", args: {} }]);
+
+  // Case-insensitive alias match and matching by raw kgId in --space
+  assert.deepEqual(await resolveSpaceKgId(makeCall(SAMPLE_SPACES), { space: "Omniaura/Ditto/Subnet" }), {
+    kgId: ORG_SPACE_KG_ID,
+    agentSpace: "omniaura/ditto/subnet",
+    alias: "omniaura/ditto/subnet",
+  });
+  assert.deepEqual(await resolveSpaceKgId(makeCall(SAMPLE_SPACES), { space: ORG_SPACE_KG_ID }), {
+    kgId: ORG_SPACE_KG_ID,
+    agentSpace: "omniaura/ditto/subnet",
+    alias: "omniaura/ditto/subnet",
+  });
+
+  // Conflicting or empty flags rejected
+  await assert.rejects(
+    resolveSpaceKgId(makeCall(SAMPLE_SPACES), { space: "omniaura/ditto/subnet", kg: ORG_SPACE_KG_ID }),
+    /use either --space or --kg, not both/,
+  );
+  await assert.rejects(resolveSpaceKgId(makeCall(SAMPLE_SPACES), { space: "   " }), /--space must not be empty/);
+  await assert.rejects(resolveSpaceKgId(makeCall(SAMPLE_SPACES), { kg: "   " }), /--kg must not be empty/);
+
+  // Unknown space lists available spaces
+  await assert.rejects(
+    resolveSpaceKgId(makeCall(SAMPLE_SPACES), { space: "acme/missing" }),
+    /no Space matching "acme\/missing".*omniaura\/ditto\/subnet/,
+  );
+
+  // Missing kgId on matched non-main space fails cleanly
+  await assert.rejects(
+    resolveSpaceKgId(makeCall([{ alias: "broken/space" }]), { space: "broken/space" }),
+    /did not return a kgId/,
+  );
 });
 
 test("connect starts challenge, resolves --agent by name, reads --instructions-file, and renders text & json", async () => {
@@ -531,6 +626,117 @@ test("configure and bind alias resolve agent, update webhook settings, and requi
   assert.equal(hNone.calls.length, 0);
 });
 
+test("connect, bind, and status support --space / --kg for company Spaces and display bound Space", async () => {
+  // 1. connect with --space resolves Space kgId and resolves --agent inside that Space
+  const hConnect = makeHarness({
+    list_spaces: () => ({ spaces: SAMPLE_SPACES }),
+    list_agents: (args) => ({ agents: args.space === "omniaura/ditto/subnet" ? ORG_SPACE_AGENTS : SAMPLE_AGENTS }),
+    subnet_discord_connect: (args) =>
+      makeChallengeResult({
+        netuid: args.netuid,
+        connection: makeConnection({
+          status: "pending",
+          agentId: args.agent_id,
+          kgId: args.kg_id,
+          channelId: "",
+          channelName: "",
+          guildId: "",
+          mentionRoleId: "",
+          webhookHealth: undefined,
+        }),
+      }),
+  });
+  await hConnect.run(["connect", "118", "--space", "omniaura/ditto/subnet", "--agent", "subnet"]);
+  assert.deepEqual(hConnect.calls, [
+    { name: "list_spaces", args: {} },
+    { name: "list_agents", args: { space: "omniaura/ditto/subnet" } },
+    {
+      name: "subnet_discord_connect",
+      args: { netuid: 118, agent_id: "1787925927699", kg_id: ORG_SPACE_KG_ID },
+    },
+  ]);
+  assert.match(hConnect.stdout, /Ditto Agent:\s+subnet \(1787925927699\)/);
+  assert.match(hConnect.stdout, new RegExp(`Space:\\s+omniaura/ditto/subnet \\(${ORG_SPACE_KG_ID}\\)`));
+
+  // 2. connect with raw --kg skips list_spaces and passes kgId to list_agents
+  const hKg = makeHarness({
+    list_agents: (args) => ({ agents: args.space === ORG_SPACE_KG_ID ? ORG_SPACE_AGENTS : [] }),
+    subnet_discord_connect: (args) => makeChallengeResult({ netuid: args.netuid }),
+  });
+  await hKg.run(["connect", "118", "--kg", ORG_SPACE_KG_ID, "--agent", "subnet", "--output", "json"]);
+  assert.deepEqual(hKg.calls, [
+    { name: "list_agents", args: { space: ORG_SPACE_KG_ID } },
+    {
+      name: "subnet_discord_connect",
+      args: { netuid: 118, agent_id: "1787925927699", kg_id: ORG_SPACE_KG_ID },
+    },
+  ]);
+
+  // 3. bind with --space alone is accepted as a valid update and sends kg_id
+  const hBindSpaceOnly = makeHarness({
+    list_spaces: () => ({ spaces: SAMPLE_SPACES }),
+    list_agents: (args) => ({ agents: args.space ? ORG_SPACE_AGENTS : SAMPLE_AGENTS }),
+    subnet_discord_configure_webhook: (args) => ({
+      connection: makeConnection({ agentId: "1787925927699", kgId: args.kg_id }),
+    }),
+  });
+  await hBindSpaceOnly.run(["bind", "118", "--space", "omniaura/ditto/subnet"]);
+  assert.deepEqual(hBindSpaceOnly.calls.slice(0, 2), [
+    { name: "list_spaces", args: {} },
+    { name: "subnet_discord_configure_webhook", args: { netuid: 118, kg_id: ORG_SPACE_KG_ID } },
+  ]);
+  assert.match(hBindSpaceOnly.stdout, new RegExp(`Space:\\s+omniaura/ditto/subnet \\(${ORG_SPACE_KG_ID}\\)`));
+  assert.match(hBindSpaceOnly.stdout, /Ditto Agent:\s+subnet \(1787925927699\)/);
+
+  // 4. bind with --space main resets kg_id to ""
+  const hBindMain = makeHarness({
+    subnet_discord_configure_webhook: (args) => ({
+      connection: makeConnection({ agentId: "main", kgId: args.kg_id }),
+    }),
+  });
+  await hBindMain.run(["bind", "118", "--space", "main", "--output", "json"]);
+  assert.deepEqual(hBindMain.calls, [
+    { name: "subnet_discord_configure_webhook", args: { netuid: 118, kg_id: "" } },
+  ]);
+
+  // 5. bind with both --space and --kg fails before MCP call
+  const hConflict = makeHarness({});
+  await assert.rejects(
+    hConflict.run(["bind", "118", "--space", "omniaura/ditto/subnet", "--kg", ORG_SPACE_KG_ID]),
+    /use either --space or --kg, not both/,
+  );
+  assert.equal(hConflict.calls.length, 0);
+
+  // 6. status displays Space with alias when kgId is set and resolves company-space agent name
+  const hStatus = makeHarness({
+    list_spaces: () => ({ spaces: SAMPLE_SPACES }),
+    list_agents: (args) => ({ agents: args.space ? ORG_SPACE_AGENTS : SAMPLE_AGENTS }),
+    subnet_discord_status: () => ({
+      connections: [
+        makeConnection({ agentId: "1787925927699", kgId: ORG_SPACE_KG_ID }),
+        makeConnection({ id: "conn-64", netuid: 64, subnetName: "Chutes", agentId: "main" }),
+      ],
+    }),
+  });
+  await hStatus.run(["status"]);
+  assert.match(hStatus.stdout, /Ditto Agent:\s+subnet \(1787925927699\)/);
+  assert.match(hStatus.stdout, new RegExp(`Space:\\s+omniaura/ditto/subnet \\(${ORG_SPACE_KG_ID}\\)`));
+  // Personal connection without kgId does not emit a Space line
+  const [, secondBlock] = hStatus.stdout.split("\n\n");
+  assert.doesNotMatch(secondBlock, /Space:/);
+
+  // 7. status falls back to raw kgId when list_spaces does not include it
+  const hStatusRawKg = makeHarness({
+    list_spaces: () => ({ spaces: [] }),
+    list_agents: () => ({ agents: [] }),
+    subnet_discord_status: () => ({
+      connection: makeConnection({ agentId: "1787925927699", kgId: "app_unknown_kg" }),
+    }),
+  });
+  await hStatusRawKg.run(["status", "118"]);
+  assert.match(hStatusRawKg.stdout, /Space:\s+app_unknown_kg\n/);
+});
+
 test("channels and read format text & json and sanitize terminal control sequences", async () => {
   const hChannels = makeHarness({
     subnet_discord_list_channels: (args) => {
@@ -796,9 +1002,10 @@ test("heyditto subnet-discord works end-to-end over StreamableHTTP /mcp and expo
           mcpCalls.push(structuredClone(msg.params));
           const { name, arguments: args } = msg.params;
           let payload;
-          if (name === "list_agents") payload = { agents: SAMPLE_AGENTS };
+          if (name === "list_spaces") payload = { spaces: SAMPLE_SPACES };
+          else if (name === "list_agents") payload = { agents: args.space ? ORG_SPACE_AGENTS : SAMPLE_AGENTS };
           else if (name === "subnet_discord_status") payload = { connections: [makeConnection()] };
-          else if (name === "subnet_discord_configure_webhook") payload = { connection: makeConnection({ agentId: args.agent_id }) };
+          else if (name === "subnet_discord_configure_webhook") payload = { connection: makeConnection({ agentId: args.agent_id ?? "agent-sn118", kgId: args.kg_id }) };
           else if (name === "subnet_discord_post") payload = { netuid: args.netuid ?? 118, messageIds: ["m-e2e"], chunksPosted: 1 };
           else payload = { error: `unexpected tool ${name}` };
 
@@ -829,6 +1036,22 @@ test("heyditto subnet-discord works end-to-end over StreamableHTTP /mcp and expo
     const bind = await runCli(base, ["subnet-discord", "bind", "118", "--agent", "Ops Helper", "--output", "json"]);
     assert.equal(bind.code, 0, bind.stderr);
     assert.equal(JSON.parse(bind.stdout).connection.agentId, "agent-ops");
+
+    const bindSpace = await runCli(base, [
+      "subnet-discord",
+      "bind",
+      "118",
+      "--space",
+      "omniaura/ditto/subnet",
+      "--agent",
+      "subnet",
+      "--output",
+      "json",
+    ]);
+    assert.equal(bindSpace.code, 0, bindSpace.stderr);
+    const bindSpaceJson = JSON.parse(bindSpace.stdout);
+    assert.equal(bindSpaceJson.connection.agentId, "1787925927699");
+    assert.equal(bindSpaceJson.connection.kgId, ORG_SPACE_KG_ID);
 
     const posted = await runCli(base, ["subnet-discord", "post", "118", "--stdin"], { stdin: "Hello from e2e test!" });
     assert.equal(posted.code, 0, posted.stderr);

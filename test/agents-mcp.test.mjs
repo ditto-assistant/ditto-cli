@@ -175,3 +175,134 @@ test("agents commands call the MCP agent-chat tools", async () => {
     server.close();
   }
 });
+
+test("agents move resolves spaces and agents and calls POST /api/v5/chat-agents/{id}/move", async () => {
+  const mcpCalls = [];
+  const restCalls = [];
+  const spaces = [
+    { alias: "main", kgId: "user_memories_u1", kind: "main", isMain: true, canRead: true, canWrite: true },
+    { alias: "omniaura/ditto/subnet", kgId: "app_subnet_kg", kind: "company", isMain: false, canRead: true, canWrite: true },
+    { alias: "omniaura/ops", kgId: "app_ops_kg", kind: "company", isMain: false, canRead: true, canWrite: true },
+  ];
+  const personalAgents = [
+    { id: "main", name: "Main Agent", status: "active" },
+    { id: "1787925927699", name: "subnet", status: "active" },
+  ];
+  const subnetSpaceAgents = [
+    { id: "main", name: "Main Agent", status: "active" },
+    { id: "1787925927699", name: "subnet", status: "active" },
+  ];
+
+  const server = http.createServer((req, res) => {
+    let body = "";
+    req.on("data", (b) => (body += b));
+    req.on("end", () => {
+      res.setHeader("content-type", "application/json");
+      if (req.url.startsWith("/api/v5/chat-agents/")) {
+        const parsed = body ? JSON.parse(body) : {};
+        restCalls.push({ method: req.method, url: req.url, auth: req.headers.authorization, body: parsed });
+        const agentId = decodeURIComponent(req.url.split("?")[0].split("/")[4]);
+        res.end(JSON.stringify({
+          agent: { id: agentId, name: "subnet", kgId: parsed.targetKg ?? "", status: "active" },
+          moved: { threads: 3, pairs: 12, artifacts: 1, jobs: 2, subjectsMoved: 4, subjectsCloned: 1, endpoints: 0, keys: 1, agents: 1 },
+        }));
+        return;
+      }
+      if (!req.url.startsWith("/mcp")) {
+        res.writeHead(404).end("{}");
+        return;
+      }
+      if (req.method !== "POST") {
+        res.writeHead(405).end();
+        return;
+      }
+      const msg = JSON.parse(body);
+      if (msg.method === "initialize") {
+        res.end(JSON.stringify({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: {
+            protocolVersion: msg.params.protocolVersion,
+            capabilities: { tools: {} },
+            serverInfo: { name: "stub", version: "1" },
+          },
+        }));
+      } else if (msg.method === "tools/call") {
+        mcpCalls.push(structuredClone(msg.params));
+        const { name, arguments: args = {} } = msg.params;
+        let payload;
+        if (name === "list_spaces") payload = { spaces };
+        else if (name === "list_agents") payload = { agents: args.space === "omniaura/ditto/subnet" ? subnetSpaceAgents : personalAgents };
+        else payload = { error: `unexpected tool ${name}` };
+        const result = payload.error
+          ? { isError: true, content: [{ type: "text", text: payload.error }] }
+          : { content: [{ type: "text", text: JSON.stringify(payload) }] };
+        res.end(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result }));
+      } else {
+        res.writeHead(202).end();
+      }
+    });
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const dir = mkdtempSync(path.join(os.tmpdir(), "ditto-agents-move-"));
+  try {
+    // 1. Personal -> company space by agent name (no ?kg= query param)
+    let r = await run(["agents", "move", "subnet", "--to", "omniaura/ditto/subnet"], base, dir);
+    assert.equal(r.code, 0, r.stderr);
+    assert.deepEqual(restCalls.at(-1), {
+      method: "POST",
+      url: "/api/v5/chat-agents/1787925927699/move",
+      auth: "Bearer ditto_mcp_test",
+      body: { targetKg: "app_subnet_kg" },
+    });
+    assert.match(r.stdout, /Moved agent subnet \(1787925927699\) to omniaura\/ditto\/subnet \(app_subnet_kg\)\./);
+    assert.match(r.stdout, /3 thread\(s\), 12 memory pair\(s\), 1 file\(s\), 2 job\(s\), 4 memory subject\(s\), 1 memory subject\(s\) cloned, 1 key\(s\), 1 agent\(s\)/);
+
+    // 2. Company space -> personal main (includes ?kg=srcKg, targetKg="")
+    r = await run(["agents", "move", "1787925927699", "--space", "omniaura/ditto/subnet", "--to", "main", "--output", "json"], base, dir);
+    assert.equal(r.code, 0, r.stderr);
+    assert.deepEqual(restCalls.at(-1), {
+      method: "POST",
+      url: "/api/v5/chat-agents/1787925927699/move?kg=app_subnet_kg",
+      auth: "Bearer ditto_mcp_test",
+      body: { targetKg: "" },
+    });
+    assert.equal(JSON.parse(r.stdout).agent.id, "1787925927699");
+
+    // 3. Company space -> another company space caches list_spaces to one MCP call
+    const mcpBefore = mcpCalls.length;
+    r = await run(["agents", "move", "subnet", "--space", "omniaura/ditto/subnet", "--to", "omniaura/ops"], base, dir);
+    assert.equal(r.code, 0, r.stderr);
+    const listSpacesCount = mcpCalls.slice(mcpBefore).filter((c) => c.name === "list_spaces").length;
+    assert.equal(listSpacesCount, 1, "should reuse list_spaces response across --space and --to");
+    assert.deepEqual(restCalls.at(-1), {
+      method: "POST",
+      url: "/api/v5/chat-agents/1787925927699/move?kg=app_subnet_kg",
+      auth: "Bearer ditto_mcp_test",
+      body: { targetKg: "app_ops_kg" },
+    });
+
+    // 4. Main Agent refused before any network call
+    const restBefore = restCalls.length;
+    r = await run(["agents", "move", "main", "--to", "omniaura/ditto/subnet"], base, dir);
+    assert.equal(r.code, 1);
+    assert.match(r.stderr, /Main Agent cannot be moved/);
+    assert.equal(restCalls.length, restBefore);
+
+    // 5. Same-space move refused before REST call
+    r = await run(["agents", "move", "subnet", "--to", "main"], base, dir);
+    assert.equal(r.code, 1);
+    assert.match(r.stderr, /already in your personal space/);
+    assert.equal(restCalls.length, restBefore);
+
+    r = await run(["agents", "move", "subnet", "--space", "omniaura/ditto/subnet", "--to", "omniaura/ditto/subnet"], base, dir);
+    assert.equal(r.code, 1);
+    assert.match(r.stderr, /already in space "omniaura\/ditto\/subnet"/);
+    assert.equal(restCalls.length, restBefore);
+  } finally {
+    server.closeAllConnections();
+    server.close();
+  }
+});
