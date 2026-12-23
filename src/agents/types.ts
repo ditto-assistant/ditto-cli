@@ -119,6 +119,7 @@ export function stripSeparator(args: string[]): string[] {
 /** Applies a plan's env changes to a copy of the given environment. */
 export function childEnv(plan: HarnessPlan, parent: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...parent };
+  delete env.DITTO_SESSION_ATTACH_TOKEN;
   for (const k of plan.envUnset) delete env[k];
   Object.assign(env, plan.envSet);
   return env;

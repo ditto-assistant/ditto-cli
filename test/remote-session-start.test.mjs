@@ -572,3 +572,124 @@ test("zero-repo chat workspace and hybrid coding+chat mode", async (t) => {
     assert.equal(statSync(customChatDir).mode & 0o777, 0o700, "existing permissive chat workspace tightened to 0700");
   }
 });
+
+import { childEnv } from "../dist/agents/types.js";
+import { HostClient, SESSION_ATTACH_TOKEN_ENV, sessionAttachTokenOverride } from "../dist/remote/host.js";
+import { isServerFrame } from "../dist/remote/protocol.js";
+import { startHostStub } from "./helpers/host-stub.mjs";
+
+test("attachToken: forwarded via DITTO_SESSION_ATTACH_TOKEN env only (never argv, result, or logs) and stripped when absent", async (t) => {
+  const inv = await inventory(t);
+  const token = "attach_tok_secret_value_12345";
+  const parsed = parseStartFrame(JSON.stringify(frame({ attachToken: token })));
+  assert.equal(parsed?.attachToken, token);
+  assert.equal(isServerFrame(parsed), true);
+
+  const calls = [];
+  const spawnImpl = (command, args, options) => {
+    calls.push({ command, args, options });
+    const child = new EventEmitter();
+    child.pid = 5151;
+    child.unref = () => {};
+    return child;
+  };
+  const logDir = mkdtempSync(path.join(os.tmpdir(), "heyditto-attach-log-"));
+  t.after(() => rmSync(logDir, { recursive: true, force: true }));
+
+  const withToken = startSession(frame({ attachToken: `  ${token}  ` }), inv, {
+    spawnImpl,
+    entry: "/opt/heyditto/dist/entry.js",
+    logDir,
+    env: { PATH: "/bin", DITTO_HOST_ID: REQUEST },
+    newSessionId: () => SESSION,
+  });
+  assert.equal(withToken.result.ok, true);
+  assert.equal(calls[0].options.env[SESSION_ATTACH_TOKEN_ENV], token);
+  assert.equal(calls[0].args.some((arg) => arg.includes(token)), false, "attachToken must never appear in CLI argv");
+  assert.equal(JSON.stringify(withToken.result).includes(token), false, "attachToken must never appear in session.start.result");
+  const logContents = readFileSync(path.join(logDir, `${SESSION}.log`), "utf8");
+  assert.equal(logContents.includes(token), false, "attachToken must never be written to session logs");
+
+  // Backwards compatibility: when attachToken is omitted, non-enrolled hosts work identically
+  // and any stale inherited DITTO_SESSION_ATTACH_TOKEN is removed.
+  const withoutToken = startSession(frame(), inv, {
+    spawnImpl,
+    entry: "/opt/heyditto/dist/entry.js",
+    logDir,
+    env: { PATH: "/bin", [SESSION_ATTACH_TOKEN_ENV]: "stale_token" },
+    newSessionId: () => SESSION,
+  });
+  assert.equal(withoutToken.result.ok, true);
+  assert.equal(calls[1].options.env[SESSION_ATTACH_TOKEN_ENV], undefined, "stale attachToken must not leak when omitted");
+});
+
+test("attachToken: childEnv strips DITTO_SESSION_ATTACH_TOKEN from inner coding harness env", () => {
+  const token = "attach_tok_never_in_harness";
+  const env = childEnv(
+    { command: "claude", args: [], envSet: { FOO: "bar" }, envUnset: [], installHint: "" },
+    { PATH: "/usr/bin", [SESSION_ATTACH_TOKEN_ENV]: token },
+  );
+  assert.equal(env[SESSION_ATTACH_TOKEN_ENV], undefined);
+  assert.equal(env.FOO, "bar");
+  assert.equal(sessionAttachTokenOverride({ [SESSION_ATTACH_TOKEN_ENV]: ` ${token} ` }), token);
+  assert.equal(sessionAttachTokenOverride({ [SESSION_ATTACH_TOKEN_ENV]: "   " }), undefined);
+  assert.equal(sessionAttachTokenOverride({}), undefined);
+});
+
+test("attachToken: HostClient sends startRequestId and attachToken in hello when present, omits when absent, and does not persist hostId", async (t) => {
+  const stub = await startHostStub();
+  t.after(() => stub.close());
+  const cfgDir = mkdtempSync(path.join(os.tmpdir(), "heyditto-host-attach-cfg-"));
+  t.after(() => rmSync(cfgDir, { recursive: true, force: true }));
+  const prevConfigDir = process.env.DITTO_CONFIG_DIR;
+  const prevHostId = process.env.DITTO_HOST_ID;
+  process.env.DITTO_CONFIG_DIR = cfgDir;
+  delete process.env.DITTO_HOST_ID;
+  t.after(() => {
+    if (prevConfigDir === undefined) delete process.env.DITTO_CONFIG_DIR;
+    else process.env.DITTO_CONFIG_DIR = prevConfigDir;
+    if (prevHostId === undefined) delete process.env.DITTO_HOST_ID;
+    else process.env.DITTO_HOST_ID = prevHostId;
+  });
+
+  const noopHandlers = {
+    onTurn: () => undefined,
+    onInterrupt: () => undefined,
+    onCheckpoint: () => undefined,
+  };
+  const capabilities = { harnesses: ["claude-code"], attachments: true, headless: true, teleport: false };
+
+  // 1. With both startRequestId and attachToken: both sent in hello; auth.json not written.
+  const scoped = new HostClient({
+    baseUrl: stub.base,
+    apiKey: "ditto_mcp_test",
+    capabilities,
+    handlers: noopHandlers,
+    startRequestId: REQUEST,
+    attachToken: "attach_tok_scoped_999",
+  });
+  const okScoped = await scoped.start(3000);
+  assert.equal(okScoped, true);
+  const hello1 = await stub.waitFor((f) => f.type === "hello");
+  assert.equal(hello1.startRequestId, REQUEST);
+  assert.equal(hello1.attachToken, "attach_tok_scoped_999");
+  scoped.close();
+  await scoped.waitForPendingWrites();
+  assert.equal(existsSync(path.join(cfgDir, "auth.json")), false, "scoped attachToken session must not persist hostId to auth.json");
+
+  // 2. Without attachToken (backwards compatible): neither field is sent in hello.
+  const fromIdx = stub.frames.length;
+  const plain = new HostClient({
+    baseUrl: stub.base,
+    apiKey: "ditto_mcp_test",
+    capabilities,
+    handlers: noopHandlers,
+  });
+  const okPlain = await plain.start(3000);
+  assert.equal(okPlain, true);
+  const hello2 = await stub.waitFor((f) => f.type === "hello", { from: fromIdx });
+  assert.equal(hello2.startRequestId, undefined);
+  assert.equal(hello2.attachToken, undefined);
+  plain.close();
+  await plain.waitForPendingWrites();
+});

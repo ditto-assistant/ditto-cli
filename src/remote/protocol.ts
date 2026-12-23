@@ -92,6 +92,10 @@ export interface HelloFrame {
   capabilities: HostCapabilities;
   /** Identity from an earlier `welcome`, so the same machine keeps its host id. */
   hostId?: string;
+  /** v1.2: the `session.start` request id this scoped session is answering. */
+  startRequestId?: string;
+  /** v1.2: short-lived scoped token issued for a remote-started session on an enrolled host. */
+  attachToken?: string;
 }
 
 export interface WelcomeFrame {
@@ -307,6 +311,8 @@ export interface SessionStartFrame {
   permissionMode?: "default" | "acceptEdits" | "bypass";
   /** Display title for the session's thread; the backend applies it, heyditto ignores it. */
   title?: string;
+  /** Short-lived scoped attach token for child sessions spawned by an enrolled host. */
+  attachToken?: string;
 }
 
 export type SessionStartError =

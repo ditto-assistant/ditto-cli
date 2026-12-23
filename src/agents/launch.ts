@@ -65,6 +65,7 @@ import {
 import { defaultWorktreeName, ensureWorktree } from "./worktree.js";
 import { DEFAULT_T3_INSTANCE } from "../t3/instance.js";
 import { RemoteSession } from "../remote/controller.js";
+import { SESSION_ATTACH_TOKEN_ENV, sessionAttachTokenOverride } from "../remote/host.js";
 import type { RemoteAnnounceExtras } from "../remote/protocol.js";
 import { inferenceRoute } from "../remote/start.js";
 import { startHeadlessTurn } from "../remote/headless.js";
@@ -1277,6 +1278,8 @@ export async function launchHarness(harness: Harness, rawArgs: string[], options
       } });
     }
     const announce = remoteAnnounceExtras(harness, options, Boolean(proxy), model);
+    const attachToken = announce.startRequestId ? sessionAttachTokenOverride(process.env) : undefined;
+    delete process.env[SESSION_ATTACH_TOKEN_ENV];
     if (options.remoteTransport === "channels") {
       const { withChannelServer } = await import("../remote/channels-plan.js");
       const channelPlan = withChannelServer(plan, sessionId, cwd, announce);
@@ -1288,6 +1291,7 @@ export async function launchHarness(harness: Harness, rawArgs: string[], options
         sessionId,
         harnessSessionId,
         announce,
+        attachToken,
         baseUrl: proxy?.baseUrl ?? catalog.baseUrl,
         apiKey: proxy?.apiKey ?? key.key ?? "",
         mcpApiKey: key.key ?? "",
@@ -1304,7 +1308,7 @@ export async function launchHarness(harness: Harness, rawArgs: string[], options
         claudeStarted: harness === "claude" && !resumeLast ? Boolean(transcript) : undefined,
       });
     } else if (remote === "tui") {
-      exitCode = await runInTerminalWithRemote(harness, plan, { cwd, sessionId, harnessSessionId, record: nextRecord, announce, mcp });
+      exitCode = await runInTerminalWithRemote(harness, plan, { cwd, sessionId, harnessSessionId, record: nextRecord, announce, attachToken, mcp });
     } else {
       exitCode = await terminalFallback(plan, { cwd, sessionId, harnessSessionId, record: nextRecord, announce });
     }
@@ -1417,6 +1421,8 @@ interface RemoteRunContext {
   record: SessionRecord;
   /** Extra session.announce fields (v1.2): start request, model, route. */
   announce?: RemoteAnnounceExtras;
+  /** Scoped attach token for a remote-started session; kept in memory only. */
+  attachToken?: string;
   /** gemini: MCP attachment to merge alongside Remote Control hooks in TUI mode. */
   mcp?: ClaudeMcpAttachment;
 }
@@ -1482,6 +1488,9 @@ async function runInTerminalWithRemote(harness: Harness, plan: HarnessPlan, ctx:
       apiKey,
       log,
       announce: ctx.announce,
+      hostOptions: ctx.announce?.startRequestId && ctx.attachToken
+        ? { startRequestId: ctx.announce.startRequestId, attachToken: ctx.attachToken }
+        : undefined,
       checkpoint: (root) => checkpointPush(root, harness, ctx.harnessSessionId),
     },
     hooks,
@@ -1593,6 +1602,9 @@ async function runHeadless(harness: Harness, ctx: HeadlessRunContext): Promise<n
       apiKey: dittoKey,
       log,
       announce: ctx.announce,
+      hostOptions: ctx.announce?.startRequestId && ctx.attachToken
+        ? { startRequestId: ctx.announce.startRequestId, attachToken: ctx.attachToken }
+        : undefined,
       checkpoint: (root) => checkpointPush(root, harness, ctx.harnessSessionId),
     },
     hooks,
