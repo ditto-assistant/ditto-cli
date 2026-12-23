@@ -127,8 +127,47 @@ export interface EndpointActivation {
 
 export interface RouterFailover { enabled: boolean; model: string; maxCostUsd: number }
 
+export interface OpenRouterProviderPrefs {
+  order?: string[];
+  ignore?: string[];
+  sort?: string;
+  allowFallbacks?: boolean;
+}
+
+export interface UpstreamPoolConcurrency {
+  initial: number;
+  ceiling: number;
+}
+
+export interface UpstreamPoolLeg {
+  id?: string;
+  provider: string;
+  billing?: "byok" | "ditto";
+  weight: number;
+  tier?: number;
+  fallbackOnly?: boolean;
+  keyStrategy?: "drain" | "weighted";
+  keyIds?: string[];
+  keyLabels?: string[];
+  model?: string;
+  models?: Record<string, string>;
+  requestsPerMinute?: number;
+  concurrency?: UpstreamPoolConcurrency;
+  overflow?: boolean;
+  batchWaitSeconds?: number;
+  openRouterProvider?: OpenRouterProviderPrefs;
+}
+
+export interface UpstreamPool {
+  enabled: boolean;
+  keyStrategy?: "drain" | "weighted";
+  fallbackToDitto?: boolean;
+  legs?: UpstreamPoolLeg[];
+}
+
 export interface InferenceEndpoint {
   failover?: RouterFailover;
+  upstreamPool?: UpstreamPool;
   id: string;
   slug: string;
   name: string;
@@ -181,6 +220,7 @@ export interface InferenceEndpoint {
 /** Partial body for POST / PATCH /api/v5/inference/endpoints. */
 export interface EndpointInput {
   failover?: Partial<RouterFailover>;
+  upstreamPool?: UpstreamPool;
   name?: string;
   slug?: string;
   model?: string;
