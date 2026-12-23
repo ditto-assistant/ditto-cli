@@ -16,6 +16,7 @@ import {
   packageVersion,
   resolveApiKey,
 } from "./config.js";
+import { describePlanLimit } from "./plan-limit.js";
 import { clearStoredKey, readStoredAuth, saveLogin, writeStoredAuth } from "./store.js";
 import {
   printAgents,
@@ -394,7 +395,15 @@ async function callAndPrint(
   const client = await getClient();
   try {
     const result = await client.callTool({ name, arguments: args });
-    if (failOnError && result.isError) throw new Error(formatToolResult(result, "text"));
+    if (result.isError) {
+      const limit = await describePlanLimit(extractTextBlock(result));
+      if (limit !== undefined) {
+        // Machine formats keep the server's own error on stdout.
+        if (format === "json" || format === "raw") process.stdout.write(`${formatToolResult(result, format)}\n`);
+        throw new Error(limit);
+      }
+      if (failOnError) throw new Error(formatToolResult(result, "text"));
+    }
     process.stdout.write(`${formatToolResult(result, format)}\n`);
   } finally {
     await client.close();
@@ -442,7 +451,7 @@ async function callToolRendered<T>(
     await client.close();
   }
   if (result.isError) {
-    process.stderr.write(`error: ${formatToolResult(result, "text")}\n`);
+    process.stderr.write(`error: ${(await describePlanLimit(extractTextBlock(result))) ?? formatToolResult(result, "text")}\n`);
     process.exit(1);
   }
   const text = extractTextBlock(result);
@@ -475,7 +484,8 @@ const withMcp: WithMcp = async (fn) => {
   try {
     return await fn(async (name, args) => {
       const result = await client.callTool({ name, arguments: args }, undefined, { timeout: 120_000 });
-      return { isError: result.isError === true, text: extractTextBlock(result) ?? JSON.stringify(result) };
+      const text = extractTextBlock(result) ?? JSON.stringify(result);
+      return { isError: result.isError === true, text: (result.isError ? await describePlanLimit(text) : undefined) ?? text };
     });
   } finally {
     await client.close();
