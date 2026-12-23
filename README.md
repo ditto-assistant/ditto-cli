@@ -598,6 +598,34 @@ heyditto garden merge 42 --repository acme/widgets --org acme --dry-run
 heyditto garden audit --org acme
 ```
 
+`heyditto garden scan` finds functions that are near copies of each other, even
+when the variables were renamed. It reads TypeScript, JavaScript, Go and Python on
+your machine and needs no account, model or network.
+
+```sh
+heyditto garden scan                       # largest groups first
+heyditto garden scan --min-copies 3 --min-lines 20 --similarity 90
+heyditto garden scan --write-baseline      # accept today's copies in .ditto/duplicates.json
+heyditto garden scan --check               # exit 1 on a new copy and name the function to reuse
+```
+
+Commit the baseline and add `--check` to your lint script to stop new copies while
+the old ones are cleaned up. A match is a lead. Some copies are meant to differ.
+
+Two Garden tasks do that work on a schedule. `duplicates` merges one group per
+job and records the baseline. `lint` looks for a mistake fixed in at least two of
+your reviewed PRs and adds a check that fails on the old code. Each has its own
+workflow and weekly budget, and opens at most one PR per job.
+
+```sh
+heyditto garden configure acme/widgets --org acme --space acme/dev --task duplicates --weekly --apply
+heyditto garden configure acme/widgets --org acme --space acme/dev --task lint --weekly --apply
+```
+
+If the repository already has a saved policy, a manager must first add the new
+tasks with `heyditto garden policy acme/widgets --org acme --tasks ...`, listing
+every allowed task.
+
 Configure defaults to a dry run. Add `--apply` to authorize the budgeted tool,
 `--weekly` to run on Mondays at 14:00 UTC, and `--auto-merge` to opt the workflow
 into the server-side closed-loop merge rail (only active when repository policy
