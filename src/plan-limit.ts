@@ -68,6 +68,35 @@ export function parsePlanLimit(text: string, httpStatus?: number): PlanLimit | u
   };
 }
 
+/**
+ * An accepted agent message or coding job can still fail on billing once it
+ * runs. Its result then carries only the failure's code, so the action the
+ * API pairs with that code is repeated here.
+ */
+const FAILURE_ACTIONS: Record<string, string> = {
+  wallet_funds_exhausted: "add_credits",
+  payment_required: "add_credits",
+  insufficient_balance: "add_credits",
+  resource_funds_exhausted: "upgrade",
+  resource_subscription_required: "upgrade",
+  resource_subscription_expired: "upgrade",
+  resource_limit_reached: "upgrade",
+  space_limit_reached: "upgrade",
+  saved_workflow_limit_reached: "upgrade",
+  active_workflow_limit_reached: "upgrade",
+  resource_payment_hold: "update_settings",
+  resource_spend_limit_reached: "update_settings",
+};
+
+/** Advice for a tool result whose turn or job failed on billing (`failure` or `error` with a code), or undefined. */
+export async function failedRunAdvice(result: unknown): Promise<string | undefined> {
+  const out = record(result);
+  if (out.status !== "failed") return undefined;
+  const code = str(record(out.failure).code) ?? str(record(out.error).code) ?? "";
+  if (!Object.hasOwn(FAILURE_ACTIONS, code)) return undefined;
+  return planLimitAdvice({ message: "", action: FAILURE_ACTIONS[code] }, await savedClaimURL());
+}
+
 /** What to do about a plan limit. `claimURL` belongs to an agent account made by `heyditto init`. */
 export function planLimitAdvice(limit: PlanLimit, claimURL?: string): string {
   const step =

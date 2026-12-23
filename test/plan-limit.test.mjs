@@ -47,7 +47,7 @@ test("parsePlanLimit covers every paid refusal and nothing that clears by itself
 });
 
 /** Runs the CLI against a stub that refuses every REST request and MCP tool call with `body`. */
-async function refused(args, body, { savedLogin = false } = {}) {
+async function refused(args, body, { savedLogin = false, isError = true } = {}) {
   const server = http.createServer((req, res) => {
     let raw = "";
     req.on("data", (c) => (raw += c));
@@ -60,7 +60,7 @@ async function refused(args, body, { savedLogin = false } = {}) {
       const msg = raw ? JSON.parse(raw) : {};
       const reply = (result) => res.end(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result }));
       if (msg.method === "initialize") return reply({ protocolVersion: msg.params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: "stub", version: "0" } });
-      if (msg.method === "tools/call") return reply({ content: [{ type: "text", text: JSON.stringify(body) }], isError: true });
+      if (msg.method === "tools/call") return reply({ content: [{ type: "text", text: JSON.stringify(body) }], isError });
       res.statusCode = 202;
       res.end();
     });
@@ -126,4 +126,17 @@ test("agent commands explain a plan limit, and held credits are not one", async 
   assert.equal(held.status, 1);
   assert.doesNotMatch(held.stderr, /Stop retrying/);
   assert.match(held.stderr, /wallet_funds_reserved/);
+});
+
+test("a turn that fails on billing after it was accepted gets the same advice", async () => {
+  const failed = (code) => ({ message_id: "m-1", status: "failed", failure: { code, message: "You're out of credits." } });
+  for (const output of ["text", "json"]) {
+    const r = await refused(["agents", "send", "hi", "--output", output], failed("wallet_funds_exhausted"), { isError: false });
+    assert.equal(r.status, 1);
+    once(r.stderr, /Stop retrying/g);
+    assert.ok(r.stderr.includes(`add credits at ${BILLING}`), r.stderr);
+  }
+  const other = await refused(["agents", "send", "hi"], failed("provider_timeout"), { isError: false });
+  assert.equal(other.status, 1);
+  assert.doesNotMatch(other.stderr, /Stop retrying/);
 });

@@ -16,7 +16,7 @@ import {
   packageVersion,
   resolveApiKey,
 } from "./config.js";
-import { describePlanLimit } from "./plan-limit.js";
+import { describePlanLimit, failedRunAdvice } from "./plan-limit.js";
 import { clearStoredKey, readStoredAuth, saveLogin, writeStoredAuth } from "./store.js";
 import {
   printAgents,
@@ -468,9 +468,14 @@ async function callToolRendered<T>(
   // A failed agent turn fails the command in every output format; so does a
   // fan-out where only some targets started (start_coding_task "partial").
   const overall = (parsed as { status?: unknown } | undefined)?.status;
-  if ((overall === "failed" || overall === "partial") && format !== "text") process.exit(1);
+  const advice = await failedRunAdvice(parsed);
+  if ((overall === "failed" || overall === "partial") && format !== "text") {
+    if (advice) process.stderr.write(`${advice}\n`);
+    process.exit(1);
+  }
   if (format !== "text" || parsed === undefined) return;
   const code = render(parsed);
+  if (advice) process.stderr.write(`${advice}\n`);
   if (typeof code === "number" && code !== 0) process.exit(code);
 }
 
