@@ -322,3 +322,14 @@ test("tools and mcp --help expose personal-account default, endpoint attachment,
   assert.match(policyHelp.stdout, /--add-auto-approve/);
   assert.match(policyHelp.stdout, /--client-approvals/);
 });
+
+test("subnet-discord --help exposes all subcommands and native MCP tool note", () => {
+  const result = run(["subnet-discord", "--help"]);
+  assert.equal(result.status, 0);
+  for (const sub of ["connect", "confirm", "status", "configure|bind", "channels", "read", "post", "thread", "disconnect"]) {
+    assert.ok(result.stdout.includes(sub), `subnet-discord --help missing ${sub}`);
+  }
+  assert.match(result.stdout, /subnet_discord_connect/);
+  assert.match(result.stdout, /subnet_discord_create_thread/);
+  assert.equal(result.stderr, "");
+});

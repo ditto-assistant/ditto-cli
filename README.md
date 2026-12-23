@@ -420,6 +420,38 @@ heyditto apps admin-keys create "$APP_ID" --company "$COMPANY" --name server \
 
 Grant only `admin:users:write` for user creation alone. Use a unique name for each active key. The CLI checks for a matching name before minting. Avoid concurrent requests with the same name. Check the list before retrying and use `heyditto apps admin-keys revoke "$APP_ID" "$KEY_ID" --company "$COMPANY"` to retire a key. The [provisioning guide](https://developer.heyditto.ai/docs/apps) covers server requests. Keep the admin key on your server and separate from the OIDC client secret and customer MCP credentials.
 
+### Bittensor Subnet Discord Gateway (`subnet-discord`)
+
+Connect any Bittensor subnet's official Discord channel to a Ditto agent through the OpenTensor Subnet Discord Gateway. `--agent` accepts either a Ditto agent ID or name (resolved via `list_agents`, or `main` for your Main Agent).
+
+```bash
+# Start a 15-minute Finney owner-remark challenge (prints btcli + ProxyType::Owner Python SDK commands)
+heyditto subnet-discord connect 118 --agent "SN118 Bot" --mention-role "SN118 Agent" --only-when-mentioned
+heyditto subnet-discord connect 118 --agent main --instructions-file ./sn118-prompt.md --wait
+
+# Poll after submitting SubtensorModule.subnet_owner_remark on Finney (auto-registers webhook + test ping)
+heyditto subnet-discord confirm 118 --wait
+
+# Inspect connected subnets, bound Ditto agents, routing settings, and live webhook health
+heyditto subnet-discord status [118] [--output json]
+
+# Bind or switch the Ditto agent, instructions, or webhook routing (alias: bind)
+heyditto subnet-discord bind 118 --agent "SN118 Bot"
+heyditto subnet-discord configure 118 --all-messages --debounce-ms 2000 --instructions-file ./prompt.md
+
+# List readable Bittensor Discord channels (#owners + all public subnet channels) and read/post/create threads
+heyditto subnet-discord channels [118]
+heyditto subnet-discord read [118] [--channel <id> --thread <id> --limit 25 --include-threads]
+heyditto subnet-discord post 118 "Validator upgrade v2.4 is live!" [--reply-to <id> --thread <id> --idempotency-key <key>]
+cat release-notes.md | heyditto subnet-discord post 118 --stdin
+heyditto subnet-discord thread 118 "Upgrade Q&A" [--message-id <id> --auto-archive 1440]
+
+# Delete the gateway webhook, revoke the bearer token, and disconnect
+heyditto subnet-discord disconnect 118 [--keep-mention-role] [--yes]
+```
+
+All 9 underlying tools (`subnet_discord_connect`, `subnet_discord_confirm`, `subnet_discord_status`, `subnet_discord_configure_webhook`, `subnet_discord_disconnect`, `subnet_discord_list_channels`, `subnet_discord_read`, `subnet_discord_post`, `subnet_discord_create_thread`) are also available directly via Ditto's native MCP server (`https://api.heyditto.ai/mcp`, print client config with `heyditto config`).
+
 ### HeyDitto Code, Tools, Apps, Teleport, Storage & Feedback
 
 ```bash

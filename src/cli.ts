@@ -60,6 +60,7 @@ import { registerT3Commands } from "./t3/setup.js";
 import { registerHostCommands } from "./host-commands.js";
 import { registerToolsCommands } from "./tools-commands.js";
 import { registerMsgCommands } from "./msg-commands.js";
+import { registerSubnetDiscordCommands } from "./subnet-discord-commands.js";
 import { registerGammaCommands, addChatOptions, checkChatOptions } from "./gamma/commands.js";
 import { registerAccountCommands, cmdApproveLoginCode, cmdHotkeyLogin, revokeAllSessions, type HotkeyLoginOptions } from "./gamma/account-commands.js";
 import { registerLocalSlackCommands } from "./local-slack/commands.js";
@@ -1796,6 +1797,7 @@ your own space or an app space.`,
   registerMcpConfigCommand(program);
   registerToolsCommands(program, addExamples, outputOption);
   registerMsgCommands(program, addExamples, outputOption);
+  registerSubnetDiscordCommands(program, addExamples, withMcp);
   registerCodexAppCommand(program, addExamples);
   registerSessionCommands(program, addExamples);
   registerTeleportCommands(program, addExamples);
@@ -2025,6 +2027,12 @@ claimed first, 1 error or the link expired.`,
     .command("config")
     .description("print MCP client configuration")
     .addOption(hiddenOutputOption())
+    .addHelpText(
+      "after",
+      `
+The native Ditto MCP server (/mcp) exposes memory, agents, spaces, workflows,
+and all 9 Bittensor Subnet Discord Gateway tools (subnet_discord_*).`,
+    )
     .action(cmdConfig);
 
   return program;
