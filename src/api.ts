@@ -1459,3 +1459,53 @@ export async function rejectToolApproval(id: string): Promise<ToolApproval> {
     method: "POST",
   });
 }
+
+// ---------------------------------------------------------------------------
+// Chat agents
+// ---------------------------------------------------------------------------
+
+export interface ChatAgentMoveSummary {
+  threads?: number;
+  pairs?: number;
+  artifacts?: number;
+  jobs?: number;
+  subjectsMoved?: number;
+  subjectsCloned?: number;
+  endpoints?: number;
+  keys?: number;
+  agents?: number;
+}
+
+export interface ChatAgentMoveResult {
+  agent: {
+    id: string;
+    name?: string;
+    kgId?: string;
+    status?: string;
+    mainThreadId?: string;
+    threadCount?: number;
+  };
+  moved?: ChatAgentMoveSummary;
+}
+
+/**
+ * Moves a custom Ditto chat agent between Spaces (`POST /api/v5/chat-agents/{agent_id}/move`).
+ * `targetKg` may be `"main"` / `""` (personal space), a raw `kgId`, or a space alias/path.
+ * Pass `sourceKg` when moving an agent out of a non-main Space (sent as `?kg=`).
+ */
+export async function moveChatAgent(
+  agentId: string,
+  targetKg: string,
+  sourceKg?: string,
+): Promise<ChatAgentMoveResult> {
+  const id = agentId.trim();
+  if (!id) throw new Error("agent id must not be empty");
+  const qs = sourceKg?.trim() ? `?kg=${encodeURIComponent(sourceKg.trim())}` : "";
+  return apiFetch<ChatAgentMoveResult>(
+    `/api/v5/chat-agents/${encodeURIComponent(id)}/move${qs}`,
+    {
+      method: "POST",
+      body: { targetKg },
+    },
+  );
+}

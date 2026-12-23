@@ -332,4 +332,16 @@ test("subnet-discord --help exposes all subcommands and native MCP tool note", (
   assert.match(result.stdout, /subnet_discord_connect/);
   assert.match(result.stdout, /subnet_discord_create_thread/);
   assert.equal(result.stderr, "");
+
+  for (const sub of ["connect", "bind"]) {
+    const subHelp = run(["subnet-discord", sub, "--help"]);
+    assert.equal(subHelp.status, 0);
+    assert.match(subHelp.stdout, /--space <alias>/);
+    assert.match(subHelp.stdout, /--kg <kgId>/);
+  }
+
+  const agentsMoveHelp = run(["agents", "move", "--help"]);
+  assert.equal(agentsMoveHelp.status, 0);
+  assert.match(agentsMoveHelp.stdout, /--to <space>/);
+  assert.match(agentsMoveHelp.stdout, /--space <alias>/);
 });

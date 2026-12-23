@@ -23,8 +23,10 @@ import {
   printAgentMessage,
   agentStatusChange,
   printAgentStatusChanges,
+  cmdAgentMove,
   type AgentStatusChange,
   type AgentMessageResult,
+  type AgentMoveOptions,
   cmdSessions,
   cmdSessionsRm,
   registerEndpointCommands,
@@ -1943,6 +1945,20 @@ your own space or an app space.`,
         await callToolRendered<AgentMessageResult>("get_agent_message", args, parseOutputFormat(options.output), printAgentMessage);
       }),
     `  heyditto agents message 6f1c2a8e-3b4d-4e5f-8a9b-0c1d2e3f4a5b --wait 300`,
+  );
+  addExamples(
+    agents
+      .command("move <agent>")
+      .description("move a custom Ditto agent (and its threads, memories, files, and endpoints) to another writable space")
+      .requiredOption("--to <space>", "destination space alias (from heyditto spaces available), raw kgId, or \"main\" for your personal space")
+      .addOption(spaceOption())
+      .addOption(new Option("--output <format>", "output format").choices(["text", "json"]).default("text"))
+      .action(async (agent: string, options: AgentMoveOptions) => {
+        await cmdAgentMove(agent, options, withMcp);
+      }),
+    `  heyditto agents move 1787925927699 --to omniaura/ditto/subnet
+  heyditto agents move "SN118 Bot" --to omniaura/ditto/subnet
+  heyditto agents move 1787925927699 --space omniaura/ditto/subnet --to main`,
   );
   for (const [verb, archived] of [["archive", true], ["restore", false]] as const) {
     addExamples(
