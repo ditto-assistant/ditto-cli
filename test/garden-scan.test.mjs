@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { DEFAULT_SCAN, extractFunctions, findClones, scanDirectory } from "../dist/clone-scan.js";
+import { DEFAULT_SCAN, extractFunctions, findClones, newClones, scanDirectory, toBaseline } from "../dist/clone-scan.js";
 import { runGardenScan } from "../dist/garden-scan.js";
 
 const names = (file, src, min = 1) => extractFunctions(file, src, min).map(fn => fn.name);
@@ -101,8 +101,11 @@ func (s *Store) Get(ctx context.Context, f func(int) error) (map[string]interfac
 func Map[T any](in []T, opts struct{ A int }) interface{} { return \`{\` }
 type F func(int) error
 func external(x int) int
+func (T) Bare() {}
+func (*Box[T]) Generic() {}
+func (b *Box[T]) Named() {}
 func after() { _ = '{' }
-`), ["Store.Get", "Map", "after"]);
+`), ["Store.Get", "Map", "T.Bare", "Box.Generic", "Box.Named", "after"]);
   assert.deepEqual(names("a.py", `class A:
     async def one(self, x: dict = {"a": 1}) -> int:
         """Doc: string."""
@@ -153,28 +156,36 @@ test("the index misses nothing that comparing every pair finds", () => {
     functions.push(...extractFunctions(`f${i}.js`, `function f${i}() {\n${body.join("\n")}\n}`, 3));
   }
   const options = { ...DEFAULT_SCAN, similarity: 0.8 };
-  const linked = new Set(findClones(functions, options).flatMap(c => c.members.map(m => m.file)));
-  const expected = new Set();
-  for (const a of functions) for (const b of functions) {
-    if (a === b) continue;
+  const alike = (a, b) => {
     const left = [...b.grams];
     let shared = 0;
     for (const gram of a.grams) { const at = left.indexOf(gram); if (at >= 0) { left.splice(at, 1); shared++; } }
-    if ((2 * shared) / (a.grams.length + b.grams.length) >= options.similarity) expected.add(a.file);
-  }
-  assert.ok(expected.size > 20);
-  // Grouping can leave a function out once its nearest match is taken, so
-  // compare pairs directly: any two alike functions alone must form a group.
-  for (const file of linked) assert.ok(expected.has(file));
-  for (let i = 0; i < functions.length; i++) for (let j = i + 1; j < functions.length; j += 7) {
-    const [a, b] = [functions[i], functions[j]];
-    const left = [...b.grams];
-    let shared = 0;
-    for (const gram of a.grams) { const at = left.indexOf(gram); if (at >= 0) { left.splice(at, 1); shared++; } }
-    const alike = (2 * shared) / (a.grams.length + b.grams.length) >= options.similarity;
-    const namesAlike = (2 * [...a.names].filter(n => b.names.has(n)).length) / (a.names.size + b.names.size) >= 0.4;
-    assert.equal(findClones([a, b], options).length, alike && namesAlike ? 1 : 0, `${a.file} ${b.file}`);
-  }
+    const names = (2 * [...a.names].filter(n => b.names.has(n)).length) / (a.names.size + b.names.size);
+    return (2 * shared) / (a.grams.length + b.grams.length) >= options.similarity && names >= 0.4;
+  };
+  const reported = findClones(functions, options).flatMap(c => c.members.map(m => m.file));
+  const expected = functions.filter(a => functions.some(b => a !== b && alike(a, b))).map(fn => fn.file);
+  assert.ok(expected.length > 20 && expected.length < functions.length);
+  assert.deepEqual(reported.sort(), expected.sort(), "every copy is reported once");
+});
+
+test("a closure is not reported beside the function that holds it", t => {
+  const wrapped = name => `export function ${name}() {\n  return new Promise((resolve, reject) => {\n${original.split("\n").slice(1, -2).join("\n")}\n  });\n}\n`;
+  const root = repo(t, { "a.ts": wrapped("one"), "b.ts": wrapped("two") });
+  const { clusters } = scanDirectory(root, DEFAULT_SCAN);
+  assert.deepEqual(clusters.map(c => c.members.map(m => m.name)), [["one", "two"]]);
+});
+
+test("known copies grouped another way are not new", () => {
+  const fn = name => ({ file: name + ".ts", name, line: 1, lines: 12, fingerprint: name });
+  const result = groups => ({ files: 0, functions: 0, clusters: groups.map(g => ({ similarity: 1, removableLines: 0, members: g.map(fn) })) });
+  const baseline = toBaseline(result([["a", "b"], ["c", "d"]]), DEFAULT_SCAN);
+  assert.deepEqual(newClones(result([["a", "c"], ["b", "d"]]), baseline), []);
+  // A new copy listed first, with a known copy's exact body, is still the new one.
+  const copy = { ...fn("0"), fingerprint: "a" };
+  const next = result([["a", "b"]]);
+  next.clusters[0].members.unshift(copy);
+  assert.deepEqual(newClones(next, baseline).map(c => c.added), [[copy]]);
 });
 
 test("--check fails on a new copy and names the function to reuse", t => {
@@ -212,6 +223,8 @@ test("a baseline keeps its settings and bad input is refused", t => {
   assert.throws(() => scan(path.join(root, "missing")), /not a directory/);
   writeFileSync(file, "{}");
   assert.throws(() => scan(root, { check: true }), /unknown format/);
+  assert.equal(scan(root, { writeBaseline: true }).code, 0, "a broken baseline can be replaced");
+  assert.equal(scan(root, { check: true }).code, 0);
 });
 
 test("the command runs without an account and sets the exit code", t => {

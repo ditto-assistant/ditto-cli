@@ -49,7 +49,11 @@ export function runGardenScan(directory: string, flags: Flags, write: (text: str
   const limit = whole("--limit", flags.limit, 1, 10_000);
   const json = flags.output === "json" || flags.output === "raw";
   const file = path.resolve(root, flags.baseline);
-  const saved = flags.check || flags.writeBaseline ? readBaseline(file) : undefined;
+  let saved: CloneBaseline | undefined;
+  if (flags.check || flags.writeBaseline) {
+    // Writing replaces a broken baseline. Checking against one must fail.
+    try { saved = readBaseline(file); } catch (err) { if (flags.check) throw err; }
+  }
   if (flags.check && !saved) throw new Error(`no baseline at ${flags.baseline}. Create it with: heyditto garden scan --write-baseline`);
   // A baseline only means something at the settings it was taken with.
   if (flags.check && (flags.minLines ?? flags.minCopies ?? flags.similarity ?? flags.includeTests) !== undefined) {
@@ -113,6 +117,8 @@ export function registerGardenScan(garden: Command, output: () => Option) {
     .option("--check", "exit 1 if there is a duplicate the baseline does not know")
     .addOption(output())
     .action((directory: string | undefined, flags: Flags) => {
+      // Closing the pipe early, as `| head` does, is not an error.
+      process.stdout.on("error", err => { if ((err as NodeJS.ErrnoException).code === "EPIPE") process.exit(); throw err; });
       const code = runGardenScan(directory ?? ".", flags, text => process.stdout.write(text));
       if (code) process.exitCode = code;
     });

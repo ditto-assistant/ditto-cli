@@ -25,7 +25,7 @@ export interface FunctionRef {
 }
 
 export interface CloneCluster {
-  /** Lowest similarity of any member to the first one. */
+  /** Lowest similarity between a copy and the function it was matched to. */
   similarity: number;
   /** Lines that would go if one copy were kept. */
   removableLines: number;
@@ -180,7 +180,10 @@ function goFunctions(tokens: Token[], pairs: Map<number, number>): Span[] {
     let receiver = "";
     if (tokens[j]?.t === "(") {
       const close = pairs.get(j) ?? j;
-      receiver = tokens.slice(j + 1, close).filter(t => t.k === "id")[1]?.t ?? "";
+      // `(s *Store[T])`, `(*Store)` or `(Store)`: the variable is optional.
+      const parts = tokens.slice(j + 1, close);
+      const named = parts[0]?.k === "id" && (parts[1]?.k === "id" || parts[1]?.t === "*");
+      receiver = parts.slice(named ? 1 : 0).find(t => t.k === "id")?.t ?? "";
       j = close + 1;
     }
     if (tokens[j]?.k !== "id") continue;
@@ -386,25 +389,41 @@ export function findClones(functions: Fn[], options: ScanOptions): CloneCluster[
   // Group around the function with the most copies. Chaining matches instead
   // would join functions that are not alike.
   const free = new Set(neighbors.keys());
-  const groups: Fn[][] = [];
-  const clusters: CloneCluster[] = [];
+  const groups: Array<Map<Fn, number>> = [];
+  const groupOf = new Map<Fn, Map<Fn, number>>();
   const order = [...free].sort((a, b) => neighbors.get(b)!.size - neighbors.get(a)!.size || byPlace(a, b));
   for (const center of order) {
     if (!free.has(center)) continue;
     const copies = [...neighbors.get(center)!].filter(([fn]) => free.has(fn));
-    if (copies.length + 1 < options.minCopies || !copies.length) continue;
-    const group = [center, ...copies.map(([fn]) => fn)];
-    group.forEach(fn => free.delete(fn));
+    if (!copies.length || copies.length + 1 < options.minCopies) continue;
+    const group = new Map([[center, 1] as const, ...copies]);
     groups.push(group);
-    clusters.push({
-      similarity: Math.round(Math.min(...copies.map(([, score]) => score)) * 100) / 100,
-      removableLines: group.reduce((sum, fn) => sum + fn.lines, 0) - Math.max(...group.map(fn => fn.lines)),
-      members: group.sort(byPlace).map(({ file, name, line, lines, fingerprint }) => ({ file, name, line, lines, fingerprint })),
-    });
+    for (const fn of group.keys()) { free.delete(fn); groupOf.set(fn, group); }
   }
+  // A function whose matches all went to another center joins its closest one.
+  const late = [...free].map(fn => {
+    const matches = [...neighbors.get(fn)!].filter(([other]) => groupOf.has(other));
+    return { fn, best: matches.sort((a, b) => b[1] - a[1] || byPlace(a[0], b[0]))[0] };
+  });
+  for (const { fn, best } of late) if (best) groupOf.get(best[0])!.set(fn, best[1]);
+
+  // A function and a closure inside it can both match the same copy.
+  for (const group of groups) {
+    const all = [...group.keys()];
+    for (const fn of all) if (all.some(outer => contains(outer, fn))) group.delete(fn);
+  }
+
+  const clusters: CloneCluster[] = groups.map(group => {
+    const members = [...group.keys()].sort(byPlace);
+    return {
+      similarity: Math.round(Math.min(...group.values()) * 100) / 100,
+      removableLines: members.reduce((sum, fn) => sum + fn.lines, 0) - Math.max(...members.map(fn => fn.lines)),
+      members: members.map(({ file, name, line, lines, fingerprint }) => ({ file, name, line, lines, fingerprint })),
+    };
+  });
   // Copies of an outer function repeat its inner ones. Report the outer group.
   return clusters
-    .filter((_, i) => !groups.some((outer, o) => o !== i && groups[i]!.every(inner => outer.some(fn => contains(fn, inner)))))
+    .filter((c, i) => c.members.length >= options.minCopies && !groups.some((outer, o) => o !== i && [...groups[i]!.keys()].every(inner => [...outer.keys()].some(fn => contains(fn, inner)))))
     .sort((a, b) => b.removableLines - a.removableLines || byPlace(a.members[0]!, b.members[0]!));
 }
 
@@ -465,23 +484,29 @@ export function parseBaseline(text: string): CloneBaseline {
   return value;
 }
 
-/** Copies that no known group accounts for. Moving or renaming a known copy is not a new one. */
+/**
+ * Copies the baseline does not list. Moving or renaming a known copy is not a
+ * new one, and neither is known copies being grouped differently.
+ */
 export function newClones(result: ScanResult, baseline: CloneBaseline): Array<{ added: FunctionRef[]; existing: FunctionRef[] }> {
-  const out: Array<{ added: FunctionRef[]; existing: FunctionRef[] }> = [];
-  for (const { members } of result.clusters) {
-    let best: { added: FunctionRef[]; existing: FunctionRef[] } = { added: members, existing: [] };
-    for (const known of baseline.clusters) {
-      const left = [...known];
-      const take = (match: (m: { function: string; fingerprint: string }) => boolean) => {
-        const at = left.findIndex(match);
-        if (at >= 0) left.splice(at, 1);
-        return at >= 0;
-      };
-      const unnamed = members.filter(fn => !take(m => m.function === key(fn)));
-      const added = unnamed.filter(fn => !take(m => m.fingerprint === fn.fingerprint));
-      if (added.length < best.added.length) best = { added, existing: members.filter(fn => !added.includes(fn)) };
-    }
-    if (best.added.length) out.push(best);
-  }
-  return out;
+  const count = (keys: string[]) => {
+    const left = new Map<string, number>();
+    for (const k of keys) left.set(k, (left.get(k) ?? 0) + 1);
+    return left;
+  };
+  const take = (left: Map<string, number>, k: string) => {
+    const n = left.get(k) ?? 0;
+    if (n) left.set(k, n - 1);
+    return n > 0;
+  };
+  // Match every name first, so a new copy cannot use up a known one's entry.
+  const known = baseline.clusters.flat();
+  const current = result.clusters.flatMap(c => c.members);
+  const byName = count(known.map(m => m.function));
+  const unnamed = current.filter(fn => !take(byName, key(fn)));
+  const spare = count(known.filter(m => take(byName, m.function)).map(m => m.fingerprint));
+  const added = new Set(unnamed.filter(fn => !take(spare, fn.fingerprint)));
+  return result.clusters
+    .map(({ members }) => ({ added: members.filter(fn => added.has(fn)), existing: members.filter(fn => !added.has(fn)) }))
+    .filter(c => c.added.length);
 }
