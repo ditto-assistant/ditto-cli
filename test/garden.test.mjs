@@ -65,6 +65,16 @@ test("manual dry run by default, stable registration across budgets, auto-merge,
   const augPlan = await gardenPlan(repo, { ...opts, task: "augmentation", autoMerge: true });
   assert.match(augPlan.steps[0].script, /garden_task: "augmentation"/);
 
+  // Duplicates and lint keep their own workflows, so neither replaces the other.
+  const slugs = new Set([plan.slug]);
+  for (const task of ["duplicates", "lint"]) {
+    const own = await gardenPlan(repo, { ...opts, task });
+    slugs.add(own.slug);
+    assert.match(own.name, new RegExp(task + "$"));
+    assert.match(own.steps[0].script, new RegExp(`garden_task: "${task}"`));
+  }
+  assert.equal(slugs.size, 3);
+
   for (const weeklyCents of ["0", "52", "100001", "54.1", "2e3"]) {
     await assert.rejects(gardenPlan(repo, { ...opts, weeklyCents }));
   }
@@ -137,6 +147,25 @@ test("compiled workflow excludes revoked/untrusted memories and forwards sanitiz
   assert.throws(() => reviewSignals({}, repo));
 });
 
+test("duplicates needs no review history and lint needs a repeated fix", async () => {
+  const launch = async (task, memories) => {
+    const jobs = [];
+    const run = new Function("tools", (await gardenPlan(repo, { ...opts, task })).steps[0].script);
+    const { status } = run({
+      search_memories: () => ({ memories }),
+      execute_budgeted_agent_job: job => { jobs.push(job); return { status: "queued" }; },
+    });
+    return { status, prompt: jobs[0]?.prompt };
+  };
+  const duplicates = await launch("duplicates", []);
+  assert.equal(duplicates.status, "queued");
+  assert.match(duplicates.prompt, /npx -y @heyditto\/cli@\d+\.\d+\.\d+ garden scan/);
+  assert.deepEqual(await launch("lint", [memory(1), memory(1), securityMemory("sec-1")]), { status: "no_repeated_fixes", prompt: undefined });
+  const lint = await launch("lint", [memory(1), memory(2)]);
+  assert.equal(lint.status, "queued");
+  assert.match(lint.prompt, /"fixedPRs":\[1,2\]/);
+});
+
 test("Garden controls and Phase 2 commands register cleanly", async () => {
   const program = new Command();
   const seen = [];
@@ -147,7 +176,7 @@ test("Garden controls and Phase 2 commands register cleanly", async () => {
   for (const expected of [
     "flag", "org-status", "policy", "pulls", "merge", "memories", "revoke-memory",
     "security-sweep", "audit", "add", "configure", "memory", "gate",
-    "run", "test", "status", "runs", "pause", "resume",
+    "run", "test", "status", "runs", "pause", "resume", "scan",
   ]) {
     assert.ok(names.has(expected), `missing subcommand: ${expected}`);
   }
