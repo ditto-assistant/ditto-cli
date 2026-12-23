@@ -1,7 +1,7 @@
 /**
- * `heyditto code`: thin CLI over Ditto Code's MCP tools for launching jobs,
- * sending workspace-preserving follow-ups, inspecting status/events/files/
- * artifacts, settling/unsettling threads, and checking live GitHub PR state.
+ * `heyditto code`: thin CLI over Ditto Code's MCP tools for launching and
+ * resuming jobs, sending workspace-preserving follow-ups, inspecting status/
+ * events/files/artifacts, settling/unsettling threads, and checking live PR state.
  */
 import { type Command, Option } from "commander";
 import { printTable } from "./commands.js";
@@ -52,6 +52,7 @@ export interface JobProposalOutput {
   approvalReason?: string;
   requiresApproval?: boolean;
   requiresPublishApproval?: boolean;
+  sessionId?: string;
   approvalUrl?: string;
   next?: string;
 }
@@ -87,9 +88,19 @@ export interface AgentJobSummary {
   model?: string;
   workspaceId?: string;
   threadId?: string;
+  parentJobId?: string;
+  resumeFromJobId?: string;
+  sessionId?: string;
+  hasCheckpoint?: boolean;
+  canResume?: boolean;
+  checkpointSavedAt?: string;
+  workspaceArchiveUrl?: string;
+  recoveryIssue?: string;
   projectFolder?: string;
   output?: string;
   errorMessage?: string;
+  /** get_agent_job_status reports a failure here, not in errorMessage. */
+  error?: { message?: string; code?: string };
   createdAt?: string;
   updatedAt?: string;
 }
@@ -121,10 +132,20 @@ export function printJobStatus(res: AgentJobSummary): void {
   if (res.workspaceId) out(`  Workspace:    ${res.workspaceId}`);
   if (res.projectFolder) out(`  Folder:       ${res.projectFolder}`);
   if (res.threadId) out(`  Thread:       ${res.threadId}`);
+  if (res.parentJobId) out(`  Parent job:   ${res.parentJobId}`);
+  if (res.resumeFromJobId) out(`  Resumed from: ${res.resumeFromJobId}`);
+  if (res.sessionId) out(`  Session:      ${res.sessionId}`);
+  if (res.hasCheckpoint !== undefined) {
+    out(`  Checkpoint:   ${res.hasCheckpoint ? `saved${res.checkpointSavedAt ? ` at ${res.checkpointSavedAt}` : ""}` : "none"}`);
+    if (res.hasCheckpoint && res.canResume !== undefined) out(`  Resumable:    ${res.canResume ? "yes" : "no"}`);
+  }
+  if (res.workspaceArchiveUrl) out(`  Archive:      ${res.workspaceArchiveUrl}`);
+  if (res.recoveryIssue) out(`  Recovery:     ${res.recoveryIssue}`);
   if (res.harness || res.model) {
     out(`  Runtime:      ${[res.harness, res.model].filter(Boolean).join(" / ")}`);
   }
-  if (res.errorMessage) out(`  Error:        ${res.errorMessage}`);
+  const failure = res.error?.message || res.errorMessage;
+  if (failure) out(`  Error:        ${failure}${res.error?.code ? ` (${res.error.code})` : ""}`);
   if (res.output) out(`\n${res.output.trim()}`);
 }
 
@@ -280,6 +301,12 @@ export function buildRunArgs(
   if (options.billing) args.billingMode = options.billing;
   if (options.harness) args.harness = options.harness;
   if (options.space) args.space = options.space;
+  return args;
+}
+
+export function buildResumeArgs(jobId: string, prompt: string): Record<string, unknown> {
+  const args: Record<string, unknown> = { jobId: jobId.trim() };
+  if (prompt.trim()) args.prompt = prompt.trim();
   return args;
 }
 
@@ -502,8 +529,17 @@ export function registerCodeCommands(
 
   addCommon(
     code
+      .command("resume <jobId> [prompt...]")
+      .description("continue a failed or cancelled job from its saved checkpoint, after you approve it in Ditto"),
+  ).action(async (jobId: string, parts: string[] = [], options: CodeOutputOptions) => {
+    const prompt = parts.join(" ").trim();
+    await callRendered<JobProposalOutput>("resume_agent_job", buildResumeArgs(jobId, prompt), resolveOutput(options), printJobProposal);
+  });
+
+  addCommon(
+    code
       .command("status <jobId>")
-      .description("show status, workspace, and output for a Ditto Code job"),
+      .description("show status, checkpoint, workspace, and output for a Ditto Code job"),
   ).action(async (jobId: string, options: CodeOutputOptions) => {
     const args: Record<string, unknown> = { job_id: jobId.trim() };
     if (options.space) args.space = options.space;
@@ -648,6 +684,7 @@ export function registerCodeCommands(
   addExamples(
     code,
     `  heyditto code run "Fix the failing unit test" --repo https://github.com/org/repo
+  heyditto code resume <job-id> "Continue from the saved checkpoint"
   heyditto code followup <job-id> "Add a printable checklist"
   heyditto code followup <job-id> "Publish to production" --publish
   heyditto code status <job-id>

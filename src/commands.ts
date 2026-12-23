@@ -1807,6 +1807,25 @@ export function printAgentThreads(out: { threads?: { id: string; title?: string;
   );
 }
 
+/** get_agent_thread result: answered exchanges, newest first. */
+export interface AgentThreadResult {
+  thread_id: string;
+  url?: string;
+  next_cursor?: string;
+  exchanges?: { timestamp?: string; pair_id: string; message?: string; answer?: string; note?: string }[];
+}
+
+export function printAgentThread(out: AgentThreadResult): void {
+  const exchanges = out.exchanges ?? [];
+  if (exchanges.length === 0) process.stdout.write("No answered exchanges.\n");
+  for (const e of exchanges) {
+    const when = e.timestamp ? ` (${e.timestamp})` : "";
+    process.stdout.write(`## ${e.pair_id}${when}\n\n${terminalSafe(e.message, Infinity)}\n\n${terminalSafe(e.answer || e.note, Infinity) || "No text answer."}\n\n`);
+  }
+  if (out.next_cursor) process.stdout.write(`Older exchanges: --cursor ${out.next_cursor}\n`);
+  if (out.url) process.stdout.write(`Thread: ${out.url}\n`);
+}
+
 /** send_message_to_agent / get_agent_message result. */
 export interface AgentMessageResult {
   message_id: string;

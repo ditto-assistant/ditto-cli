@@ -153,7 +153,7 @@ heyditto codex-app [--endpoint <slug> --model <id> --unset]
 heyditto profile ...                           # named endpoint profiles
 heyditto session new|list|use|current|end      # explicit MCP session bookkeeping
 heyditto sessions [--json --all] | rm <id>
-heyditto agents [--space <alias>] | threads | send <msg> | message <id> | archive|restore <id...>
+heyditto agents [--space <alias>] | threads | read [thread] | send <msg> | message <id> | archive|restore <id...>
 heyditto harnesses [--json] [--project <dir>]  # harnesses, sign-ins, inference routes and models on this machine
 heyditto host --project <dir> [--project …]    # let HeyDitto start coding sessions here (until Ctrl+C)
 ```
@@ -456,6 +456,7 @@ All 9 underlying tools (`subnet_discord_connect`, `subnet_discord_confirm`, `sub
 
 ```bash
 heyditto code run "<prompt>" [--repo <url> --harness pi|claude-code|codex --model <id> --space <alias>]
+heyditto code resume <job-id> ["<prompt>"]   # continue a failed or cancelled job from its checkpoint, after approval
 heyditto code followup <job-id> "<prompt>" [--repo <url> --publish --deploy --space <alias>]
 heyditto code list | status <job-id> | events <job-id> | artifacts <job-id> | files <job-id> | read-file <job-id> <path> | cancel <job-id>
 heyditto code settle <thread-id> | unsettle <thread-id> | prs <thread-id> [--refresh]
