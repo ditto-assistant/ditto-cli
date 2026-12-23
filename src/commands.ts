@@ -1914,8 +1914,11 @@ export function formatAgentMoveText(result: ChatAgentMoveResult, targetLabel: st
     if (m.pairs) parts.push(`${m.pairs} memory pair(s)`);
     if (m.artifacts) parts.push(`${m.artifacts} file(s)`);
     if (m.jobs) parts.push(`${m.jobs} job(s)`);
+    if (m.subjectsMoved) parts.push(`${m.subjectsMoved} memory subject(s)`);
+    if (m.subjectsCloned) parts.push(`${m.subjectsCloned} memory subject(s) cloned`);
     if (m.endpoints) parts.push(`${m.endpoints} endpoint(s)`);
     if (m.keys) parts.push(`${m.keys} key(s)`);
+    if (m.agents) parts.push(`${m.agents} agent(s)`);
     if (parts.length > 0) {
       lines.push(`  Moved: ${parts.join(", ")}`);
     }

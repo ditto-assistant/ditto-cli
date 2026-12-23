@@ -204,7 +204,7 @@ test("agents move resolves spaces and agents and calls POST /api/v5/chat-agents/
         const agentId = decodeURIComponent(req.url.split("?")[0].split("/")[4]);
         res.end(JSON.stringify({
           agent: { id: agentId, name: "subnet", kgId: parsed.targetKg ?? "", status: "active" },
-          moved: { threads: 3, pairs: 12, artifacts: 1, jobs: 2, endpoints: 0, keys: 1 },
+          moved: { threads: 3, pairs: 12, artifacts: 1, jobs: 2, subjectsMoved: 4, subjectsCloned: 1, endpoints: 0, keys: 1, agents: 1 },
         }));
         return;
       }
@@ -258,7 +258,7 @@ test("agents move resolves spaces and agents and calls POST /api/v5/chat-agents/
       body: { targetKg: "app_subnet_kg" },
     });
     assert.match(r.stdout, /Moved agent subnet \(1787925927699\) to omniaura\/ditto\/subnet \(app_subnet_kg\)\./);
-    assert.match(r.stdout, /3 thread\(s\), 12 memory pair\(s\), 1 file\(s\), 2 job\(s\), 1 key\(s\)/);
+    assert.match(r.stdout, /3 thread\(s\), 12 memory pair\(s\), 1 file\(s\), 2 job\(s\), 4 memory subject\(s\), 1 memory subject\(s\) cloned, 1 key\(s\), 1 agent\(s\)/);
 
     // 2. Company space -> personal main (includes ?kg=srcKg, targetKg="")
     r = await run(["agents", "move", "1787925927699", "--space", "omniaura/ditto/subnet", "--to", "main", "--output", "json"], base, dir);
