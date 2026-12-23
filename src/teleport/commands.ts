@@ -15,6 +15,8 @@ import { discoverRepos } from "../teleport/discover.js";
 import { offloadBlockers, planCapture } from "../teleport/workspace.js";
 import { formatCapturePlan } from "../dittoconfig/commands.js";
 import { formatBytes, type HarnessKind, type Manifest } from "../teleport/types.js";
+import { defaultArchiveSources, pushArchive, restoreArchive, type ArchiveSource } from "../teleport/archive.js";
+import { stat } from "node:fs/promises";
 
 function out(line: string): void {
   process.stdout.write(`${line}\n`);
@@ -34,9 +36,11 @@ function pad(s: string, n: number): string {
 }
 function harnessKindOf(h: string | undefined): HarnessKind {
   if (h === "claude") return "claude-code";
+  if (h === "ditto-code") return "pi";
   if (h === "codex") return "codex";
   if (h === "grok") return "grok";
-  if (h === "claude-code" || h === "codex" || h === "grok") return h;
+  if (h === "pi") return "pi";
+  if (h === "claude-code" || h === "codex" || h === "grok" || h === "pi") return h;
   return "none";
 }
 
@@ -108,7 +112,7 @@ export async function cmdTeleportPush(pathArg: string | undefined, options: Push
 }
 
 /** The JSON shape of a push: capsule identity plus the PushOutput fields. */
-export type PushSummary = { capsuleId: string; name: string } & Awaited<ReturnType<typeof pushCapsule>>;
+export type PushSummary = { capsuleId: string; name: string } & Omit<Awaited<ReturnType<typeof pushCapsule>>, "manifest">;
 
 /**
  * Discovers, pushes and caches the manifest. Prints the dry-run plan itself
@@ -129,7 +133,7 @@ async function runPush(pathArg: string | undefined, options: PushOptions): Promi
   if (options.mirror) await tapi.setMirrorPolicy(capsule.id, parsePolicy(options.mirror));
 
   if (!options.quiet) err(`Teleporting ${discovery.repos.length} repo(s) from ${root} → capsule ${capsule.name}…`);
-  const result = await pushCapsule({
+  const { manifest, ...result } = await pushCapsule({
     root,
     capsuleId: capsule.id,
     parentGeneration: capsule.headGeneration || null,
@@ -141,9 +145,9 @@ async function runPush(pathArg: string | undefined, options: PushOptions): Promi
     committedBy: detectCommitter(),
   });
 
-  // Cache the committed manifest for the next thin push.
-  const resolved = await tapi.resolveGeneration(capsule.id, result.generation);
-  await writeCachedManifest(configDir(), capsule.id, resolved.manifest);
+  // Cache the committed manifest directly for the next thin push — do not call
+  // /resolve here, which would presign every chunk and stamp last_pulled_at.
+  await writeCachedManifest(configDir(), capsule.id, manifest);
   return { capsuleId: capsule.id, name: capsule.name, ...result };
 }
 
@@ -175,21 +179,26 @@ interface PullOptions extends OutputOptions {
 export async function cmdTeleportPull(nameArg: string | undefined, pathArg: string | undefined, options: PullOptions): Promise<void> {
   const ref = options.capsule ?? nameArg;
   if (!ref) throw new Error("which capsule? pass a name/id argument or --capsule");
+  const generation = options.generation === undefined ? undefined : Number(options.generation);
+  if (generation !== undefined && (!Number.isInteger(generation) || generation < 1)) {
+    throw new Error("--generation must be a positive integer");
+  }
   const capsule = await tapi.getCapsule(ref);
   requireGenerations(capsule);
   const dest = path.resolve(options.into ?? pathArg ?? path.join(process.cwd(), capsule.name));
-  const generation = options.generation ? Number(options.generation) : undefined;
   err(`Pulling capsule ${capsule.name}${generation ? ` @${generation}` : ""} → ${dest}…`);
   const result = await pullCapsule(capsule.id, generation, dest, { restoreHarness: options.restoreHarness });
-  const resolved = await tapi.resolveGeneration(capsule.id, generation);
-  await writeCachedManifest(configDir(), capsule.id, resolved.manifest);
-  const harnessKind = resolved.manifest.harness.kind;
+  await writeCachedManifest(configDir(), capsule.id, result.manifest);
+  const harnessKind = result.manifest.harness.kind;
 
+  if (options.resume && result.harnessSessionId && harnessKind === "pi") {
+    throw new Error("resuming a Pi capsule locally via --resume is not supported yet; run without --resume or hand off with `heyditto teleport handoff`");
+  }
   if (json(options)) {
     // Runner contract: the entrypoint reads cwd + harness ids from this line.
-    out(JSON.stringify({ cwd: result.harnessCwd ?? result.root, harnessSessionId: result.harnessSessionId, harnessKind, root: result.root, repos: result.repos, generation: resolved.generation }));
+    out(JSON.stringify({ cwd: result.harnessCwd ?? result.root, harnessSessionId: result.harnessSessionId, harnessKind, root: result.root, repos: result.repos, generation: result.generation }));
   } else {
-    out(`Restored ${result.repos.length} repo(s) into ${result.root} (generation ${resolved.generation}).`);
+    out(`Restored ${result.repos.length} repo(s) into ${result.root} (generation ${result.generation}).`);
     if (result.harnessSessionId) out(`Harness session ${result.harnessSessionId} restored under ${result.harnessCwd}.`);
   }
   if (options.resume && result.harnessSessionId && harnessKind !== "none") {
@@ -264,12 +273,20 @@ export async function cmdTeleportRm(ref: string, options: OutputOptions & { yes?
 
 interface TeleportOptions extends PushOptions {
   cloud?: boolean;
+  cloudLocal?: boolean;
+  host?: string;
   endpoint?: string;
   prompt?: string;
 }
 
-/** The bare `heyditto teleport` command: push the current dir, optionally launch a cloud session. */
+/** The bare `heyditto teleport` command: push the current dir, optionally launch a cloud or Cloud Local session. */
 export async function cmdTeleport(pathArg: string | undefined, options: TeleportOptions): Promise<void> {
+  if (options.cloud && options.cloudLocal) {
+    throw new Error("--cloud and --cloud-local are mutually exclusive");
+  }
+  if (options.cloudLocal && !options.host?.trim()) {
+    throw new Error("--host <hostId> is required with --cloud-local");
+  }
   const root = path.resolve(pathArg ?? process.cwd());
   // Prefer a coding session whose worktree/cwd matches this root, so the harness travels too.
   const sessions = await listSessions();
@@ -280,22 +297,37 @@ export async function cmdTeleport(pathArg: string | undefined, options: Teleport
     harness: match?.harness ?? options.harness,
   });
   if (!push) return; // dry run
+  if (options.cloudLocal) {
+    if (!json(options)) printPushSummary(push);
+    const harnessKind = harnessKindOf(match?.harness ?? options.harness);
+    const endpoint = await resolveEndpoint(options.endpoint);
+    const handoff = await tapi.createTeleportHandoff({
+      sourceKind: "capsule",
+      sourceId: push.capsuleId,
+      targetKind: "cloud_local",
+      targetHostId: options.host?.trim() || undefined,
+      endpointId: endpoint?.id,
+      harness: harnessKind === "none" ? "pi" : harnessKind,
+      prompt: options.prompt?.trim() || undefined,
+    });
+    if (json(options)) return out(JSON.stringify({ push, handoff }, null, 2));
+    printHandoffSummary(handoff);
+    return;
+  }
   if (!options.cloud) {
     if (json(options)) return out(JSON.stringify(push, null, 2));
     return printPushSummary(push);
   }
   if (!json(options)) printPushSummary(push);
 
-  const name = options.name?.trim() || path.basename(root);
-  requireGenerations(await tapi.getCapsule(name));
   const harnessKind = harnessKindOf(match?.harness ?? options.harness);
   const endpoint = await resolveEndpoint(options.endpoint);
   if (endpoint) err(`Using inference endpoint ${endpoint.slug} (${endpoint.name}).`);
   let session: tapi.CloudSessionResponse;
   try {
-    session = await tapi.launchCloudSession(name, {
+    session = await tapi.launchCloudSession(push.capsuleId, {
       prompt: options.prompt?.trim() || "Resume the teleported session and continue where it left off.",
-      harness: harnessKind === "codex" ? "codex" : harnessKind === "grok" ? "grok" : "claude-code",
+      harness: harnessKind === "codex" ? "codex" : harnessKind === "grok" ? "grok" : harnessKind === "pi" ? "pi" : "claude-code",
       endpointId: endpoint?.id,
     });
   } catch (e) {
@@ -313,6 +345,130 @@ export async function cmdTeleport(pathArg: string | undefined, options: Teleport
   // Newer backends return the absolute thread URL for their linked app base;
   // older ones only return ids, so compose the production link as a fallback.
   out(`Open it: ${session.threadUrl || tapi.appThreadUrl(session.threadId)}`);
+}
+
+export interface HandoffOptions extends OutputOptions {
+  job?: string;
+  thread?: string;
+  capsule?: string;
+  session?: string;
+  target?: string;
+  host?: string;
+  endpoint?: string;
+  harness?: string;
+  prompt?: string;
+  reason?: string;
+  idempotencyKey?: string;
+}
+
+export function printHandoffSummary(h: tapi.TeleportHandoff): void {
+  out(`Handoff ${h.id}: ${h.state} (${h.sourceKind} -> ${h.targetKind})`);
+  if (h.capsuleId) out(`  Capsule:      ${h.capsuleId}${h.generation ? ` (gen ${h.generation})` : ""}`);
+  if (h.workspaceId) out(`  Workspace:    ${h.workspaceId}`);
+  if (h.projectFolder) out(`  Folder:       ${h.projectFolder}`);
+  if (h.harness) out(`  Harness:      ${h.harness}${h.harnessSessionId ? ` (${h.harnessSessionId})` : ""}`);
+  if (h.targetHostId) out(`  Target host:  ${h.targetHostId}`);
+  if (h.targetJobId) out(`  Target job:   ${h.targetJobId}`);
+  if (h.targetSessionId) out(`  Session:      ${h.targetSessionId}`);
+  if (h.threadUrl || h.threadId) out(`  Thread:       ${h.threadUrl || tapi.appThreadUrl(h.threadId!)}`);
+  if (h.errorMessage) out(`  Error:        ${h.errorMessage}`);
+}
+
+export async function cmdTeleportHandoff(options: HandoffOptions): Promise<void> {
+  const target = (options.target?.trim() || "cloud") as tapi.TeleportHandoffTargetKind;
+  if (target !== "host" && target !== "cloud" && target !== "cloud_local") {
+    throw new Error(`--target must be host, cloud, or cloud_local (got "${options.target}")`);
+  }
+  if ((target === "host" || target === "cloud_local") && !options.host?.trim()) {
+    throw new Error(`--host <hostId> is required for --target ${target}`);
+  }
+  const sources = [
+    options.job && "--job",
+    options.thread && "--thread",
+    options.capsule && "--capsule",
+    options.session && "--session",
+  ].filter((source): source is string => Boolean(source));
+  if (sources.length > 1) {
+    throw new Error(`pass only one source (got ${sources.join(" and ")})`);
+  }
+  if (sources.length === 0) {
+    throw new Error("pass one source: --job <id>, --thread <id>, --capsule <ref>, or --session <id>");
+  }
+  const endpoint = options.endpoint ? await resolveEndpoint(options.endpoint) : undefined;
+  const harness = options.harness ? harnessKindOf(options.harness) : undefined;
+  const harnessArg = harness && harness !== "none" ? harness : undefined;
+
+  let handoff: tapi.TeleportHandoff;
+  if (options.thread) {
+    handoff = await tapi.teleportRemoteSession(options.thread.trim(), {
+      targetKind: target,
+      targetHostId: options.host?.trim() || undefined,
+      endpointId: endpoint?.id,
+      harness: harnessArg,
+      prompt: options.prompt?.trim() || undefined,
+      reason: options.reason?.trim() || undefined,
+      idempotencyKey: options.idempotencyKey?.trim() || undefined,
+    });
+  } else {
+    let sourceKind: tapi.TeleportHandoffSourceKind;
+    let sourceId: string;
+    if (options.job) {
+      sourceKind = "cloud_job";
+      sourceId = options.job.trim();
+    } else if (options.capsule) {
+      sourceKind = "capsule";
+      sourceId = options.capsule.trim();
+    } else {
+      sourceKind = "host_session";
+      sourceId = options.session!.trim();
+    }
+    handoff = await tapi.createTeleportHandoff({
+      sourceKind,
+      sourceId,
+      targetKind: target,
+      targetHostId: options.host?.trim() || undefined,
+      endpointId: endpoint?.id,
+      harness: harnessArg,
+      prompt: options.prompt?.trim() || undefined,
+      reason: options.reason?.trim() || undefined,
+      idempotencyKey: options.idempotencyKey?.trim() || undefined,
+    });
+  }
+  if (json(options)) return out(JSON.stringify(handoff, null, 2));
+  printHandoffSummary(handoff);
+}
+
+export async function cmdTeleportHandoffs(options: OutputOptions & { limit?: string }): Promise<void> {
+  const limit = options.limit === undefined ? 20 : Number(options.limit);
+  if (!Number.isInteger(limit) || limit < 1) {
+    throw new Error(`--limit must be a positive integer (got "${options.limit}")`);
+  }
+  const handoffs = await tapi.listTeleportHandoffs(limit);
+  if (json(options)) return out(JSON.stringify({ handoffs }, null, 2));
+  if (handoffs.length === 0) return out("No teleport handoffs yet.");
+  const header = ["ID", "STATE", "ROUTE", "HARNESS", "WORKSPACE"];
+  const rows = handoffs.map((h) => [
+    h.id,
+    h.state,
+    `${h.sourceKind}->${h.targetKind}`,
+    h.harness || "-",
+    h.workspaceId || h.capsuleId || "-",
+  ]);
+  const w = header.map((h, i) => Math.max(h.length, ...rows.map((r) => r[i].length)));
+  out(header.map((h, i) => pad(h, w[i])).join("  "));
+  for (const r of rows) out(r.map((c, i) => pad(c, w[i])).join("  "));
+}
+
+export async function cmdTeleportHandoffStatus(id: string, options: OutputOptions): Promise<void> {
+  const handoff = await tapi.getTeleportHandoff(id.trim());
+  if (json(options)) return out(JSON.stringify(handoff, null, 2));
+  printHandoffSummary(handoff);
+}
+
+export async function cmdTeleportReconcile(id: string, options: OutputOptions): Promise<void> {
+  const handoff = await tapi.reconcileTeleportHandoff(id.trim());
+  if (json(options)) return out(JSON.stringify(handoff, null, 2));
+  printHandoffSummary(handoff);
 }
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -366,12 +522,12 @@ export async function cmdOffload(pathArg: string | undefined, options: { yes?: b
   }
 
   err("Pushing before offload…");
-  await cmdTeleportPush(root, { name: options.name });
-  const name = options.name?.trim() || path.basename(root);
-  const capsule = await tapi.getCapsule(name);
+  const pushed = await runPush(root, { name: options.name });
+  if (!pushed) return;
+  printPushSummary(pushed);
 
   err("Waiting for redundant mirrors to verify…");
-  const readiness = await waitForOffloadReady(capsule.id, {
+  const readiness = await waitForOffloadReady(pushed.capsuleId, {
     onPoll: (s) => err(`  mirrors: ${s.mirrors.map((m) => `${m.target}=${m.status}`).join(", ") || "(none)"}`),
   });
   if (!readiness.ready) {
@@ -388,11 +544,11 @@ export async function cmdOffload(pathArg: string | undefined, options: { yes?: b
     if (answer.toLowerCase() !== "y") return err("Aborted; capsule kept, local files untouched.");
   }
   const del = await deleteLocalRoot(root, dependencies);
-  await tapi.updateCapsule(capsule.id, { status: "offloaded" });
+  await tapi.updateCapsule(pushed.capsuleId, { status: "offloaded" });
   out(`Offloaded ${root}.${del.location ? ` Moved to ${del.location}.` : ""}`);
   if (del.deletedDependencies.length > 0) out(`Deleted ${del.deletedDependencies.length} node_modules director${del.deletedDependencies.length === 1 ? "y" : "ies"} from Trash.`);
   if (del.retainedDependencies.length > 0) err(`Could not delete ${del.retainedDependencies.join(", ")} from Trash; project files remain recoverable there.`);
-  out(`Recover it with: heyditto teleport pull ${capsule.name} ${root}`);
+  out(`Recover it with: heyditto teleport pull ${pushed.name} ${root}`);
   if (del.deletedDependencies.length > 0) out("Reinstall Node dependencies after pulling; they are not stored in the capsule.");
 }
 
@@ -487,6 +643,63 @@ function withOutput(c: Command): Command {
   return c.addOption(outputOption()).addOption(jsonAlias());
 }
 
+interface ArchiveOptions extends OutputOptions {
+  name?: string;
+  source?: string[];
+}
+
+/** Parses repeatable --source name=dir; defaults to agent history and infinite-disk recovery data. */
+async function archiveSources(options: ArchiveOptions): Promise<ArchiveSource[]> {
+  const names = new Set<string>();
+  const sources = options.source?.length
+    ? options.source.map((s) => {
+        const at = s.indexOf("=");
+        const dir = s.slice(at + 1);
+        if (at <= 0 || !dir) throw new Error(`--source must be name=dir, got "${s}"`);
+        const name = s.slice(0, at);
+        if (names.has(name)) throw new Error(`duplicate --source name "${name}"`);
+        names.add(name);
+        return { name, dir: path.resolve(dir) };
+      })
+    : defaultArchiveSources();
+  const present: ArchiveSource[] = [];
+  for (const src of sources) {
+    const info = await stat(src.dir).catch(() => undefined);
+    if (info?.isDirectory()) present.push(src);
+    else if (options.source?.length) throw new Error(`${src.dir} is not a directory`);
+  }
+  if (present.length === 0) throw new Error("nothing to archive: no source directory exists");
+  return present;
+}
+
+export async function cmdTeleportArchive(options: ArchiveOptions): Promise<void> {
+  const name = options.name ?? "agent-traces";
+  const sources = await archiveSources(options);
+  let capsule = (await tapi.listCapsules()).find((c) => c.name === name && c.status !== "deleted");
+  if (capsule && capsule.rootKind !== "archive") {
+    throw new Error(`capsule "${name}" is a ${capsule.rootKind} capsule; choose another --name for the archive`);
+  }
+  if (!capsule) capsule = await tapi.createCapsule({ name, rootKind: "archive" });
+  if (!json(options)) {
+    err(`Archiving ${sources.map((s) => s.name).join(", ")} into "${name}" (generation ${capsule.headGeneration + 1})…`);
+  }
+  const res = await pushArchive(capsule.id, name, sources, capsule.headGeneration);
+  if (json(options)) {
+    out(JSON.stringify({ capsule: capsule.id, ...res }));
+    return;
+  }
+  for (const a of res.archives) out(`  ${pad(a.name, 24)} ${pad(String(a.entries), 7)} files  ${formatBytes(a.bytes)}`);
+  out(`Generation ${res.generation}: ${formatBytes(res.logicalBytes)} archived, ${formatBytes(res.storedBytes)} stored compressed, ${formatBytes(res.uploadedBytes)} uploaded (${res.reused} chunks already stored).`);
+  out("Billed as storage on your plan; restore with `heyditto teleport archive-restore`.");
+}
+
+export async function cmdTeleportArchiveRestore(archiveName: string, dest: string, options: { name?: string; generation?: string }): Promise<void> {
+  const generation = options.generation === undefined ? undefined : Number(options.generation);
+  if (generation !== undefined && (!Number.isInteger(generation) || generation < 1)) throw new Error("--generation must be a positive integer");
+  const res = await restoreArchive(options.name ?? "agent-traces", archiveName, path.resolve(dest), generation);
+  out(`Restored ${res.entries} files (${formatBytes(res.bytes)}) into ${path.resolve(dest)}.`);
+}
+
 export function registerTeleportCommands(program: Command, addExamples: (c: Command, ex: string) => Command): void {
   const teleport = withOutput(
     program
@@ -495,8 +708,11 @@ export function registerTeleportCommands(program: Command, addExamples: (c: Comm
       .summary("teleport repos + session to Ditto Cloud")
       .showHelpAfterError()
       .option("--cloud", "after pushing, resume the session in a Ditto Code cloud job")
-      .option("-e, --endpoint <slug>", "inference endpoint for the cloud session (with --cloud)")
-      .option("--prompt <text>", "first instruction for the cloud session (with --cloud)")
+      .option("--cloud-local", "after pushing, hand off into Cloud Local execution (local machine driven by Ditto Cloud)")
+      .option("--host <hostId>", "target host id (with --cloud-local)")
+      .option("-e, --endpoint <slug>", "inference endpoint for the cloud session (with --cloud or --cloud-local)")
+      .option("--prompt <text>", "first instruction for the cloud session (with --cloud or --cloud-local)")
+      .addOption(new Option("--harness <kind>", "harness to resume with").choices(["claude", "claude-code", "codex", "grok", "pi", "ditto-code", "none"]))
       .option("--name <name>", "capsule name (default: the directory name)")
       .option("--mirror <policy>", "all | <target>[,<target>…]")
       .option("--include-ignored <glob>", "also capture a git-ignored path (repeatable)", collect, [])
@@ -513,9 +729,50 @@ export function registerTeleportCommands(program: Command, addExamples: (c: Comm
       .option("--mirror <policy>", "all | <target>[,…]")
       .option("--include-ignored <glob>", "also capture a git-ignored path (repeatable)", collect, [])
       .option("--session <id>", "harness session id to capture with the repos")
-      .addOption(new Option("--harness <kind>", "harness whose session to capture").choices(["claude", "codex", "grok", "none"]))
+      .addOption(new Option("--harness <kind>", "harness whose session to capture").choices(["claude", "claude-code", "codex", "grok", "pi", "ditto-code", "none"]))
       .option("--dry-run", "print what would be captured, upload nothing")
-      .action(cmdTeleportPush),
+      .action((pathArg: string | undefined, options: PushOptions, cmd: Command) => cmdTeleportPush(pathArg, { ...cmd.optsWithGlobals(), ...options })),
+  );
+
+  withOutput(
+    teleport
+      .command("handoff")
+      .alias("move")
+      .description("hand off a live job, thread, session, or capsule between cloud, local host, and Cloud Local while preserving workspace and context")
+      .option("--job <jobId>", "source Ditto Code cloud job UUID (for cloud-to-local or cloud-to-cloud_local)")
+      .option("--thread <threadId>", "source Remote Control or Ditto Code thread ID")
+      .option("--capsule <ref>", "source capsule ID or name")
+      .option("--session <sessionId>", "source local host session ID")
+      .addOption(new Option("--target <kind>", "destination runtime").choices(["host", "cloud", "cloud_local"]).default("cloud"))
+      .option("--host <hostId>", "target local host ID (required for --target host or cloud_local)")
+      .option("-e, --endpoint <slug>", "inference endpoint for cloud resume")
+      .addOption(new Option("--harness <kind>", "harness to resume with").choices(["claude", "claude-code", "codex", "pi", "ditto-code"]))
+      .option("--prompt <text>", "optional resume instruction")
+      .option("--reason <text>", "optional handoff reason")
+      .option("--idempotency-key <key>", "idempotency key for safe retries")
+      .action((options: HandoffOptions, cmd: Command) => cmdTeleportHandoff({ ...cmd.optsWithGlobals(), ...options })),
+  );
+
+  withOutput(
+    teleport
+      .command("handoffs")
+      .description("list recent teleport handoffs")
+      .option("--limit <n>", "max handoffs to return", "20")
+      .action((options: OutputOptions & { limit?: string }, cmd: Command) => cmdTeleportHandoffs({ ...cmd.optsWithGlobals(), ...options })),
+  );
+
+  withOutput(
+    teleport
+      .command("handoff-status <handoffId>")
+      .description("show state, workspace, and target job/session for a teleport handoff")
+      .action((id: string, options: OutputOptions, cmd: Command) => cmdTeleportHandoffStatus(id, { ...cmd.optsWithGlobals(), ...options })),
+  );
+
+  withOutput(
+    teleport
+      .command("reconcile <handoffId>")
+      .description("reconcile an in-flight or stalled teleport handoff")
+      .action((id: string, options: OutputOptions, cmd: Command) => cmdTeleportReconcile(id, { ...cmd.optsWithGlobals(), ...options })),
   );
 
   withOutput(
@@ -550,6 +807,20 @@ export function registerTeleportCommands(program: Command, addExamples: (c: Comm
         for (const line of formatCapturePlan(plan)) out(line);
       }),
   );
+  withOutput(
+    teleport
+      .command("archive")
+      .description("back up agent session history and recovery data as storage (no capsule slot)")
+      .option("--name <capsule>", "archive capsule name", "agent-traces")
+      .option("--source <name=dir...>", "archive these directories instead of the defaults (~/.claude/projects, ~/.codex/sessions, infinite-disk recovery data)")
+      .action(cmdTeleportArchive),
+  );
+  teleport
+    .command("archive-restore <archive> <dest>")
+    .description("restore one archive (e.g. claude-code) into a new directory; never overwrites")
+    .option("--name <capsule>", "archive capsule name", "agent-traces")
+    .option("--generation <n>", "generation to restore (default: latest)")
+    .action(cmdTeleportArchiveRestore);
   withOutput(teleport.command("rm <capsule>").description("delete a capsule and its generations").option("--yes", "skip the confirmation").action(cmdTeleportRm));
 
   addExamples(

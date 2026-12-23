@@ -9,6 +9,7 @@ import {
   agentSignupURL,
   apiBaseURL,
   authFilePath,
+  clientHeaders,
   mcpServerURL,
   newKeyURL,
   packageName,
@@ -17,7 +18,15 @@ import {
 } from "./config.js";
 import { clearStoredKey, readStoredAuth, saveLogin, writeStoredAuth } from "./store.js";
 import {
-  cmdAgents,
+  printAgents,
+  printAgentThreads,
+  printAgentMessage,
+  agentStatusChange,
+  printAgentStatusChanges,
+  cmdAgentMove,
+  type AgentStatusChange,
+  type AgentMessageResult,
+  type AgentMoveOptions,
   cmdSessions,
   cmdSessionsRm,
   registerEndpointCommands,
@@ -25,17 +34,41 @@ import {
   registerSessionCommands,
 } from "./commands.js";
 import { type ActiveSession, markSessionUsed, resolveActiveSession, sessionHeaders } from "./mcp-session.js";
-import { NO_KEY_MESSAGE } from "./api.js";
+import { NO_KEY_MESSAGE, formatCLIPermissionHelp, parseCLIPermissions } from "./api.js";
 import { openInBrowser } from "./browser.js";
+import { runConsent } from "./consent.js";
+import { registerTodos } from "./todo-commands.js";
 import { registerOrgCommands } from "./org-commands.js";
+import { registerGarden } from "./garden.js";
 import { registerReviewCommands } from "./review-commands.js";
+import { registerCodeCommands } from "./code-commands.js";
+import { registerComputerCommands } from "./computer-commands.js";
+import { registerVMCommands } from "./vm-commands.js";
 import { registerTeleportCommands } from "./teleport/commands.js";
 import { registerForkCommand } from "./remote/fork-command.js";
 import { registerCodexAppCommand } from "./agents/codexapp.js";
 import { registerAppCommands } from "./app-commands.js";
-import { registerConfigCommands } from "./dittoconfig/commands.js";
-import { deviceLogin } from "./device-login.js";
+import { type WithMcp, registerConfigCommands } from "./dittoconfig/commands.js";
+import { registerWorkflowCommands } from "./workflow-commands.js";
+import { deviceLogin, startHeadlessDeviceLogin } from "./device-login.js";
+import { registerKeyCommands } from "./provider-keys.js";
+import { registerFileCommands } from "./file-commands.js";
+import { registerPartnerCommands } from "./partner-commands.js";
+import { registerConversationCommands } from "./conversation-commands.js";
 import { registerSelfUpdateCommands } from "./self-update.js";
+import { registerRelayCommands } from "./relay/commands.js";
+import { registerMcpConfigCommand } from "./agents/mcp-config.js";
+import { registerT3Commands } from "./t3/setup.js";
+import { registerHostCommands } from "./host-commands.js";
+import { registerToolsCommands } from "./tools-commands.js";
+import { registerMsgCommands } from "./msg-commands.js";
+import { registerSubnetDiscordCommands } from "./subnet-discord-commands.js";
+import { registerGammaCommands, addChatOptions, checkChatOptions } from "./gamma/commands.js";
+import { registerAccountCommands, cmdApproveLoginCode, cmdHotkeyLogin, revokeAllSessions, type HotkeyLoginOptions } from "./gamma/account-commands.js";
+import { registerLocalSlackCommands } from "./local-slack/commands.js";
+import { apiKeyOnlyMessage, resolveCredential } from "./gamma/credential.js";
+import { addProfileOption, installProfileHook, registerProfileCommands, selectedProfile } from "./profiles.js";
+import { installNodeWarningFilter } from "./node-warnings.js";
 
 type OutputFormat = "json" | "text" | "markdown" | "raw";
 const OUTPUT_FORMATS: readonly OutputFormat[] = ["json", "text", "markdown", "raw"];
@@ -52,6 +85,7 @@ interface SaveOptions extends CommonOptions {
   sourceContext?: string;
   response?: string;
   vendorId?: string;
+  space?: string;
 }
 
 interface SearchOptions extends CommonOptions {
@@ -62,6 +96,7 @@ interface SearchOptions extends CommonOptions {
   until?: string;
   timezone?: string;
   filter?: string;
+  space?: string;
 }
 
 interface AggregateOptions extends CommonOptions {
@@ -71,11 +106,13 @@ interface AggregateOptions extends CommonOptions {
   until?: string;
   timezone?: string;
   filter?: string;
+  space?: string;
   kg?: string;
 }
 
 interface FetchOptions extends CommonOptions {
   memoryFormat?: string;
+  space?: string;
 }
 
 interface ListOptions extends CommonOptions {
@@ -83,6 +120,9 @@ interface ListOptions extends CommonOptions {
   limit?: string;
   offset?: string;
   source?: string;
+  archived?: boolean;
+  includeArchived?: boolean;
+  space?: string;
 }
 
 interface UpdateOptions extends CommonOptions {
@@ -93,6 +133,7 @@ interface UpdateOptions extends CommonOptions {
   editsJson?: string;
   editsFile?: string;
   baseRevision?: string;
+  space?: string;
 }
 
 interface PublishOptions extends CommonOptions {
@@ -107,23 +148,30 @@ interface UnpublishOptions extends CommonOptions {
 
 interface SubjectsOptions extends CommonOptions {
   topK?: string;
+  space?: string;
 }
 
 interface MemoriesOptions extends CommonOptions {
   query?: string;
+  space?: string;
 }
 
 interface NetworkOptions extends CommonOptions {
   limit?: string;
+  space?: string;
 }
 
 interface MyMemoriesOptions extends CommonOptions {
   limit?: string;
   offset?: string;
   source?: string;
+  archived?: boolean;
+  includeArchived?: boolean;
+  space?: string;
 }
 
 interface SubjectEdgesOptions extends CommonOptions {
+  space?: string;
   kg?: string;
   limit?: string;
   minWeight?: string;
@@ -138,7 +186,19 @@ interface GraphSharingOptions extends CommonOptions {
 
 interface DeleteOptions extends CommonOptions {
   confirm?: boolean;
+  space?: string;
   kg?: string;
+}
+
+interface ArchiveOptions extends CommonOptions {
+  space?: string;
+  kg?: string;
+}
+
+interface SpaceCreateOptions extends CommonOptions {
+  description?: string;
+  parent?: string;
+  app?: string;
 }
 
 interface InitOptions extends CommonOptions {
@@ -149,9 +209,46 @@ interface InitOptions extends CommonOptions {
   json?: boolean;
 }
 
-interface LoginOptions extends CommonOptions {
+interface LoginOptions extends CommonOptions, HotkeyLoginOptions {
   paste?: boolean;
   stdin?: boolean;
+  /** Approve key access too (device intent "keys"). */
+  keys?: boolean;
+  permission?: string[];
+  /** Start device login in the background and print the URL + code immediately. */
+  headless?: boolean;
+  /** Wait in the foreground for approval even without a TTY. */
+  wait?: boolean;
+  /** Commander --no-open sets open=false. */
+  open?: boolean;
+  json?: boolean;
+  /** A browser login code to approve with the current login. */
+  approve?: string;
+  yes?: boolean;
+  expires?: string;
+}
+
+function resolveSpaceOption(options: { space?: string; kg?: string }, command: string): string | undefined {
+  const space = options.space?.trim();
+  const kg = options.kg?.trim();
+  if (options.space !== undefined && !space) {
+    throw new Error(`${command}: --space must not be empty`);
+  }
+  if (options.kg !== undefined && !kg) {
+    throw new Error(`${command}: --kg must not be empty`);
+  }
+  if (space && kg && space !== kg) {
+    throw new Error(`${command}: use either --space or --kg, not both`);
+  }
+  return space || kg || undefined;
+}
+
+function spaceAliasOption(): Option {
+  return new Option("--space <alias>", "space alias from 'heyditto spaces available' (default: main)");
+}
+
+function legacyKgOption(): Option {
+  return new Option("--kg <alias>", "deprecated alias for --space").hideHelp();
 }
 
 function outputOption(): Option {
@@ -251,6 +348,10 @@ function formatToolResult(result: unknown, format: OutputFormat): string {
 async function getClient(): Promise<Client> {
   const { key, source } = await resolveApiKey();
   if (!key) {
+    if ((await readStoredAuth().catch(() => undefined))?.hotkey) {
+      process.stderr.write(`error: ${apiKeyOnlyMessage("This command")}\n`);
+      process.exit(1);
+    }
     process.stderr.write(`error: ${NO_KEY_MESSAGE}  Human-owned keys are also available at ${newKeyURL()}.\n`);
     process.exit(1);
   }
@@ -263,10 +364,12 @@ async function getClient(): Promise<Client> {
     process.stderr.write(`error: ${err instanceof Error ? err.message : String(err)}\n`);
     process.exit(1);
   }
+  // "@heyditto/cli" is the identity Ditto routes on: CLI saves file into the
+  // dedicated Ditto CLI container (DITTO-3930). See test/client-identity.
   const client = new Client({ name: packageName, version: packageVersion });
   const transport = new StreamableHTTPClientTransport(new URL(mcpServerURL()), {
     requestInit: {
-      headers: { Authorization: `Bearer ${key}`, ...sessionHeaders(session) },
+      headers: { Authorization: `Bearer ${key}`, ...clientHeaders(), ...sessionHeaders(session) },
     },
   });
   try {
@@ -298,6 +401,127 @@ async function callAndPrint(
   }
 }
 
+/**
+ * One memory tool call with whichever login is saved: the API host's MCP
+ * server for an API key, or the Router's btauth/1-signed MCP surface for a
+ * hotkey login. Output is formatted the same way for both.
+ */
+async function callUnified(name: string, args: Record<string, unknown>, format: OutputFormat): Promise<void> {
+  const credential = await resolveCredential();
+  if (credential.kind !== "hotkey") {
+    await callAndPrint(name, args, format);
+    return;
+  }
+  const { storedHotkeyClient } = await import("./gamma/credential.js");
+  const { callRouterTool } = await import("./gamma/client.js");
+  const client = await storedHotkeyClient(credential.stored);
+  const result = await callRouterTool(client, name, args);
+  // Same as callAndPrint's default: a tool error is printed, not thrown.
+  process.stdout.write(`${formatToolResult(result, format)}\n`);
+}
+
+/**
+ * Calls one MCP tool and returns its JSON result for the command to render
+ * itself (`--output text`), or prints it the way callAndPrint does for the
+ * machine formats. A tool error exits non-zero with the tool's own message.
+ */
+async function callToolRendered<T>(
+  name: string,
+  args: Record<string, unknown>,
+  format: OutputFormat,
+  render: (out: T) => number | void,
+): Promise<void> {
+  const client = await getClient();
+  // The server may hold a call open for wait_seconds (up to 300): the SDK's
+  // 60 s default request timeout would cut a long --wait short.
+  const wait = typeof args.wait_seconds === "number" ? args.wait_seconds : 45;
+  let result: Awaited<ReturnType<Client["callTool"]>>;
+  try {
+    result = await client.callTool({ name, arguments: args }, undefined, { timeout: (wait + 30) * 1000 });
+  } finally {
+    await client.close();
+  }
+  if (result.isError) {
+    process.stderr.write(`error: ${formatToolResult(result, "text")}\n`);
+    process.exit(1);
+  }
+  const text = extractTextBlock(result);
+  let parsed: T | undefined;
+  try {
+    const value: unknown = JSON.parse(text ?? "");
+    parsed = value !== null && typeof value === "object" ? (value as T) : undefined;
+  } catch {
+    parsed = undefined;
+  }
+  if (format !== "text" || parsed === undefined) {
+    process.stdout.write(`${formatToolResult(result, format)}\n`);
+  }
+  // A failed agent turn fails the command in every output format; so does a
+  // fan-out where only some targets started (start_coding_task "partial").
+  const overall = (parsed as { status?: unknown } | undefined)?.status;
+  if ((overall === "failed" || overall === "partial") && format !== "text") process.exit(1);
+  if (format !== "text" || parsed === undefined) return;
+  const code = render(parsed);
+  if (typeof code === "number" && code !== 0) process.exit(code);
+}
+
+/**
+ * Runs `fn` with one connected MCP client, handing it a call function that
+ * returns the first text block and the tool's error flag. Used where one
+ * command makes several calls (repo apply plans every workflow, then writes).
+ */
+const withMcp: WithMcp = async (fn) => {
+  const client = await getClient();
+  try {
+    return await fn(async (name, args) => {
+      const result = await client.callTool({ name, arguments: args }, undefined, { timeout: 120_000 });
+      return { isError: result.isError === true, text: extractTextBlock(result) ?? JSON.stringify(result) };
+    });
+  } finally {
+    await client.close();
+  }
+};
+
+interface ChatOptions extends CommonOptions {
+  model?: string;
+  session?: string;
+  newSession?: boolean;
+  stream?: boolean;
+  streamTimeout?: string;
+  idleTimeout?: string;
+  agent?: string;
+}
+
+interface AgentChatOptions extends CommonOptions {
+  space?: string;
+  agent?: string;
+  thread?: string;
+  wait?: string;
+  clientMessageId?: string;
+}
+
+/** --wait for the agent tools: whole seconds, 0 (return at once) to 300. */
+function parseAgentWait(value: string | undefined): number | undefined {
+  if (value === undefined) return undefined;
+  const n = /^\d+$/.test(value) ? Number(value) : Number.NaN;
+  if (!Number.isInteger(n) || n < 0 || n > 300) throw new Error("--wait must be a whole number of seconds from 0 to 300");
+  return n;
+}
+
+function agentChatArgs(options: AgentChatOptions): Record<string, unknown> {
+  const args: Record<string, unknown> = {};
+  if (options.space) args.space = options.space;
+  if (options.agent) args.agent = options.agent;
+  if (options.thread) args.thread = options.thread;
+  const wait = parseAgentWait(options.wait);
+  if (wait !== undefined) args.wait_seconds = wait;
+  return args;
+}
+
+function spaceOption(): Option {
+  return new Option("--space <alias>", "space whose agents to use, e.g. a company space (heyditto spaces available lists them); default: your own");
+}
+
 async function readKeyFromStdin(): Promise<string> {
   return new Promise((resolve, reject) => {
     let buf = "";
@@ -318,28 +542,97 @@ async function promptForKey(message: string): Promise<string> {
 }
 
 async function cmdLogin(keyArg: string | undefined, options: LoginOptions): Promise<void> {
-  parseOutputFormat(options.output); // validate but ignored: login is interactive
+  const format = options.json ? "json" : parseOutputFormat(options.output);
+
+  const hotkeyFlags = options.hotkey !== undefined || options.hotkeyFile !== undefined || options.hotkeyEnv === true;
+  const hotkeyOnly = options.bind !== undefined || options.coldkey !== undefined || options.coldkeyWallet !== undefined || options.coldkeySignature !== undefined || options.bindChallenge !== undefined || options.coldkeyCrypto !== undefined || options.acceptTerms || options.walletPath !== undefined || options.services !== undefined || options.receiver !== undefined || options.crypto !== undefined || options.allowUntrustedOrigin === true;
+  const noOpen = options.open === false;
+  const deviceFlowFlags = Boolean(options.headless || options.wait || noOpen);
+
+  if (options.headless && options.wait) {
+    throw new Error("login: use either --headless or --wait, not both");
+  }
+  if (options.permission?.length && (options.approve !== undefined || hotkeyFlags)) {
+    throw new Error("--permission goes with a browser sign-in ('heyditto login --permission files:trash'); drop --approve and the hotkey options");
+  }
+  if (options.approve !== undefined) {
+    if (keyArg || hotkeyFlags || hotkeyOnly || options.paste || options.stdin || options.keys || deviceFlowFlags) {
+      throw new Error("--approve approves a browser code with the login you already have; drop the other login options");
+    }
+    await cmdApproveLoginCode(options.approve, { yes: options.yes, expires: options.expires, output: options.json ? "json" : options.output });
+    return;
+  }
+  if (options.yes || options.expires !== undefined) throw new Error("--yes and --expires go with --approve");
+  if (hotkeyFlags) {
+    if (keyArg || options.paste || options.stdin || options.keys || deviceFlowFlags) {
+      throw new Error("a hotkey login takes no API key; drop the key, --paste, --stdin and --keys");
+    }
+    await cmdHotkeyLogin(options);
+    return;
+  }
+  if (hotkeyOnly) throw new Error("--bind, --coldkey, --coldkey-wallet, --coldkey-signature, --bind-challenge, --coldkey-crypto, --accept-terms, --wallet-path, --services, --receiver, --crypto and --allow-untrusted-origin go with --hotkey, --hotkey-file or --hotkey-env");
 
   let key = keyArg?.trim();
   let viaDevice = false;
   let defaultEndpoint: string | undefined;
   let pickedEndpoint: string | undefined;
 
+  if (options.permission?.length && (key || options.stdin || options.paste)) {
+    throw new Error("--permission signs in through the browser, where you approve it; drop the key, --stdin and --paste");
+  }
+  if (options.keys && (key || options.stdin || options.paste)) {
+    throw new Error("--keys signs in through the browser; drop the key, --stdin and --paste");
+  }
+  if (deviceFlowFlags && (key || options.stdin || options.paste)) {
+    throw new Error("--headless, --wait and --no-open go with browser device login; drop the key, --stdin and --paste");
+  }
+
   if (!key && options.stdin) {
     key = (await readKeyFromStdin()).trim();
-  } else if (!key && !options.paste && process.stdin.isTTY) {
-    // Browser device flow: no key to copy around. The page signs the user in
-    // (or creates the account) and hands the key back to this process.
+  } else if (!key && !options.paste) {
+    const intent = options.keys ? "keys" : "login";
+    const permissions = parseCLIPermissions(options.permission);
+    const headless = Boolean(options.headless) || (!process.stdin.isTTY && !options.wait);
+
+    if (headless) {
+      // Non-TTY / headless device flow: request a device code, spawn a
+      // detached self-terminating background worker to poll & save on
+      // approval, and print the tappable URL + user code immediately.
+      const pending = await startHeadlessDeviceLogin({ intent, permissions });
+      if (format === "json") {
+        process.stdout.write(`${JSON.stringify(pending, null, 2)}\n`);
+        return;
+      }
+      const mins = Math.max(1, Math.round(pending.expiresIn / 60));
+      process.stdout.write(
+        `\nSign in to Ditto${options.keys ? " (with access to your provider keys)" : ""} on your phone or browser:\n\n` +
+          `  ${pending.url}\n\n` +
+          `  Code: ${pending.userCode}\n\n` +
+          `Waiting in the background (up to ${mins} min) — your login will save automatically once approved.\n` +
+          `Run 'heyditto status' to verify once you approve.\n`,
+      );
+      if (process.env.DITTO_API_KEY) {
+        process.stderr.write(
+          `note: DITTO_API_KEY is set in your environment and will override the saved key for this session.\n`,
+        );
+      }
+      return;
+    }
+
+    // Foreground browser device flow: no key to copy around. The page signs
+    // the user in (or creates the account) and hands the key back to this process.
+    const shouldOpenBrowser = Boolean(process.stdin.isTTY) && !noOpen;
     const result = await deviceLogin({
-      intent: "login",
+      intent,
+      permissions,
       onCode: (userCode, url) => {
         process.stderr.write(
-          `\nSign in to Ditto in your browser:\n\n` +
+          `\nSign in to Ditto in your browser${options.keys ? " (with access to your provider keys)" : ""}:\n\n` +
             `  ${url}\n\n` +
             `  Code: ${userCode}\n\n` +
-            `Opening your browser…\n`,
+            (shouldOpenBrowser ? `Opening your browser…\n` : ""),
         );
-        openInBrowser(url);
+        if (shouldOpenBrowser) openInBrowser(url);
         process.stderr.write("Waiting for approval in the browser (Ctrl+C to cancel)…\n");
       },
     });
@@ -349,8 +642,10 @@ async function cmdLogin(keyArg: string | undefined, options: LoginOptions): Prom
     if (result.setDefault && result.endpoint) defaultEndpoint = result.endpoint.slug;
   } else if (!key) {
     if (options.paste) {
-      process.stderr.write(`Opening ${newKeyURL()} in your browser...\n`);
-      openInBrowser(newKeyURL());
+      if (process.stdin.isTTY && !noOpen) {
+        process.stderr.write(`Opening ${newKeyURL()} in your browser...\n`);
+        openInBrowser(newKeyURL());
+      }
     }
     if (!process.stdin.isTTY) {
       throw new Error(
@@ -366,13 +661,31 @@ async function cmdLogin(keyArg: string | undefined, options: LoginOptions): Prom
   }
 
   const stored = await saveLogin(key, defaultEndpoint ? { defaultEndpoint } : {});
+  const active = await selectedProfile();
+  const inProfile = active.implicit ? "" : ` (profile ${active.name})`;
+  if (format === "json") {
+    process.stdout.write(
+      `${JSON.stringify(
+        {
+          loggedIn: true,
+          viaDevice,
+          configPath: authFilePath(),
+          ...(defaultEndpoint ? { defaultEndpoint } : stored.defaultEndpoint ? { defaultEndpoint: stored.defaultEndpoint } : {}),
+          ...(pickedEndpoint ? { pickedEndpoint } : {}),
+        },
+        null,
+        2,
+      )}\n`,
+    );
+    return;
+  }
   process.stdout.write(`${viaDevice ? "Logged in. " : ""}Saved key to ${authFilePath()}\n`);
   if (defaultEndpoint) {
-    process.stdout.write(`Default endpoint: ${defaultEndpoint}\n`);
+    process.stdout.write(`Default endpoint: ${defaultEndpoint}${inProfile}\n`);
   } else if (pickedEndpoint) {
     process.stdout.write(`Endpoint picked in the browser: ${pickedEndpoint} (make it the default with 'heyditto endpoints use ${pickedEndpoint}')\n`);
   } else if (stored.defaultEndpoint) {
-    process.stdout.write(`Default endpoint: ${stored.defaultEndpoint} (kept)\n`);
+    process.stdout.write(`Default endpoint: ${stored.defaultEndpoint}${inProfile} (kept)\n`);
   }
   if (process.env.DITTO_API_KEY) {
     process.stderr.write(
@@ -438,8 +751,8 @@ async function cmdInit(graphs: string[], options: InitOptions): Promise<void> {
     }
     return;
   }
-  if (stored?.apiKey) {
-    throw new Error(`a Ditto API key is already saved at ${authFilePath()}; run 'heyditto logout' before creating an agent account`);
+  if (stored?.apiKey || stored?.hotkey) {
+    throw new Error(`a ${stored.hotkey ? "hotkey login" : "Ditto API key"} is already saved at ${authFilePath()}; run 'heyditto logout' before creating an agent account`);
   }
 
   const agentCaller = options.name?.trim() || options.agentCaller?.trim() || defaultAgentCaller();
@@ -448,6 +761,7 @@ async function cmdInit(graphs: string[], options: InitOptions): Promise<void> {
     headers: {
       "Content-Type": "application/json",
       "User-Agent": `${packageName}/${packageVersion}`,
+      ...clientHeaders(),
     },
     body: JSON.stringify({
       agentCaller,
@@ -529,13 +843,29 @@ async function cmdInit(graphs: string[], options: InitOptions): Promise<void> {
   process.stdout.write(`Claim later: ${signup.claimURL}\n`);
 }
 
-async function cmdLogout(options: CommonOptions): Promise<void> {
+async function cmdLogout(options: CommonOptions & { allSessions?: boolean }): Promise<void> {
   parseOutputFormat(options.output);
+  // Revoke first: if it fails the local login stays, so the user can retry.
+  // A 401 means the saved credential itself is no longer accepted, which a
+  // retry cannot fix, so the local login is removed anyway.
+  if (options.allSessions) {
+    try {
+      await revokeAllSessions();
+    } catch (error) {
+      // Only a refusal of the credential itself: a btauth/1 refusal such as
+      // stale_request or wrong_receiver is fixable and keeps the login.
+      const e = error as { status?: unknown; code?: unknown };
+      // Only a hotkey login reaches the server here (an API-key login revokes
+      // nothing), so the refusal must name itself; an uncoded 401 keeps it.
+      if (e.status !== 401 || (e.code !== "unauthorized" && e.code !== "hotkey_linked")) throw error;
+      process.stderr.write(`warning: browser sessions were not revoked: the saved login is no longer accepted (${error instanceof Error ? error.message : String(error)}). Revoke them from the app or another login.\n`);
+    }
+  }
   const removed = await clearStoredKey();
   if (removed) {
     process.stdout.write(`Removed ${authFilePath()}\n`);
   } else {
-    process.stdout.write(`No saved key found at ${authFilePath()}\n`);
+    process.stdout.write(`No saved login found at ${authFilePath()}\n`);
   }
   if (process.env.DITTO_API_KEY) {
     process.stderr.write(`note: DITTO_API_KEY is still set in your environment and will continue to be used.\n`);
@@ -544,6 +874,7 @@ async function cmdLogout(options: CommonOptions): Promise<void> {
 
 async function cmdSave(content: string[], options: SaveOptions): Promise<void> {
   const format = parseOutputFormat(options.output);
+  if ((await resolveCredential()).kind === "hotkey") throw new Error(apiKeyOnlyMessage("`heyditto save`"));
   const args: Record<string, unknown> = {
     content: content.join(" "),
     source: options.source ?? "cli",
@@ -551,6 +882,8 @@ async function cmdSave(content: string[], options: SaveOptions): Promise<void> {
   };
   if (options.response) args.response = options.response;
   if (options.vendorId) args.vendorId = options.vendorId;
+  const space = resolveSpaceOption(options, "save");
+  if (space) args.space = space;
   await callAndPrint("save_memory", args, format);
 }
 
@@ -565,7 +898,9 @@ async function cmdSearch(queries: string[], options: SearchOptions): Promise<voi
   if (options.until) args.until = options.until;
   if (options.timezone) args.timezone = options.timezone;
   if (options.filter) args.filter = parseJSONOption(options.filter, "--filter");
-  await callAndPrint("search_memories", args, format);
+  const space = resolveSpaceOption(options, "search");
+  if (space) args.space = space;
+  await callUnified("search_memories", args, format);
 }
 
 async function cmdAggregate(groupBy: string, options: AggregateOptions): Promise<void> {
@@ -578,14 +913,18 @@ async function cmdAggregate(groupBy: string, options: AggregateOptions): Promise
   if (options.until) args.until = options.until;
   if (options.timezone) args.timezone = options.timezone;
   if (options.filter) args.filter = parseJSONOption(options.filter, "--filter");
-  if (options.kg) args.kg = options.kg;
+  const space = resolveSpaceOption(options, "aggregate");
+  if (space) args.space = space;
   await callAndPrint("aggregate_memories", args, format);
 }
 
 async function cmdFetch(ids: string[], options: FetchOptions): Promise<void> {
   const format = parseOutputFormat(options.output);
   const memoryFormat = parseMemoryFormat(options.memoryFormat);
-  await callAndPrint("fetch_memories", { ids, format: memoryFormat }, format);
+  const args: Record<string, unknown> = { ids, format: memoryFormat };
+  const space = resolveSpaceOption(options, "fetch");
+  if (space) args.space = space;
+  await callUnified("fetch_memories", args, format);
 }
 
 async function cmdList(options: ListOptions): Promise<void> {
@@ -597,7 +936,28 @@ async function cmdList(options: ListOptions): Promise<void> {
   const offset = parseIntegerOption(options.offset, "--offset");
   if (offset !== undefined) args.offset = offset;
   if (options.source) args.source = options.source;
+  const archived = archiveListFilter(options, "list");
+  if (archived) args.archived = archived;
+  const space = resolveSpaceOption(options, "list");
+  if (space) args.space = space;
   await callAndPrint("list_memories", args, format);
+}
+
+// archiveListFilter maps --archived / --include-archived to list_memories'
+// archived filter (DITTO-4035). Archived memories are hidden by default.
+function archiveListFilter(
+  options: { archived?: boolean; includeArchived?: boolean; username?: string },
+  command: string,
+): "only" | "include" | undefined {
+  if (options.archived && options.includeArchived) {
+    throw new Error(`${command}: use only one of --archived or --include-archived`);
+  }
+  if ((options.archived || options.includeArchived) && options.username) {
+    throw new Error(`${command}: --archived and --include-archived apply to your saved memories, not --username`);
+  }
+  if (options.archived) return "only";
+  if (options.includeArchived) return "include";
+  return undefined;
 }
 
 async function cmdUpdate(id: string, options: UpdateOptions): Promise<void> {
@@ -617,6 +977,8 @@ async function cmdUpdate(id: string, options: UpdateOptions): Promise<void> {
   if (options.contentFile) args.content = await readTextFile(options.contentFile, "--content-file");
   if (options.title !== undefined) args.title = options.title;
   if (options.sourceContext !== undefined) args.sourceContext = options.sourceContext;
+  const space = resolveSpaceOption(options, "update");
+  if (space) args.space = space;
 
   if (options.editsJson || options.editsFile) {
     const raw = options.editsJson ?? (await readTextFile(options.editsFile!, "--edits-file"));
@@ -664,6 +1026,8 @@ async function cmdSubjects(query: string[], options: SubjectsOptions): Promise<v
   const args: Record<string, unknown> = { query: query.join(" ") };
   const topK = parseIntegerOption(options.topK, "--top-k");
   if (topK !== undefined) args.topK = topK;
+  const space = resolveSpaceOption(options, "subjects");
+  if (space) args.space = space;
   await callAndPrint("search_subjects", args, format);
 }
 
@@ -671,6 +1035,8 @@ async function cmdMemories(subjectIds: string[], options: MemoriesOptions): Prom
   const format = parseOutputFormat(options.output);
   const args: Record<string, unknown> = { subjectIds };
   if (options.query) args.query = options.query;
+  const space = resolveSpaceOption(options, "memories");
+  if (space) args.space = space;
   await callAndPrint("search_memories_in_subjects", args, format);
 }
 
@@ -679,6 +1045,8 @@ async function cmdNetwork(pairId: string, options: NetworkOptions): Promise<void
   const args: Record<string, unknown> = { pairId };
   const limit = parseIntegerOption(options.limit, "--limit");
   if (limit !== undefined) args.limit = limit;
+  const space = resolveSpaceOption(options, "network");
+  if (space) args.space = space;
   await callAndPrint("get_memory_network", args, format);
 }
 
@@ -687,7 +1055,7 @@ async function cmdFriends(options: CommonOptions): Promise<void> {
 }
 
 async function cmdKnowledgeGraphs(options: CommonOptions): Promise<void> {
-  await callAndPrint("list_knowledge_graphs", {}, parseOutputFormat(options.output));
+  await callAndPrint("list_spaces", {}, parseOutputFormat(options.output));
 }
 
 async function cmdMyMemories(options: MyMemoriesOptions): Promise<void> {
@@ -697,12 +1065,17 @@ async function cmdMyMemories(options: MyMemoriesOptions): Promise<void> {
   const offset = parseIntegerOption(options.offset, "--offset");
   if (offset !== undefined) args.offset = offset;
   if (options.source) args.source = options.source;
-  await callAndPrint("list_my_memories", args, parseOutputFormat(options.output));
+  const archived = archiveListFilter(options, "my-memories");
+  if (archived) args.archived = archived;
+  const space = resolveSpaceOption(options, "my-memories");
+  if (space) args.space = space;
+  await callAndPrint("list_memories", args, parseOutputFormat(options.output));
 }
 
 async function cmdSubjectEdges(subjectId: string, options: SubjectEdgesOptions): Promise<void> {
   const args: Record<string, unknown> = { subjectId };
-  if (options.kg) args.kg = options.kg;
+  const space = resolveSpaceOption(options, "subject-edges");
+  if (space) args.space = space;
   const limit = parseIntegerOption(options.limit, "--limit");
   if (limit !== undefined) args.limit = limit;
   const minWeight = parseNumberOption(options.minWeight, "--min-weight");
@@ -719,7 +1092,7 @@ async function cmdGraphSharing(options: GraphSharingOptions): Promise<void> {
   };
   if (options.title !== undefined) args.title = options.title;
   if (options.description !== undefined) args.description = options.description;
-  await callAndPrint("set_knowledge_graph_sharing", args, parseOutputFormat(options.output));
+  await callAndPrint("set_space_sharing", args, parseOutputFormat(options.output));
 }
 
 async function cmdDelete(memoryId: string, options: DeleteOptions): Promise<void> {
@@ -727,17 +1100,30 @@ async function cmdDelete(memoryId: string, options: DeleteOptions): Promise<void
     throw new Error("delete: pass --confirm to permanently delete this memory");
   }
   const args: Record<string, unknown> = { memoryId, confirm: true };
-  if (options.kg) args.kg = options.kg;
+  const space = resolveSpaceOption(options, "delete");
+  if (space) args.space = space;
   await callAndPrint("delete_memory", args, parseOutputFormat(options.output));
+}
+
+// cmdSetArchived archives (hides from recall and search, reversibly) or
+// restores memories through set_memory_archived (DITTO-4035).
+async function cmdSetArchived(archived: boolean, memoryIds: string[], options: ArchiveOptions): Promise<void> {
+  const args: Record<string, unknown> = { memoryIds, archived };
+  const space = resolveSpaceOption(options, "archive");
+  if (space) args.space = space;
+  await callAndPrint("set_memory_archived", args, parseOutputFormat(options.output), true);
 }
 
 interface StatusReport {
   session?: { id: string; name?: string; source: "env" | "config" };
   defaultEndpoint?: string;
+  profile?: { name: string; source: "flag" | "env" | "active"; endpoint?: string; count: number };
   package: string;
   version: string;
   endpoint: string;
   apiKey: { present: boolean; source: ApiKeySource };
+  hotkey?: { address: string; source: string };
+  hotkeyError?: string;
   agent?: {
     enabled: boolean;
     accountID?: string;
@@ -765,7 +1151,22 @@ async function cmdStatus(options: CommonOptions): Promise<void> {
     apiKey: { present: !!key, source },
   };
   if (session) report.session = { id: session.id, name: session.name, source: session.source };
-  if (stored?.defaultEndpoint) report.defaultEndpoint = stored.defaultEndpoint;
+  // A saved hotkey login is a login too: search, fetch and chat sign with it.
+  // Reported only if the saved reference still loads to that address.
+  if (!key && stored?.hotkey?.address) {
+    try {
+      const { loadStoredHotkey } = await import("./gamma/credential.js");
+      await loadStoredHotkey(stored.hotkey, false);
+      report.hotkey = { address: stored.hotkey.address, source: stored.hotkey.source };
+    } catch (err) {
+      report.hotkeyError = err instanceof Error ? err.message : String(err);
+    }
+  }
+  const profile = await selectedProfile();
+  if (profile.profile.endpoint) report.defaultEndpoint = profile.profile.endpoint;
+  if (!profile.implicit || profile.source !== "active") {
+    report.profile = { name: profile.name, source: profile.source, endpoint: profile.profile.endpoint, count: Object.keys(stored?.profiles ?? {}).length };
+  }
   if (source === "config" && stored?.agentMode) {
     report.agent = {
       enabled: true,
@@ -797,7 +1198,7 @@ async function cmdStatus(options: CommonOptions): Promise<void> {
       report.connect = { ok: false, error: err instanceof Error ? err.message : String(err) };
       process.exitCode = 1;
     }
-  } else {
+  } else if (!report.hotkey) {
     process.exitCode = 1;
   }
 
@@ -811,7 +1212,11 @@ async function cmdStatus(options: CommonOptions): Promise<void> {
     `endpoint:  ${report.endpoint}`,
     `api key:   ${report.apiKey.present ? "set" : "MISSING"}  (source: ${report.apiKey.source})`,
   ];
-  if (!report.apiKey.present) {
+  if (report.hotkeyError) {
+    lines.push(`hotkey:    saved login no longer loads (${report.hotkeyError}); run 'heyditto login --hotkey' again`);
+  } else if (report.hotkey) {
+    lines.push(`hotkey:    ${report.hotkey.address}  (source: ${report.hotkey.source}; search, fetch, chat and terms sign with it; API-key commands need 'heyditto login')`);
+  } else if (!report.apiKey.present) {
     lines.push(``, `Run 'heyditto login' to sign in through your browser, 'heyditto init --json' for no-human agent setup, or get a key at ${newKeyURL()} and run 'heyditto login <key>'.`);
   } else if (report.tools) {
     lines.push(`tools:     ${report.tools.join(", ")}`);
@@ -820,6 +1225,7 @@ async function cmdStatus(options: CommonOptions): Promise<void> {
   } else if (report.connect && !report.connect.ok) {
     lines.push(`connect:   FAILED - ${report.connect.error}`);
   }
+  if (report.profile) lines.push(`profile:   ${report.profile.name}${report.profile.source === "env" ? "  (DITTO_PROFILE)" : report.profile.source === "flag" ? "  (--profile)" : ""}`);
   if (report.defaultEndpoint) lines.push(`endpoint:  ${report.defaultEndpoint}  (default for heyditto claude / codex)`);
   if (report.agent?.claimURL) {
     lines.push(`agent:     unclaimed (${report.agent.caller || "agent"})`, `claim:     ${report.agent.claimURL}`);
@@ -831,13 +1237,37 @@ async function cmdStatus(options: CommonOptions): Promise<void> {
   process.stdout.write(`${lines.join("\n")}\n`);
 }
 
+async function cmdConsent(options: CommonOptions & { wait?: boolean; open?: boolean }): Promise<void> {
+  const format = parseOutputFormat(options.output);
+  const stored = await readStoredAuth();
+  const client = await getClient();
+  try {
+    const outcome = await runConsent(client, {
+      wait: options.wait !== false,
+      open: options.open !== false && process.stdout.isTTY === true,
+      json: format === "json",
+      claimURL: stored?.agentMode ? stored.claimURL : undefined,
+    }, {
+      out: (text) => process.stdout.write(text),
+      err: (text) => process.stderr.write(text),
+      openURL: openInBrowser,
+      sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+      now: () => Date.now(),
+    });
+    // A person still has to act: claim the agent first.
+    if (outcome === "needs_claim") process.exitCode = 2;
+  } finally {
+    await client.close().catch(() => undefined);
+  }
+}
+
 function cmdConfig(options: CommonOptions): void {
   parseOutputFormat(options.output); // accepted; output is always JSON
   const config = {
     mcpServers: {
       ditto: {
         url: mcpServerURL(),
-        headers: { Authorization: "Bearer ${DITTO_API_KEY}" },
+        headers: { Authorization: "Bearer ${DITTO_API_KEY}", ...clientHeaders() },
       },
     },
     notes: { apiBase: apiBaseURL(), newKey: newKeyURL() },
@@ -845,18 +1275,31 @@ function cmdConfig(options: CommonOptions): void {
   process.stdout.write(`${JSON.stringify(config, null, 2)}\n`);
 }
 
-// These commands mirror the MCP subscription tools. Subscriptions only ever
-// cover other users' public workspaces by @username; this cannot touch the account's
-// own workspace or app workspace, since those are not subscriptions.
-async function cmdGraphsCreate(
+// These commands mirror the MCP space & subscription tools. Subscriptions only ever
+// cover other users' public spaces by @username; they do not modify your own
+// space or an app space.
+async function cmdSpacesCreate(
   nameParts: string[],
-  options: CommonOptions & { app?: string },
+  options: SpaceCreateOptions,
 ): Promise<void> {
-  const args: Record<string, unknown> = { name: nameParts.join(" ") };
+  const parent = options.parent?.trim();
   const app = options.app?.trim();
+  if (options.parent !== undefined && !parent) {
+    throw new Error("spaces create: --parent must not be empty");
+  }
+  if (options.app !== undefined && !app) {
+    throw new Error("spaces create: --app must not be empty");
+  }
+  if (parent && app) {
+    throw new Error("spaces create: pass either --parent or --app, not both");
+  }
+  const args: Record<string, unknown> = { name: nameParts.join(" ") };
+  const description = options.description?.trim();
+  if (description) args.description = description;
+  if (parent) args.parent = parent;
   if (app) args.app = app;
   await callAndPrint(
-    "create_dedicated_graph",
+    "create_space",
     args,
     parseOutputFormat(options.output),
   );
@@ -864,7 +1307,7 @@ async function cmdGraphsCreate(
 
 async function cmdGraphsList(options: CommonOptions): Promise<void> {
   await callAndPrint(
-    "list_knowledge_graph_subscriptions",
+    "list_space_subscriptions",
     {},
     parseOutputFormat(options.output),
   );
@@ -872,7 +1315,7 @@ async function cmdGraphsList(options: CommonOptions): Promise<void> {
 
 async function cmdGraphsSubscribers(options: CommonOptions): Promise<void> {
   await callAndPrint(
-    "list_knowledge_graph_subscribers",
+    "list_space_subscribers",
     {},
     parseOutputFormat(options.output),
   );
@@ -880,7 +1323,7 @@ async function cmdGraphsSubscribers(options: CommonOptions): Promise<void> {
 
 async function cmdGraphsAdd(username: string, options: CommonOptions): Promise<void> {
   await callAndPrint(
-    "subscribe_knowledge_graph",
+    "subscribe_to_space",
     { username },
     parseOutputFormat(options.output),
   );
@@ -888,7 +1331,7 @@ async function cmdGraphsAdd(username: string, options: CommonOptions): Promise<v
 
 async function cmdGraphsRemove(username: string, options: CommonOptions): Promise<void> {
   await callAndPrint(
-    "unsubscribe_knowledge_graph",
+    "unsubscribe_from_space",
     { username },
     parseOutputFormat(options.output),
   );
@@ -951,17 +1394,18 @@ Coding agents:
         "--vendor-id <id>",
         "caller-stable id for deduplication (e.g. session::turn-id)",
       )
+      .addOption(spaceAliasOption())
       .addOption(outputOption())
       .action(cmdSave),
     `  heyditto save "Project X uses Bun + SolidJS"
-  heyditto save "$(cat note.md)" --source document --source-context note.md`,
+  heyditto save "$(cat note.md)" --source document --source-context note.md --space work`,
   );
 
   addExamples(
     program
       .command("search")
-      .description("search private memories, optionally public workspaces")
-      .summary("search private memories, optionally public workspaces")
+      .description("search private memories, optionally public spaces")
+      .summary("search private memories, optionally public spaces")
       .argument("<query...>", "one or more search queries")
       .option("--include-public", "include public DittoHub memories")
       .option("--filter-username <username>", "scope public results to a username")
@@ -970,6 +1414,7 @@ Coding agents:
       .option("--until <expression>", 'time upper bound, e.g. "2026-04"')
       .option("--timezone <iana>", 'IANA timezone, e.g. "America/New_York"')
       .option("--filter <json>", "structured filter object as JSON")
+      .addOption(spaceAliasOption())
       .addOption(outputOption())
       .action(cmdSearch),
     `  heyditto search "typescript preferences"
@@ -992,7 +1437,8 @@ Coding agents:
       .option("--until <expression>", 'time upper bound')
       .option("--timezone <iana>", 'IANA timezone')
       .option("--filter <json>", "structured filter object as JSON")
-      .option("--kg <alias>", "knowledge graph alias")
+      .addOption(spaceAliasOption())
+      .addOption(legacyKgOption())
       .addOption(outputOption())
       .action(cmdAggregate),
     `  heyditto aggregate source --limit 20 --output json
@@ -1005,6 +1451,7 @@ Coding agents:
     .summary("fetch memories by id")
     .argument("<id...>", "memory ids or public share ids")
     .addOption(memoryFormatOption())
+    .addOption(spaceAliasOption())
     .addOption(outputOption())
     .action(cmdFetch);
 
@@ -1016,6 +1463,9 @@ Coding agents:
     .option("--limit <number>", "maximum number of results")
     .option("--offset <number>", "result offset")
     .option("--source <source>", "filter by memory source")
+    .option("--archived", "list only archived memories")
+    .option("--include-archived", "include archived memories")
+    .addOption(spaceAliasOption())
     .addOption(outputOption())
     .action(cmdList);
 
@@ -1027,6 +1477,9 @@ Coding agents:
     .option("--limit <number>", "maximum number of results")
     .option("--offset <number>", "result offset")
     .option("--source <source>", "filter by memory source")
+    .option("--archived", "list only archived memories")
+    .option("--include-archived", "include archived memories")
+    .addOption(spaceAliasOption())
     .addOption(outputOption())
     .action(cmdMyMemories);
 
@@ -1042,6 +1495,7 @@ Coding agents:
     .option("--edits-json <json>", "structured block edits as JSON")
     .option("--edits-file <path>", "path to structured block edits JSON")
     .option("--base-revision <number>", "base memory revision")
+    .addOption(spaceAliasOption())
     .addOption(outputOption())
     .addHelpText(
       "after",
@@ -1082,9 +1536,42 @@ Examples:
     .summary("permanently delete a saved memory")
     .argument("<memory-id>", "memory id")
     .requiredOption("--confirm", "confirm permanent deletion")
-    .option("--kg <alias>", "workspace alias")
+    .addOption(spaceAliasOption())
+    .addOption(legacyKgOption())
     .addOption(outputOption())
     .action(cmdDelete);
+
+  program
+    .command("archive")
+    .alias("archive_memory")
+    .description("archive memories: hide them from recall and search without deleting them")
+    .summary("archive memories (reversible hide)")
+    .argument("<memory-id...>", "memory ids (up to 20)")
+    .addOption(spaceAliasOption())
+    .addOption(legacyKgOption())
+    .addOption(outputOption())
+    .addHelpText(
+      "after",
+      `
+Archived memories stay saved and can be read by id. Restore with 'heyditto unarchive'.
+Find them with 'heyditto my-memories --archived'. To remove a memory for good, use 'heyditto delete'.
+
+Examples:
+  heyditto archive <memory-id> <memory-id>
+  heyditto my-memories --archived --output json`,
+    )
+    .action((ids: string[], options: ArchiveOptions) => cmdSetArchived(true, ids, options));
+
+  program
+    .command("unarchive")
+    .alias("unarchive_memory")
+    .description("restore archived memories so recall and search use them again")
+    .summary("restore archived memories")
+    .argument("<memory-id...>", "memory ids (up to 20)")
+    .addOption(spaceAliasOption())
+    .addOption(legacyKgOption())
+    .addOption(outputOption())
+    .action((ids: string[], options: ArchiveOptions) => cmdSetArchived(false, ids, options));
 
   program
     .command("subjects")
@@ -1092,6 +1579,7 @@ Examples:
     .summary("search the subject graph")
     .argument("<query...>", "subject search query")
     .option("--top-k <number>", "maximum number of subjects")
+    .addOption(spaceAliasOption())
     .addOption(outputOption())
     .action(cmdSubjects);
 
@@ -1101,7 +1589,8 @@ Examples:
     .description("list related subjects for a subject")
     .summary("list related subjects for a subject")
     .argument("<subject-id>", "subject id")
-    .option("--kg <alias>", "workspace alias")
+    .addOption(spaceAliasOption())
+    .addOption(legacyKgOption())
     .option("--limit <number>", "maximum number of related subjects")
     .option("--min-weight <number>", "minimum edge weight from 0 to 1")
     .addOption(outputOption())
@@ -1113,6 +1602,7 @@ Examples:
     .summary("fetch memory previews for subjects")
     .argument("<subject-id...>", "subject ids")
     .option("--query <query>", "optional search query")
+    .addOption(spaceAliasOption())
     .addOption(outputOption())
     .action(cmdMemories);
 
@@ -1122,6 +1612,7 @@ Examples:
     .summary("traverse related memories")
     .argument("<pair-id>", "memory pair id")
     .option("--limit <number>", "maximum number of related memories")
+    .addOption(spaceAliasOption())
     .addOption(outputOption())
     .action(cmdNetwork);
 
@@ -1136,87 +1627,101 @@ Examples:
   program
     .command("knowledge-graphs")
     .alias("list_knowledge_graphs")
-    .description("list readable workspaces")
-    .summary("list readable workspaces")
+    .alias("list_spaces")
+    .description("list readable spaces")
+    .summary("list readable spaces")
     .addOption(outputOption())
     .action(cmdKnowledgeGraphs);
 
   program
     .command("graph-sharing")
     .alias("set_knowledge_graph_sharing")
-    .description("configure whether others can subscribe to your workspace")
-    .summary("configure workspace sharing")
-    .option("--enable", "allow public subscriptions to your workspace")
-    .option("--disable", "disable public subscriptions to your workspace")
-    .option("--title <title>", "subscribable workspace title")
-    .option("--description <description>", "subscribable workspace description")
+    .alias("set_space_sharing")
+    .description("configure whether others can subscribe to your space")
+    .summary("configure space sharing")
+    .option("--enable", "allow public subscriptions to your space")
+    .option("--disable", "disable public subscriptions to your space")
+    .option("--title <title>", "subscribable space title")
+    .option("--description <description>", "subscribable space description")
     .addOption(outputOption())
     .action(cmdGraphSharing);
 
-  const graphs = program
-    .command("graphs")
-    .description("manage workspace subscriptions")
-    .summary("manage workspace subscriptions")
+  const spaces = program
+    .command("spaces")
+    .alias("graphs")
+    .description("create and manage Ditto spaces and subscriptions")
+    .summary("create and manage spaces and subscriptions")
     .showHelpAfterError()
     .addHelpText(
       "after",
       `
-Subscriptions cover other users' public workspaces by @username. They do not modify
-your own workspace or an app workspace.`,
+Subscriptions cover other users' public spaces by @username. They do not modify
+your own space or an app space.`,
     );
 
-  graphs
-    .command("create")
-    .description("create a dedicated workspace you own (optionally owned by an app)")
-    .argument("<name...>", "workspace name")
-    .option(
-      "--app <appId>",
-      "create the workspace OWNED BY one of your apps (an app can own many workspaces)",
-    )
-    .addOption(outputOption())
-    .action(cmdGraphsCreate);
+  addExamples(
+    spaces
+      .command("create")
+      .description("create a Ditto space you own (standalone, sub-space, or app-owned)")
+      .argument("<name...>", "space name")
+      .option("--description <text>", "optional short description (max 1000 characters)")
+      .option(
+        "--parent <alias>",
+        "parent space alias (e.g. acme/cases) to create a sub-space under; requires write/admin on parent",
+      )
+      .option(
+        "--app <appId>",
+        "create the space OWNED BY one of your apps (an app can own many spaces)",
+      )
+      .addOption(outputOption())
+      .action(cmdSpacesCreate),
+    `  heyditto spaces create "Trial Prep"
+  heyditto spaces create "Case 42" --parent acme/cases --description "Trial prep notes"`,
+  );
 
-  graphs
+  spaces
     .command("list")
-    .description("list public workspaces you're subscribed to")
+    .description("list public spaces you're subscribed to")
     .addOption(outputOption())
     .action(cmdGraphsList);
 
-  graphs
+  spaces
     .command("available")
+    .alias("list_spaces")
     .alias("list_knowledge_graphs")
-    .description("list readable workspaces")
+    .description("list readable spaces")
     .addOption(outputOption())
     .action(cmdKnowledgeGraphs);
 
-  graphs
+  spaces
     .command("add")
-    .description("subscribe to a public workspace")
-    .argument("<username>", "public workspace username, with or without @")
+    .description("subscribe to a public space")
+    .argument("<username>", "public space username, with or without @")
     .addOption(outputOption())
     .action(cmdGraphsAdd);
 
-  graphs
+  spaces
     .command("remove")
-    .description("unsubscribe from a public workspace")
-    .argument("<username>", "public workspace username, with or without @")
+    .description("unsubscribe from a public space")
+    .argument("<username>", "public space username, with or without @")
     .addOption(outputOption())
     .action(cmdGraphsRemove);
 
-  graphs
+  spaces
     .command("subscribers")
-    .description("list who is subscribed to your workspace")
+    .description("list who is subscribed to your space")
     .addOption(outputOption())
     .action(cmdGraphsSubscribers);
 
-  graphs
+  spaces
     .command("sharing")
+    .alias("set_space_sharing")
     .alias("set_knowledge_graph_sharing")
-    .description("configure whether others can subscribe to your workspace")
-    .option("--enable", "allow public subscriptions to your workspace")
-    .option("--disable", "disable public subscriptions to your workspace")
-    .option("--title <title>", "subscribable workspace title")
-    .option("--description <description>", "subscribable workspace description")
+    .description("configure whether others can subscribe to your space")
+    .option("--enable", "allow public subscriptions to your space")
+    .option("--disable", "disable public subscriptions to your space")
+    .option("--title <title>", "subscribable space title")
+    .option("--description <description>", "subscribable space description")
     .addOption(outputOption())
     .action(cmdGraphSharing);
 
@@ -1241,21 +1746,109 @@ your own workspace or an app workspace.`,
     .argument("[key]", "Ditto API key (omit to sign in through the browser)")
     .option("--paste", "open the key creation page and paste a key instead of the device flow")
     .option("--stdin", "read the API key from stdin")
+    .option("--headless", "start device login in the background, print the sign-in URL and code, and exit immediately (default when stdin is not a TTY)")
+    .option("--wait", "wait in the foreground for browser approval even without a TTY")
+    .option("--no-open", "do not automatically open the sign-in URL in a local browser")
+    .option("--json", "print machine-readable JSON output")
+    .option("--keys", "also let this sign-in manage your provider keys ('heyditto keys')")
+    .option("--permission <id>", "ask for a scope or group wildcard on the consent screen; repeatable (e.g. files:trash, files:*)", (v: string, prev: string[] = []) => [...prev, v])
+    .option("--hotkey <wallet/hotkey>", "log in with a Bittensor hotkey from a btcli wallet (saves the wallet reference, never the key)")
+    .option("--hotkey-file <path>", "log in with an unencrypted btcli hotkey file")
+    .option("--hotkey-env", "log in with the hotkey in DITTO_HOTKEY_MNEMONIC or DITTO_HOTKEY_SEED (read again on every command)")
+    .option("--wallet-path <dir>", "btcli wallets directory for --hotkey (default: BT_WALLET_PATH or ~/.bittensor/wallets)")
+    .addOption(new Option("--crypto <scheme>", "key scheme for --hotkey-env").choices(["sr25519", "ed25519"]))
+    .option("--bind", "bind the hotkey to its coldkey's Ditto account, without asking; the coldkey signs a one-time challenge (another coldkey than the on-chain owner needs --coldkey)")
+    .option("--no-bind", "keep the hotkey as its own account, without asking")
+    .option("--coldkey <ss58>", "with --bind: the coldkey to bind to, when Ditto cannot find it")
+    .option("--coldkey-wallet <name>", "with --bind: sign the challenge here with this btcli wallet's coldkey file (password typed at the terminal, or DITTO_COLDKEY_PASSWORD; never saved)")
+    .option("--coldkey-signature <hex>", "with --bind and --bind-challenge: the coldkey's signature over a challenge an earlier run printed (btcli wallet sign output)")
+    .option("--bind-challenge <id>", "with --coldkey-signature: the challenge id that signature is for")
+    .addOption(new Option("--coldkey-crypto <scheme>", "with --coldkey-signature: the coldkey's key scheme (default sr25519)").choices(["sr25519", "ed25519"]))
+    .option("--accept-terms", "accept Ditto's terms without the I agree prompt (recorded as a flag acceptance)")
+    .addOption(new Option("--services <url>", "services document URL for a hotkey login").hideHelp())
+    .addOption(new Option("--receiver <ss58>", "publisher hotkey to sign for (hotkey login)").hideHelp())
+    .addOption(new Option("--allow-untrusted-origin", "with --services: sign for an API host outside heyditto.ai that you run (saved with this login)").hideHelp())
+    .option("--approve <code>", "approve a browser sign-in code (ABCD-EFGH) with the hotkey login you already have; asks at a terminal")
+    .option("--yes", "with --approve: skip the confirmation")
+    .option("--expires <duration>", "with --approve: how long that browser stays signed in (e.g. 24h, max 7d)")
     .addOption(hiddenOutputOption())
+    .addHelpText("after", formatCLIPermissionHelp())
     .action(cmdLogin);
 
+  installProfileHook(program);
   registerEndpointCommands(program, addExamples, outputOption);
+  registerKeyCommands(program, addExamples, outputOption);
+  registerProfileCommands(program, addExamples, outputOption);
   registerAppCommands(program, addExamples, outputOption);
   registerOrgCommands(program, addExamples, outputOption, orgOption,
     (name, args, output) => callAndPrint(name, args, parseOutputFormat(output), true));
+  registerGarden(program, outputOption,
+    (name, args, output, render) => callToolRendered(name, args, parseOutputFormat(output), render), withMcp);
+  registerTodos(program, withMcp);
   registerReviewCommands(program, addExamples, outputOption, orgOption);
+  registerComputerCommands(program, addExamples, outputOption);
+  registerVMCommands(program, addExamples, outputOption, orgOption);
   registerSelfUpdateCommands(program, outputOption);
+  registerHostCommands(program, addExamples);
+  registerConversationCommands(program, addExamples);
+  registerFileCommands(program, addExamples, withMcp);
+  registerPartnerCommands(program, addExamples, withMcp);
   registerHarnessCommands(program, addExamples);
+  registerRelayCommands(program);
+  registerT3Commands(program);
+  registerMcpConfigCommand(program);
+  registerToolsCommands(program, addExamples, outputOption);
+  registerMsgCommands(program, addExamples, outputOption);
+  registerSubnetDiscordCommands(program, addExamples, withMcp);
   registerCodexAppCommand(program, addExamples);
   registerSessionCommands(program, addExamples);
   registerTeleportCommands(program, addExamples);
   registerForkCommand(program, addExamples);
-  registerConfigCommands(program, addExamples);
+  registerConfigCommands(program, addExamples, withMcp);
+  registerWorkflowCommands(program, addExamples, outputOption,
+    (name, args, output, render) => callToolRendered(name, args, parseOutputFormat(output), render));
+  registerCodeCommands(program, addExamples, outputOption,
+    (name, args, output, render) => callToolRendered(name, args, parseOutputFormat(output), render));
+  registerGammaCommands(program, addExamples);
+  registerAccountCommands(program, addExamples);
+  registerLocalSlackCommands(program, addExamples, outputOption);
+
+  addExamples(
+    addChatOptions(program
+      .command("chat")
+      .description("send one prompt and print the answer (hotkey login: Ditto Router, billed to the hotkey's account; API-key login: your Main Agent)")
+      .argument("<prompt...>", "the prompt"))
+      .option("--agent <id>", "API-key login: agent to ask (default: main)")
+      .addOption(outputOption())
+      .action(async (parts: string[], options: ChatOptions) => {
+        const prompt = parts.join(" ");
+        const credential = await resolveCredential();
+        if (credential.kind === "hotkey") {
+          if (options.agent) throw new Error("--agent applies to an API-key login; a hotkey chat goes to Ditto Router");
+          const hotkeyOutput = options.output === "json" ? "json" : options.output === undefined || options.output === "text" || options.output === "markdown" ? "text" : undefined;
+          if (!hotkeyOutput) throw new Error("--output for a hotkey chat is text or json");
+          const o = { ...options, output: hotkeyOutput };
+          const limits = await checkChatOptions(prompt, o);
+          const { storedHotkeyClient } = await import("./gamma/credential.js");
+          const { runChat } = await import("./gamma/commands.js");
+          await runChat(await storedHotkeyClient(credential.stored), prompt, o, limits);
+          return;
+        }
+        if (credential.kind === "none") {
+          throw new Error("not logged in. Run `heyditto login --hotkey <wallet>/<hotkey>` to chat with a Bittensor hotkey, or `heyditto login` to ask your Main Agent.");
+        }
+        if (options.model || options.session || options.newSession || options.stream === false || options.streamTimeout || options.idleTimeout) {
+          throw new Error("--model, --session, --new-session, --no-stream and the timeouts apply to a hotkey login; with an API key, chat asks your Main Agent (see heyditto agents send)");
+        }
+        if (!prompt.trim()) throw new Error("the prompt is empty");
+        const args: Record<string, unknown> = { message: prompt };
+        if (options.agent) args.agent = options.agent;
+        await callToolRendered<AgentMessageResult>("send_message_to_agent", args, parseOutputFormat(options.output), printAgentMessage);
+      }),
+    `  heyditto chat "what did I decide about the launch?"
+  heyditto chat --new-session "start a fresh thread"      # hotkey login
+  heyditto chat --model openai/gpt-6-luna --no-stream "hi"   # hotkey login`,
+  );
 
   addExamples(
     program
@@ -1294,16 +1887,113 @@ your own workspace or an app workspace.`,
   heyditto feedback --file ./report.txt --title "Missing capability" --include-recent-traces`,
   );
 
+  const agents = program
+    .command("agents")
+    .description("list and talk to your Ditto agents (connected chats and model endpoints are not agents)")
+    .summary("list and message Ditto agents");
   addExamples(
-    program
-      .command("agents")
-      .description("list your Ditto agents (threads, activity, connections)")
-      .summary("list Ditto agents")
+    agents
+      .command("list", { isDefault: true })
+      .description("list Ditto agents: your Main Agent and the agents you created, or a space's")
+      .addOption(spaceOption())
       .addOption(outputOption())
-      .action(cmdAgents),
+      .action(async (options: AgentChatOptions) => {
+        await callToolRendered("list_agents", agentChatArgs(options), parseOutputFormat(options.output), printAgents);
+      }),
     `  heyditto agents
-  heyditto agents --output json`,
+  heyditto agents --space acme/research --output json`,
   );
+  addExamples(
+    agents
+      .command("threads [agent]")
+      .description("list one agent's threads (default: Main Agent)")
+      .addOption(spaceOption())
+      .addOption(outputOption())
+      .action(async (agent: string | undefined, options: AgentChatOptions) => {
+        await callToolRendered("list_agent_threads", agentChatArgs({ ...options, agent }), parseOutputFormat(options.output), printAgentThreads);
+      }),
+    `  heyditto agents threads agent-research`,
+  );
+  addExamples(
+    agents
+      .command("send <message...>")
+      .description("ask a Ditto agent (default: Main Agent) and print its answer; it runs with the agent's instructions, memory and apps, and bills as a normal message")
+      .option("--agent <id>", "agent id from heyditto agents (default: main)")
+      .option("--thread <id>", "continue a specific thread of the agent")
+      .addOption(spaceOption())
+      .option("--wait <seconds>", "how long to wait for the answer (default 45, max 300; 0 returns at once)")
+      .option("--client-message-id <id>", "idempotency key: re-sending the same id does not queue a second message")
+      .addOption(outputOption())
+      .action(async (parts: string[], options: AgentChatOptions) => {
+        const args = { ...agentChatArgs(options), message: parts.join(" ") };
+        if (options.clientMessageId) Object.assign(args, { client_message_id: options.clientMessageId });
+        await callToolRendered<AgentMessageResult>("send_message_to_agent", args, parseOutputFormat(options.output), printAgentMessage);
+      }),
+    `  heyditto agents send "what should I work on today?"
+  heyditto agents send --space acme/research --wait 300 "what changed this week?"`,
+  );
+  addExamples(
+    agents
+      .command("message <message-id>")
+      .description("check a message sent with heyditto agents send, and print the answer once it is ready")
+      .option("--wait <seconds>", "wait up to this many seconds (max 300) for the answer")
+      .addOption(outputOption())
+      .action(async (messageId: string, options: AgentChatOptions) => {
+        const args: Record<string, unknown> = { message_id: messageId };
+        const wait = parseAgentWait(options.wait);
+        if (wait !== undefined) args.wait_seconds = wait;
+        await callToolRendered<AgentMessageResult>("get_agent_message", args, parseOutputFormat(options.output), printAgentMessage);
+      }),
+    `  heyditto agents message 6f1c2a8e-3b4d-4e5f-8a9b-0c1d2e3f4a5b --wait 300`,
+  );
+  addExamples(
+    agents
+      .command("move <agent>")
+      .description("move a custom Ditto agent (and its threads, memories, files, and endpoints) to another writable space")
+      .requiredOption("--to <space>", "destination space alias (from heyditto spaces available), raw kgId, or \"main\" for your personal space")
+      .addOption(spaceOption())
+      .addOption(new Option("--output <format>", "output format").choices(["text", "json"]).default("text"))
+      .action(async (agent: string, options: AgentMoveOptions) => {
+        await cmdAgentMove(agent, options, withMcp);
+      }),
+    `  heyditto agents move 1787925927699 --to omniaura/ditto/subnet
+  heyditto agents move "SN118 Bot" --to omniaura/ditto/subnet
+  heyditto agents move 1787925927699 --space omniaura/ditto/subnet --to main`,
+  );
+  for (const [verb, archived] of [["archive", true], ["restore", false]] as const) {
+    addExamples(
+      agents
+        .command(`${verb} <agent...>`)
+        .description(
+          archived
+            ? "archive Ditto agents: they leave heyditto agents and the app's agent list, and their conversations are kept (the Main Agent cannot be archived)"
+            : "restore archived Ditto agents to heyditto agents and the app's agent list",
+        )
+        .addOption(spaceOption())
+        // Only text and json: the result is a per-agent status list the CLI
+        // builds itself, so there is no raw tool response or markdown to show.
+        .addOption(new Option("--output <format>", "output format").choices(["text", "json"]).default("text"))
+        .action(async (ids: string[], options: AgentChatOptions) => {
+          const format = options.output === "json" ? "json" : "text";
+          const results = await withMcp(async (call) => {
+            const out: AgentStatusChange[] = [];
+            // One call per agent: a refused or unknown id is reported and the rest still run.
+            for (const id of ids) {
+              const { isError, text } = await call("update_agent", { ...agentChatArgs(options), agent: id, archived });
+              out.push(agentStatusChange(id, isError, text));
+            }
+            return out;
+          });
+          if (format === "text") printAgentStatusChanges(verb, results);
+          else process.stdout.write(`${JSON.stringify(results, null, 2)}\n`);
+          if (results.some((r) => !r.ok)) process.exit(1);
+        }),
+      archived
+        ? `  heyditto agents archive agent-research agent-scratch
+  heyditto agents archive --space acme/research agent-old --output json`
+        : `  heyditto agents restore agent-research`,
+    );
+  }
 
   const sessions = program
     .command("sessions")
@@ -1320,30 +2010,56 @@ your own workspace or an app workspace.`,
 
   program
     .command("logout")
-    .description("delete the saved API key")
+    .description("delete the saved login (API key or hotkey)")
+    .option("--all-sessions", "first revoke every browser session made by login links and approved codes")
     .addOption(hiddenOutputOption())
     .action(cmdLogout);
 
-  program
+  addProfileOption(program
     .command("status")
     .description("show CLI auth and endpoint status")
     .addOption(outputOption())
-    .action(cmdStatus);
+    .action(cmdStatus));
+
+  addExamples(
+    program
+      .command("consent")
+      .description("get Ditto's Terms of Service and AI processing accepted for this account (prints a link for its owner)")
+      .option("--no-wait", "print the link and exit instead of waiting for it to be accepted")
+      .option("--no-open", "do not open the link in a browser")
+      .addOption(new Option("--output <format>", "output format").choices(["text", "json"]).default("text"))
+      .action(cmdConsent),
+    `  heyditto consent                 # show the link, open it, wait until it is accepted
+  heyditto consent --no-wait --output json
+
+Accepting is the account owner's decision: the link asks them to sign in and
+accept. For an agent account, that is the person who claimed it. An agent
+nobody has claimed yet is claimed first (the claim link from 'heyditto init').
+Exit status: 0 accepted (or link printed with --no-wait), 2 the agent must be
+claimed first, 1 error or the link expired.`,
+  );
 
   program
     .command("config")
     .description("print MCP client configuration")
     .addOption(hiddenOutputOption())
+    .addHelpText(
+      "after",
+      `
+The native Ditto MCP server (/mcp) exposes memory, agents, spaces, workflows,
+and all 9 Bittensor Subnet Discord Gateway tools (subnet_discord_*).`,
+    )
     .action(cmdConfig);
 
   return program;
 }
 
 async function main(): Promise<void> {
+  installNodeWarningFilter();
   const argv = [...process.argv];
   const args = argv.slice(2);
   if (
-    args[0] === "graphs" &&
+    (args[0] === "spaces" || args[0] === "graphs") &&
     (args.length === 1 || (args[1].startsWith("-") && args[1] !== "-h" && args[1] !== "--help"))
   ) {
     argv.splice(3, 0, "list");
@@ -1353,5 +2069,6 @@ async function main(): Promise<void> {
 
 main().catch((error) => {
   process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
-  process.exitCode = 1;
+  const code = (error as { exitCode?: unknown } | null)?.exitCode;
+  process.exitCode = typeof code === "number" && Number.isInteger(code) && code > 0 ? code : 1;
 });

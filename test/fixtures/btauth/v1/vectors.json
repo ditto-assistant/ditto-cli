@@ -1,0 +1,1383 @@
+{
+ "format": "btauth-conformance-vectors/1",
+ "protocol": "btauth/1",
+ "generator": {
+  "script": "scripts/btauth-conformance-vectors.mjs",
+  "libraries": {
+   "@polkadot/keyring": "14.0.3",
+   "@polkadot/util": "14.0.3",
+   "@polkadot/util-crypto": "14.0.3"
+  }
+ },
+ "verifier": {
+  "nowNs": "1752076800000000000",
+  "maxAgeMs": 10000,
+  "allowedSkewMs": 2000,
+  "receivers": [
+   "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty"
+  ]
+ },
+ "keys": [
+  {
+   "name": "alice-sr25519",
+   "uri": "//Alice",
+   "scheme": "sr25519",
+   "ss58": "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY"
+  },
+  {
+   "name": "bob-sr25519",
+   "uri": "//Bob",
+   "scheme": "sr25519",
+   "ss58": "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty"
+  },
+  {
+   "name": "charlie-sr25519",
+   "uri": "//Charlie",
+   "scheme": "sr25519",
+   "ss58": "5FLSigC9HGRKVhB9FiEo4Y3koPsNmBmLJbpXg2mp1hXcS59Y"
+  },
+  {
+   "name": "alice-ed25519",
+   "uri": "//Alice",
+   "scheme": "ed25519",
+   "ss58": "5FA9nQDVg267DEd8m1ZypXLBnvN7SFxYwV7ndqSYGiN9TTpu"
+  },
+  {
+   "name": "bob-ed25519",
+   "uri": "//Bob",
+   "scheme": "ed25519",
+   "ss58": "5GoNkf6WdbxCFnPdAnYYQyCjAKPJgLNxXwPjwTh6DGg6gN3E"
+  },
+  {
+   "name": "charlie-ed25519",
+   "uri": "//Charlie",
+   "scheme": "ed25519",
+   "ss58": "5DbKjhNLpqX3zqZdNBc9BGb4fHU1cRBaDhJUskrvkwfraDi6"
+  }
+ ],
+ "vectors": [
+  {
+   "name": "sr25519-post-json",
+   "description": "POST with a JSON body and a query string.",
+   "sign": {
+    "key": "alice-sr25519",
+    "method": "POST",
+    "url": "http://miner.test/generate?stream=false",
+    "target": "/generate?stream=false",
+    "bodyHex": "7b2270726f6d7074223a202268656c6c6f227d",
+    "nonce": "1752076800000000000",
+    "receiver": "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty",
+    "bodySha256": "341c57448e531310fbbe83f44cea2a5e838bd9e8a6b82b269f01d0dbbc23c3cc",
+    "payload": "btauth/1\nsr25519\nPOST\n/generate?stream=false\n341c57448e531310fbbe83f44cea2a5e838bd9e8a6b82b269f01d0dbbc23c3cc\n1752076800000000000\n5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY\n5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty",
+    "signature": "0x527c002fc48a3ed9eaa1db3e129288dbb502516dc000f9b3f270c4a88193da0ffe01ba38097509c91f2656c03a858515389d92b2e2566b849eeb2ec2458c2687",
+    "deterministic": false,
+    "headers": {
+     "X-Bittensor-Version": "1",
+     "X-Bittensor-Hotkey": "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY",
+     "X-Bittensor-Receiver": "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty",
+     "X-Bittensor-Nonce": "1752076800000000000",
+     "X-Bittensor-Signature": "0x527c002fc48a3ed9eaa1db3e129288dbb502516dc000f9b3f270c4a88193da0ffe01ba38097509c91f2656c03a858515389d92b2e2566b849eeb2ec2458c2687"
+    }
+   },
+   "verify": {
+    "method": "POST",
+    "target": "/generate?stream=false",
+    "bodyHex": "7b2270726f6d7074223a202268656c6c6f227d",
+    "headers": [
+     [
+      "X-Bittensor-Version",
+      "1"
+     ],
+     [
+      "X-Bittensor-Hotkey",
+      "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY"
+     ],
+     [
+      "X-Bittensor-Receiver",
+      "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty"
+     ],
+     [
+      "X-Bittensor-Nonce",
+      "1752076800000000000"
+     ],
+     [
+      "X-Bittensor-Signature",
+      "0x527c002fc48a3ed9eaa1db3e129288dbb502516dc000f9b3f270c4a88193da0ffe01ba38097509c91f2656c03a858515389d92b2e2566b849eeb2ec2458c2687"
+     ]
+    ],
+    "expect": {
+     "result": "accept"
+    }
+   }
+  },
+  {
+   "name": "sr25519-get-empty-body-encoded-target",
+   "description": "GET with no body: the body hash is sha256 of zero bytes. The target keeps its percent-encoding (%2F stays encoded) and its query exactly as sent.",
+   "sign": {
+    "key": "alice-sr25519",
+    "method": "GET",
+    "url": "http://miner.test/v1/a%20b/c%2Fd?x=1&y=%41&z=a+b",
+    "target": "/v1/a%20b/c%2Fd?x=1&y=%41&z=a+b",
+    "bodyHex": "",
+    "nonce": "1752076800000000000",
+    "receiver": "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty",
+    "bodySha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "payload": "btauth/1\nsr25519\nGET\n/v1/a%20b/c%2Fd?x=1&y=%41&z=a+b\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\n1752076800000000000\n5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY\n5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty",
+    "signature": "0x9c41ada08e3c4559da64ee90cbc21a43120d23e164eceaf8749ca6b2069c3e5266c0f399e45d794a23a28ea3e568bd27edf4c0499c30f80426ca92fe77413680",
+    "deterministic": false,
+    "headers": {
+     "X-Bittensor-Version": "1",
+     "X-Bittensor-Hotkey": "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY",
+     "X-Bittensor-Receiver": "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty",
+     "X-Bittensor-Nonce": "1752076800000000000",
+     "X-Bittensor-Signature": "0x9c41ada08e3c4559da64ee90cbc21a43120d23e164eceaf8749ca6b2069c3e5266c0f399e45d794a23a28ea3e568bd27edf4c0499c30f80426ca92fe77413680"
+    }
+   },
+   "verify": {
+    "method": "GET",
+    "target": "/v1/a%20b/c%2Fd?x=1&y=%41&z=a+b",
+    "bodyHex": "",
+    "headers": [
+     [
+      "X-Bittensor-Version",
+      "1"
+     ],
+     [
+      "X-Bittensor-Hotkey",
+      "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY"
+     ],
+     [
+      "X-Bittensor-Receiver",
+      "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty"
+     ],
+     [
+      "X-Bittensor-Nonce",
+      "1752076800000000000"
+     ],
+     [
+      "X-Bittensor-Signature",
+      "0x9c41ada08e3c4559da64ee90cbc21a43120d23e164eceaf8749ca6b2069c3e5266c0f399e45d794a23a28ea3e568bd27edf4c0499c30f80426ca92fe77413680"
+     ]
+    ],
+    "expect": {
+     "result": "accept"
+    }
+   }
+  },
+  {
+   "name": "sr25519-binary-body",
+   "description": "PUT with a binary body (every byte value, then invalid UTF-8): the hash is over the raw bytes.",
+   "sign": {
+    "key": "alice-sr25519",
+    "method": "PUT",
+    "url": "http://miner.test/v1/blob",
+    "target": "/v1/blob",
+    "bodyHex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeffc3280a0d00fffe",
+    "nonce": "1752076800000000000",
+    "receiver": "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty",
+    "bodySha256": "9448af6ba399d1455c1885144b08e2523f2adf7dd4377ec17fbbc835d0789ced",
+    "payload": "btauth/1\nsr25519\nPUT\n/v1/blob\n9448af6ba399d1455c1885144b08e2523f2adf7dd4377ec17fbbc835d0789ced\n1752076800000000000\n5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY\n5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty",
+    "signature": "0x967fea3a0f85aff38f26098696a21387667d8f214456a1018298936dd16e173f31d2e7d7b20f592f051142b6f1ddc0ff0d56c90d12d65d36aa51d2bbe05c0782",
+    "deterministic": false,
+    "headers": {
+     "X-Bittensor-Version": "1",
+     "X-Bittensor-Hotkey": "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY",
+     "X-Bittensor-Receiver": "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty",
+     "X-Bittensor-Nonce": "1752076800000000000",
+     "X-Bittensor-Signature": "0x967fea3a0f85aff38f26098696a21387667d8f214456a1018298936dd16e173f31d2e7d7b20f592f051142b6f1ddc0ff0d56c90d12d65d36aa51d2bbe05c0782"
+    }
+   },
+   "verify": {
+    "method": "PUT",
+    "target": "/v1/blob",
+    "bodyHex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeffc3280a0d00fffe",
+    "headers": [
+     [
+      "X-Bittensor-Version",
+      "1"
+     ],
+     [
+      "X-Bittensor-Hotkey",
+      "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY"
+     ],
+     [
+      "X-Bittensor-Receiver",
+      "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty"
+     ],
+     [
+      "X-Bittensor-Nonce",
+      "1752076800000000000"
+     ],
+     [
+      "X-Bittensor-Signature",
+      "0x967fea3a0f85aff38f26098696a21387667d8f214456a1018298936dd16e173f31d2e7d7b20f592f051142b6f1ddc0ff0d56c90d12d65d36aa51d2bbe05c0782"
+     ]
+    ],
+    "expect": {
+     "result": "accept"
+    }
+   }
+  },
+  {
+   "name": "sr25519-lowercase-method",
+   "description": "A lowercase method is uppercased in the payload; the server rebuilds it from the received method.",
+   "sign": {
+    "key": "alice-sr25519",
+    "method": "patch",
+    "url": "http://miner.test/v1/items/7?dry_run=1",
+    "target": "/v1/items/7?dry_run=1",
+    "bodyHex": "7b226e616d65223a2278227d",
+    "nonce": "1752076800000000000",
+    "receiver": "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty",
+    "bodySha256": "0229d37e33daae149bf40543a5ce1db4459d10f830d5139279aa2bfd5f6485a1",
+    "payload": "btauth/1\nsr25519\nPATCH\n/v1/items/7?dry_run=1\n0229d37e33daae149bf40543a5ce1db4459d10f830d5139279aa2bfd5f6485a1\n1752076800000000000\n5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY\n5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty",
+    "signature": "0xc432d03e05b4db4d286c882c051c718b70663b7886d7b89e4a144577eafa145a94d30935379ddb6d5feaf977bd37578321c4f3d8e66c8b4e17a6cc48b8052e8f",
+    "deterministic": false,
+    "headers": {
+     "X-Bittensor-Version": "1",
+     "X-Bittensor-Hotkey": "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY",
+     "X-Bittensor-Receiver": "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty",
+     "X-Bittensor-Nonce": "1752076800000000000",
+     "X-Bittensor-Signature": "0xc432d03e05b4db4d286c882c051c718b70663b7886d7b89e4a144577eafa145a94d30935379ddb6d5feaf977bd37578321c4f3d8e66c8b4e17a6cc48b8052e8f"
+    }
+   },
+   "verify": {
+    "method": "patch",
+    "target": "/v1/items/7?dry_run=1",
+    "bodyHex": "7b226e616d65223a2278227d",
+    "headers": [
+     [
+      "X-Bittensor-Version",
+      "1"
+     ],
+     [
+      "X-Bittensor-Hotkey",
+      "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY"
+     ],
+     [
+      "X-Bittensor-Receiver",
+      "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty"
+     ],
+     [
+      "X-Bittensor-Nonce",
+      "1752076800000000000"
+     ],
+     [
+      "X-Bittensor-Signature",
+      "0xc432d03e05b4db4d286c882c051c718b70663b7886d7b89e4a144577eafa145a94d30935379ddb6d5feaf977bd37578321c4f3d8e66c8b4e17a6cc48b8052e8f"
+     ]
+    ],
+    "expect": {
+     "result": "accept"
+    }
+   }
+  },
+  {
+   "name": "sr25519-bytes-wrapped-signature",
+   "description": "A signature over <Bytes>payload</Bytes> (what polkadot.js signRaw makes) is refused: btauth/1 signs the raw payload only.",
+   "sign": {
+    "key": "alice-sr25519",
+    "method": "POST",
+    "url": "http://miner.test/generate?stream=false",
+    "target": "/generate?stream=false",
+    "bodyHex": "7b2270726f6d7074223a202268656c6c6f227d",
+    "nonce": "1752076800000000000",
+    "receiver": "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty",
+    "bodySha256": "341c57448e531310fbbe83f44cea2a5e838bd9e8a6b82b269f01d0dbbc23c3cc",
+    "payload": "btauth/1\nsr25519\nPOST\n/generate?stream=false\n341c57448e531310fbbe83f44cea2a5e838bd9e8a6b82b269f01d0dbbc23c3cc\n1752076800000000000\n5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY\n5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty",
+    "signature": "0x3aa9c75bd40b72679c84a7cb8c59fc3bc5fb52b41985aca9f8599737492d37245ab03a769a1a729eeae5720b220fc4134750b19ce3fe4f3993a776b5c5612389",
+    "deterministic": false,
+    "headers": {
+     "X-Bittensor-Version": "1",
+     "X-Bittensor-Hotkey": "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY",
+     "X-Bittensor-Receiver": "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty",
+     "X-Bittensor-Nonce": "1752076800000000000",
+     "X-Bittensor-Signature": "0x3aa9c75bd40b72679c84a7cb8c59fc3bc5fb52b41985aca9f8599737492d37245ab03a769a1a729eeae5720b220fc4134750b19ce3fe4f3993a776b5c5612389"
+    }
+   },
+   "verify": {
+    "method": "POST",
+    "target": "/generate?stream=false",
+    "bodyHex": "7b2270726f6d7074223a202268656c6c6f227d",
+    "headers": [
+     [
+      "X-Bittensor-Version",
+      "1"
+     ],
+     [
+      "X-Bittensor-Hotkey",
+      "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY"
+     ],
+     [
+      "X-Bittensor-Receiver",
+      "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty"
+     ],
+     [
+      "X-Bittensor-Nonce",
+      "1752076800000000000"
+     ],
+     [
+      "X-Bittensor-Signature",
+      "0x8609306f57c60fb7eae033a68c626498ed0d68704b07903e41063778e7cdc021b70221d21e23bbcab0d4dbbe601127aabd5f81e8ce5b15405583c61899e57181"
+     ]
+    ],
+    "expect": {
+     "result": "refuse",
+     "kind": "bad_signature"
+    }
+   }
+  },
+  {
+   "name": "sr25519-wrong-hotkey",
+   "description": "X-Bittensor-Hotkey names //Charlie, but //Alice signed: the payload is rebuilt with Charlie as sender and checked against Charlie's key.",
+   "sign": {
+    "key": "alice-sr25519",
+    "method": "POST",
+    "url": "http://miner.test/generate?stream=false",
+    "target": "/generate?stream=false",
+    "bodyHex": "7b2270726f6d7074223a202268656c6c6f227d",
+    "nonce": "1752076800000000000",
+    "receiver": "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty",
+    "bodySha256": "341c57448e531310fbbe83f44cea2a5e838bd9e8a6b82b269f01d0dbbc23c3cc",
+    "payload": "btauth/1\nsr25519\nPOST\n/generate?stream=false\n341c57448e531310fbbe83f44cea2a5e838bd9e8a6b82b269f01d0dbbc23c3cc\n1752076800000000000\n5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY\n5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty",
+    "signature": "0xfe0d031ca5031314e855b44ca8384d2d6bc0d2a52d1be34604640f33d4d6c7491915a0534cec7ad09d67b44268698b07f2e3ddb0c5d740e3aa2914ff7d56b28f",
+    "deterministic": false,
+    "headers": {
+     "X-Bittensor-Version": "1",
+     "X-Bittensor-Hotkey": "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY",
+     "X-Bittensor-Receiver": "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty",
+     "X-Bittensor-Nonce": "1752076800000000000",
+     "X-Bittensor-Signature": "0xfe0d031ca5031314e855b44ca8384d2d6bc0d2a52d1be34604640f33d4d6c7491915a0534cec7ad09d67b44268698b07f2e3ddb0c5d740e3aa2914ff7d56b28f"
+    }
+   },
+   "verify": {
+    "method": "POST",
+    "target": "/generate?stream=false",
+    "bodyHex": "7b2270726f6d7074223a202268656c6c6f227d",
+    "headers": [
+     [
+      "X-Bittensor-Version",
+      "1"
+     ],
+     [
+      "X-Bittensor-Hotkey",
+      "5FLSigC9HGRKVhB9FiEo4Y3koPsNmBmLJbpXg2mp1hXcS59Y"
+     ],
+     [
+      "X-Bittensor-Receiver",
+      "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty"
+     ],
+     [
+      "X-Bittensor-Nonce",
+      "1752076800000000000"
+     ],
+     [
+      "X-Bittensor-Signature",
+      "0xfe0d031ca5031314e855b44ca8384d2d6bc0d2a52d1be34604640f33d4d6c7491915a0534cec7ad09d67b44268698b07f2e3ddb0c5d740e3aa2914ff7d56b28f"
+     ]
+    ],
+    "expect": {
+     "result": "refuse",
+     "kind": "bad_signature"
+    }
+   }
+  },
+  {
+   "name": "sr25519-bad-signature",
+   "description": "The first signature byte is flipped.",
+   "sign": {
+    "key": "alice-sr25519",
+    "method": "POST",
+    "url": "http://miner.test/generate?stream=false",
+    "target": "/generate?stream=false",
+    "bodyHex": "7b2270726f6d7074223a202268656c6c6f227d",
+    "nonce": "1752076800000000000",
+    "receiver": "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty",
+    "bodySha256": "341c57448e531310fbbe83f44cea2a5e838bd9e8a6b82b269f01d0dbbc23c3cc",
+    "payload": "btauth/1\nsr25519\nPOST\n/generate?stream=false\n341c57448e531310fbbe83f44cea2a5e838bd9e8a6b82b269f01d0dbbc23c3cc\n1752076800000000000\n5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY\n5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty",
+    "signature": "0xfafca0e932b53b082baaf92fe93ef0467f27a9a87463356222e584a6a2a55f3758dd104dfd6cee791e9c2416be19bb31c0844950c0af56e67fcf68edd1110f8f",
+    "deterministic": false,
+    "headers": {
+     "X-Bittensor-Version": "1",
+     "X-Bittensor-Hotkey": "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY",
+     "X-Bittensor-Receiver": "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty",
+     "X-Bittensor-Nonce": "1752076800000000000",
+     "X-Bittensor-Signature": "0xfafca0e932b53b082baaf92fe93ef0467f27a9a87463356222e584a6a2a55f3758dd104dfd6cee791e9c2416be19bb31c0844950c0af56e67fcf68edd1110f8f"
+    }
+   },
+   "verify": {
+    "method": "POST",
+    "target": "/generate?stream=false",
+    "bodyHex": "7b2270726f6d7074223a202268656c6c6f227d",
+    "headers": [
+     [
+      "X-Bittensor-Version",
+      "1"
+     ],
+     [
+      "X-Bittensor-Hotkey",
+      "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY"
+     ],
+     [
+      "X-Bittensor-Receiver",
+      "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty"
+     ],
+     [
+      "X-Bittensor-Nonce",
+      "1752076800000000000"
+     ],
+     [
+      "X-Bittensor-Signature",
+      "0xfbfca0e932b53b082baaf92fe93ef0467f27a9a87463356222e584a6a2a55f3758dd104dfd6cee791e9c2416be19bb31c0844950c0af56e67fcf68edd1110f8f"
+     ]
+    ],
+    "expect": {
+     "result": "refuse",
+     "kind": "bad_signature"
+    }
+   }
+  },
+  {
+   "name": "ed25519-post-json",
+   "description": "POST with a JSON body and a query string.",
+   "sign": {
+    "key": "alice-ed25519",
+    "method": "POST",
+    "url": "http://miner.test/generate?stream=false",
+    "target": "/generate?stream=false",
+    "bodyHex": "7b2270726f6d7074223a202268656c6c6f227d",
+    "nonce": "1752076800000000000",
+    "receiver": "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty",
+    "bodySha256": "341c57448e531310fbbe83f44cea2a5e838bd9e8a6b82b269f01d0dbbc23c3cc",
+    "payload": "btauth/1\ned25519\nPOST\n/generate?stream=false\n341c57448e531310fbbe83f44cea2a5e838bd9e8a6b82b269f01d0dbbc23c3cc\n1752076800000000000\n5FA9nQDVg267DEd8m1ZypXLBnvN7SFxYwV7ndqSYGiN9TTpu\n5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty",
+    "signature": "0x1a6b631988bf1f7ea093ab9d5acf61f05c316d0b0e428b24b487b75a5f6ee0e1a56a26918fdf871b6cf09437e6588023a4ce423cf622621b2a7feee17612f704",
+    "deterministic": true,
+    "headers": {
+     "X-Bittensor-Version": "1",
+     "X-Bittensor-Hotkey": "5FA9nQDVg267DEd8m1ZypXLBnvN7SFxYwV7ndqSYGiN9TTpu",
+     "X-Bittensor-Receiver": "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty",
+     "X-Bittensor-Nonce": "1752076800000000000",
+     "X-Bittensor-Signature": "0x1a6b631988bf1f7ea093ab9d5acf61f05c316d0b0e428b24b487b75a5f6ee0e1a56a26918fdf871b6cf09437e6588023a4ce423cf622621b2a7feee17612f704",
+     "X-Bittensor-Crypto": "ed25519"
+    }
+   },
+   "verify": {
+    "method": "POST",
+    "target": "/generate?stream=false",
+    "bodyHex": "7b2270726f6d7074223a202268656c6c6f227d",
+    "headers": [
+     [
+      "X-Bittensor-Version",
+      "1"
+     ],
+     [
+      "X-Bittensor-Hotkey",
+      "5FA9nQDVg267DEd8m1ZypXLBnvN7SFxYwV7ndqSYGiN9TTpu"
+     ],
+     [
+      "X-Bittensor-Receiver",
+      "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty"
+     ],
+     [
+      "X-Bittensor-Nonce",
+      "1752076800000000000"
+     ],
+     [
+      "X-Bittensor-Signature",
+      "0x1a6b631988bf1f7ea093ab9d5acf61f05c316d0b0e428b24b487b75a5f6ee0e1a56a26918fdf871b6cf09437e6588023a4ce423cf622621b2a7feee17612f704"
+     ],
+     [
+      "X-Bittensor-Crypto",
+      "ed25519"
+     ]
+    ],
+    "expect": {
+     "result": "accept"
+    }
+   }
+  },
+  {
+   "name": "ed25519-get-empty-body-encoded-target",
+   "description": "GET with no body: the body hash is sha256 of zero bytes. The target keeps its percent-encoding (%2F stays encoded) and its query exactly as sent.",
+   "sign": {
+    "key": "alice-ed25519",
+    "method": "GET",
+    "url": "http://miner.test/v1/a%20b/c%2Fd?x=1&y=%41&z=a+b",
+    "target": "/v1/a%20b/c%2Fd?x=1&y=%41&z=a+b",
+    "bodyHex": "",
+    "nonce": "1752076800000000000",
+    "receiver": "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty",
+    "bodySha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "payload": "btauth/1\ned25519\nGET\n/v1/a%20b/c%2Fd?x=1&y=%41&z=a+b\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\n1752076800000000000\n5FA9nQDVg267DEd8m1ZypXLBnvN7SFxYwV7ndqSYGiN9TTpu\n5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty",
+    "signature": "0x88957adc307fed0b089d57a5594952d1b9d10296e26e66c318a03f162399847687a5d25a8fb95bf640ad937488852b6f645723c2eaee652d41b36a11b28af904",
+    "deterministic": true,
+    "headers": {
+     "X-Bittensor-Version": "1",
+     "X-Bittensor-Hotkey": "5FA9nQDVg267DEd8m1ZypXLBnvN7SFxYwV7ndqSYGiN9TTpu",
+     "X-Bittensor-Receiver": "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty",
+     "X-Bittensor-Nonce": "1752076800000000000",
+     "X-Bittensor-Signature": "0x88957adc307fed0b089d57a5594952d1b9d10296e26e66c318a03f162399847687a5d25a8fb95bf640ad937488852b6f645723c2eaee652d41b36a11b28af904",
+     "X-Bittensor-Crypto": "ed25519"
+    }
+   },
+   "verify": {
+    "method": "GET",
+    "target": "/v1/a%20b/c%2Fd?x=1&y=%41&z=a+b",
+    "bodyHex": "",
+    "headers": [
+     [
+      "X-Bittensor-Version",
+      "1"
+     ],
+     [
+      "X-Bittensor-Hotkey",
+      "5FA9nQDVg267DEd8m1ZypXLBnvN7SFxYwV7ndqSYGiN9TTpu"
+     ],
+     [
+      "X-Bittensor-Receiver",
+      "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty"
+     ],
+     [
+      "X-Bittensor-Nonce",
+      "1752076800000000000"
+     ],
+     [
+      "X-Bittensor-Signature",
+      "0x88957adc307fed0b089d57a5594952d1b9d10296e26e66c318a03f162399847687a5d25a8fb95bf640ad937488852b6f645723c2eaee652d41b36a11b28af904"
+     ],
+     [
+      "X-Bittensor-Crypto",
+      "ed25519"
+     ]
+    ],
+    "expect": {
+     "result": "accept"
+    }
+   }
+  },
+  {
+   "name": "ed25519-binary-body",
+   "description": "PUT with a binary body (every byte value, then invalid UTF-8): the hash is over the raw bytes.",
+   "sign": {
+    "key": "alice-ed25519",
+    "method": "PUT",
+    "url": "http://miner.test/v1/blob",
+    "target": "/v1/blob",
+    "bodyHex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeffc3280a0d00fffe",
+    "nonce": "1752076800000000000",
+    "receiver": "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty",
+    "bodySha256": "9448af6ba399d1455c1885144b08e2523f2adf7dd4377ec17fbbc835d0789ced",
+    "payload": "btauth/1\ned25519\nPUT\n/v1/blob\n9448af6ba399d1455c1885144b08e2523f2adf7dd4377ec17fbbc835d0789ced\n1752076800000000000\n5FA9nQDVg267DEd8m1ZypXLBnvN7SFxYwV7ndqSYGiN9TTpu\n5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty",
+    "signature": "0xe3fa959522babdd5dc81cb4c26659e856dd0b3b275ddf3c53ab9b9eace97b44f5cbe928017b7bb67798a07d6ab975ef82174258c35eed029bc25b454708dc80c",
+    "deterministic": true,
+    "headers": {
+     "X-Bittensor-Version": "1",
+     "X-Bittensor-Hotkey": "5FA9nQDVg267DEd8m1ZypXLBnvN7SFxYwV7ndqSYGiN9TTpu",
+     "X-Bittensor-Receiver": "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty",
+     "X-Bittensor-Nonce": "1752076800000000000",
+     "X-Bittensor-Signature": "0xe3fa959522babdd5dc81cb4c26659e856dd0b3b275ddf3c53ab9b9eace97b44f5cbe928017b7bb67798a07d6ab975ef82174258c35eed029bc25b454708dc80c",
+     "X-Bittensor-Crypto": "ed25519"
+    }
+   },
+   "verify": {
+    "method": "PUT",
+    "target": "/v1/blob",
+    "bodyHex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeffc3280a0d00fffe",
+    "headers": [
+     [
+      "X-Bittensor-Version",
+      "1"
+     ],
+     [
+      "X-Bittensor-Hotkey",
+      "5FA9nQDVg267DEd8m1ZypXLBnvN7SFxYwV7ndqSYGiN9TTpu"
+     ],
+     [
+      "X-Bittensor-Receiver",
+      "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty"
+     ],
+     [
+      "X-Bittensor-Nonce",
+      "1752076800000000000"
+     ],
+     [
+      "X-Bittensor-Signature",
+      "0xe3fa959522babdd5dc81cb4c26659e856dd0b3b275ddf3c53ab9b9eace97b44f5cbe928017b7bb67798a07d6ab975ef82174258c35eed029bc25b454708dc80c"
+     ],
+     [
+      "X-Bittensor-Crypto",
+      "ed25519"
+     ]
+    ],
+    "expect": {
+     "result": "accept"
+    }
+   }
+  },
+  {
+   "name": "ed25519-lowercase-method",
+   "description": "A lowercase method is uppercased in the payload; the server rebuilds it from the received method.",
+   "sign": {
+    "key": "alice-ed25519",
+    "method": "patch",
+    "url": "http://miner.test/v1/items/7?dry_run=1",
+    "target": "/v1/items/7?dry_run=1",
+    "bodyHex": "7b226e616d65223a2278227d",
+    "nonce": "1752076800000000000",
+    "receiver": "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty",
+    "bodySha256": "0229d37e33daae149bf40543a5ce1db4459d10f830d5139279aa2bfd5f6485a1",
+    "payload": "btauth/1\ned25519\nPATCH\n/v1/items/7?dry_run=1\n0229d37e33daae149bf40543a5ce1db4459d10f830d5139279aa2bfd5f6485a1\n1752076800000000000\n5FA9nQDVg267DEd8m1ZypXLBnvN7SFxYwV7ndqSYGiN9TTpu\n5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty",
+    "signature": "0x9d5b6c1fa8c475cafc2b4defe91b241f6a485b22833184e91aff3bf77810b855defec7e107b9ef41657915e80fa367f6140be89905ff785db965a99a1ec30802",
+    "deterministic": true,
+    "headers": {
+     "X-Bittensor-Version": "1",
+     "X-Bittensor-Hotkey": "5FA9nQDVg267DEd8m1ZypXLBnvN7SFxYwV7ndqSYGiN9TTpu",
+     "X-Bittensor-Receiver": "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty",
+     "X-Bittensor-Nonce": "1752076800000000000",
+     "X-Bittensor-Signature": "0x9d5b6c1fa8c475cafc2b4defe91b241f6a485b22833184e91aff3bf77810b855defec7e107b9ef41657915e80fa367f6140be89905ff785db965a99a1ec30802",
+     "X-Bittensor-Crypto": "ed25519"
+    }
+   },
+   "verify": {
+    "method": "patch",
+    "target": "/v1/items/7?dry_run=1",
+    "bodyHex": "7b226e616d65223a2278227d",
+    "headers": [
+     [
+      "X-Bittensor-Version",
+      "1"
+     ],
+     [
+      "X-Bittensor-Hotkey",
+      "5FA9nQDVg267DEd8m1ZypXLBnvN7SFxYwV7ndqSYGiN9TTpu"
+     ],
+     [
+      "X-Bittensor-Receiver",
+      "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty"
+     ],
+     [
+      "X-Bittensor-Nonce",
+      "1752076800000000000"
+     ],
+     [
+      "X-Bittensor-Signature",
+      "0x9d5b6c1fa8c475cafc2b4defe91b241f6a485b22833184e91aff3bf77810b855defec7e107b9ef41657915e80fa367f6140be89905ff785db965a99a1ec30802"
+     ],
+     [
+      "X-Bittensor-Crypto",
+      "ed25519"
+     ]
+    ],
+    "expect": {
+     "result": "accept"
+    }
+   }
+  },
+  {
+   "name": "ed25519-bytes-wrapped-signature",
+   "description": "A signature over <Bytes>payload</Bytes> (what polkadot.js signRaw makes) is refused: btauth/1 signs the raw payload only.",
+   "sign": {
+    "key": "alice-ed25519",
+    "method": "POST",
+    "url": "http://miner.test/generate?stream=false",
+    "target": "/generate?stream=false",
+    "bodyHex": "7b2270726f6d7074223a202268656c6c6f227d",
+    "nonce": "1752076800000000000",
+    "receiver": "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty",
+    "bodySha256": "341c57448e531310fbbe83f44cea2a5e838bd9e8a6b82b269f01d0dbbc23c3cc",
+    "payload": "btauth/1\ned25519\nPOST\n/generate?stream=false\n341c57448e531310fbbe83f44cea2a5e838bd9e8a6b82b269f01d0dbbc23c3cc\n1752076800000000000\n5FA9nQDVg267DEd8m1ZypXLBnvN7SFxYwV7ndqSYGiN9TTpu\n5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty",
+    "signature": "0x1a6b631988bf1f7ea093ab9d5acf61f05c316d0b0e428b24b487b75a5f6ee0e1a56a26918fdf871b6cf09437e6588023a4ce423cf622621b2a7feee17612f704",
+    "deterministic": true,
+    "headers": {
+     "X-Bittensor-Version": "1",
+     "X-Bittensor-Hotkey": "5FA9nQDVg267DEd8m1ZypXLBnvN7SFxYwV7ndqSYGiN9TTpu",
+     "X-Bittensor-Receiver": "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty",
+     "X-Bittensor-Nonce": "1752076800000000000",
+     "X-Bittensor-Signature": "0x1a6b631988bf1f7ea093ab9d5acf61f05c316d0b0e428b24b487b75a5f6ee0e1a56a26918fdf871b6cf09437e6588023a4ce423cf622621b2a7feee17612f704",
+     "X-Bittensor-Crypto": "ed25519"
+    }
+   },
+   "verify": {
+    "method": "POST",
+    "target": "/generate?stream=false",
+    "bodyHex": "7b2270726f6d7074223a202268656c6c6f227d",
+    "headers": [
+     [
+      "X-Bittensor-Version",
+      "1"
+     ],
+     [
+      "X-Bittensor-Hotkey",
+      "5FA9nQDVg267DEd8m1ZypXLBnvN7SFxYwV7ndqSYGiN9TTpu"
+     ],
+     [
+      "X-Bittensor-Receiver",
+      "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty"
+     ],
+     [
+      "X-Bittensor-Nonce",
+      "1752076800000000000"
+     ],
+     [
+      "X-Bittensor-Signature",
+      "0x544108f939f47ba93e01787455a8c07411ebb803c8104c3f45574226488902c9d114c8822b5193824059f13929585e5af693436dacf69c45c90648597849c803"
+     ],
+     [
+      "X-Bittensor-Crypto",
+      "ed25519"
+     ]
+    ],
+    "expect": {
+     "result": "refuse",
+     "kind": "bad_signature"
+    }
+   }
+  },
+  {
+   "name": "ed25519-wrong-hotkey",
+   "description": "X-Bittensor-Hotkey names //Charlie, but //Alice signed: the payload is rebuilt with Charlie as sender and checked against Charlie's key.",
+   "sign": {
+    "key": "alice-ed25519",
+    "method": "POST",
+    "url": "http://miner.test/generate?stream=false",
+    "target": "/generate?stream=false",
+    "bodyHex": "7b2270726f6d7074223a202268656c6c6f227d",
+    "nonce": "1752076800000000000",
+    "receiver": "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty",
+    "bodySha256": "341c57448e531310fbbe83f44cea2a5e838bd9e8a6b82b269f01d0dbbc23c3cc",
+    "payload": "btauth/1\ned25519\nPOST\n/generate?stream=false\n341c57448e531310fbbe83f44cea2a5e838bd9e8a6b82b269f01d0dbbc23c3cc\n1752076800000000000\n5FA9nQDVg267DEd8m1ZypXLBnvN7SFxYwV7ndqSYGiN9TTpu\n5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty",
+    "signature": "0x1a6b631988bf1f7ea093ab9d5acf61f05c316d0b0e428b24b487b75a5f6ee0e1a56a26918fdf871b6cf09437e6588023a4ce423cf622621b2a7feee17612f704",
+    "deterministic": true,
+    "headers": {
+     "X-Bittensor-Version": "1",
+     "X-Bittensor-Hotkey": "5FA9nQDVg267DEd8m1ZypXLBnvN7SFxYwV7ndqSYGiN9TTpu",
+     "X-Bittensor-Receiver": "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty",
+     "X-Bittensor-Nonce": "1752076800000000000",
+     "X-Bittensor-Signature": "0x1a6b631988bf1f7ea093ab9d5acf61f05c316d0b0e428b24b487b75a5f6ee0e1a56a26918fdf871b6cf09437e6588023a4ce423cf622621b2a7feee17612f704",
+     "X-Bittensor-Crypto": "ed25519"
+    }
+   },
+   "verify": {
+    "method": "POST",
+    "target": "/generate?stream=false",
+    "bodyHex": "7b2270726f6d7074223a202268656c6c6f227d",
+    "headers": [
+     [
+      "X-Bittensor-Version",
+      "1"
+     ],
+     [
+      "X-Bittensor-Hotkey",
+      "5DbKjhNLpqX3zqZdNBc9BGb4fHU1cRBaDhJUskrvkwfraDi6"
+     ],
+     [
+      "X-Bittensor-Receiver",
+      "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty"
+     ],
+     [
+      "X-Bittensor-Nonce",
+      "1752076800000000000"
+     ],
+     [
+      "X-Bittensor-Signature",
+      "0x1a6b631988bf1f7ea093ab9d5acf61f05c316d0b0e428b24b487b75a5f6ee0e1a56a26918fdf871b6cf09437e6588023a4ce423cf622621b2a7feee17612f704"
+     ],
+     [
+      "X-Bittensor-Crypto",
+      "ed25519"
+     ]
+    ],
+    "expect": {
+     "result": "refuse",
+     "kind": "bad_signature"
+    }
+   }
+  },
+  {
+   "name": "ed25519-bad-signature",
+   "description": "The first signature byte is flipped.",
+   "sign": {
+    "key": "alice-ed25519",
+    "method": "POST",
+    "url": "http://miner.test/generate?stream=false",
+    "target": "/generate?stream=false",
+    "bodyHex": "7b2270726f6d7074223a202268656c6c6f227d",
+    "nonce": "1752076800000000000",
+    "receiver": "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty",
+    "bodySha256": "341c57448e531310fbbe83f44cea2a5e838bd9e8a6b82b269f01d0dbbc23c3cc",
+    "payload": "btauth/1\ned25519\nPOST\n/generate?stream=false\n341c57448e531310fbbe83f44cea2a5e838bd9e8a6b82b269f01d0dbbc23c3cc\n1752076800000000000\n5FA9nQDVg267DEd8m1ZypXLBnvN7SFxYwV7ndqSYGiN9TTpu\n5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty",
+    "signature": "0x1a6b631988bf1f7ea093ab9d5acf61f05c316d0b0e428b24b487b75a5f6ee0e1a56a26918fdf871b6cf09437e6588023a4ce423cf622621b2a7feee17612f704",
+    "deterministic": true,
+    "headers": {
+     "X-Bittensor-Version": "1",
+     "X-Bittensor-Hotkey": "5FA9nQDVg267DEd8m1ZypXLBnvN7SFxYwV7ndqSYGiN9TTpu",
+     "X-Bittensor-Receiver": "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty",
+     "X-Bittensor-Nonce": "1752076800000000000",
+     "X-Bittensor-Signature": "0x1a6b631988bf1f7ea093ab9d5acf61f05c316d0b0e428b24b487b75a5f6ee0e1a56a26918fdf871b6cf09437e6588023a4ce423cf622621b2a7feee17612f704",
+     "X-Bittensor-Crypto": "ed25519"
+    }
+   },
+   "verify": {
+    "method": "POST",
+    "target": "/generate?stream=false",
+    "bodyHex": "7b2270726f6d7074223a202268656c6c6f227d",
+    "headers": [
+     [
+      "X-Bittensor-Version",
+      "1"
+     ],
+     [
+      "X-Bittensor-Hotkey",
+      "5FA9nQDVg267DEd8m1ZypXLBnvN7SFxYwV7ndqSYGiN9TTpu"
+     ],
+     [
+      "X-Bittensor-Receiver",
+      "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty"
+     ],
+     [
+      "X-Bittensor-Nonce",
+      "1752076800000000000"
+     ],
+     [
+      "X-Bittensor-Signature",
+      "0x1b6b631988bf1f7ea093ab9d5acf61f05c316d0b0e428b24b487b75a5f6ee0e1a56a26918fdf871b6cf09437e6588023a4ce423cf622621b2a7feee17612f704"
+     ],
+     [
+      "X-Bittensor-Crypto",
+      "ed25519"
+     ]
+    ],
+    "expect": {
+     "result": "refuse",
+     "kind": "bad_signature"
+    }
+   }
+  },
+  {
+   "name": "nonce-at-max-age",
+   "description": "The nonce is exactly 10 s before now: still fresh (the limit is inclusive).",
+   "sign": {
+    "key": "alice-ed25519",
+    "method": "GET",
+    "url": "http://miner.test/v1/models",
+    "target": "/v1/models",
+    "bodyHex": "",
+    "nonce": "1752076790000000000",
+    "receiver": "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty",
+    "bodySha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "payload": "btauth/1\ned25519\nGET\n/v1/models\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\n1752076790000000000\n5FA9nQDVg267DEd8m1ZypXLBnvN7SFxYwV7ndqSYGiN9TTpu\n5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty",
+    "signature": "0xcc698f35798d5f7f5f7961d8b23094fec5b3bc01e66355a30f9abf9914d623952dc9e764cd3549bbb87b3e63497951b96f122badc114d56dd03f6a00e0e1e90f",
+    "deterministic": true,
+    "headers": {
+     "X-Bittensor-Version": "1",
+     "X-Bittensor-Hotkey": "5FA9nQDVg267DEd8m1ZypXLBnvN7SFxYwV7ndqSYGiN9TTpu",
+     "X-Bittensor-Receiver": "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty",
+     "X-Bittensor-Nonce": "1752076790000000000",
+     "X-Bittensor-Signature": "0xcc698f35798d5f7f5f7961d8b23094fec5b3bc01e66355a30f9abf9914d623952dc9e764cd3549bbb87b3e63497951b96f122badc114d56dd03f6a00e0e1e90f",
+     "X-Bittensor-Crypto": "ed25519"
+    }
+   },
+   "verify": {
+    "method": "GET",
+    "target": "/v1/models",
+    "bodyHex": "",
+    "headers": [
+     [
+      "X-Bittensor-Version",
+      "1"
+     ],
+     [
+      "X-Bittensor-Hotkey",
+      "5FA9nQDVg267DEd8m1ZypXLBnvN7SFxYwV7ndqSYGiN9TTpu"
+     ],
+     [
+      "X-Bittensor-Receiver",
+      "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty"
+     ],
+     [
+      "X-Bittensor-Nonce",
+      "1752076790000000000"
+     ],
+     [
+      "X-Bittensor-Signature",
+      "0xcc698f35798d5f7f5f7961d8b23094fec5b3bc01e66355a30f9abf9914d623952dc9e764cd3549bbb87b3e63497951b96f122badc114d56dd03f6a00e0e1e90f"
+     ],
+     [
+      "X-Bittensor-Crypto",
+      "ed25519"
+     ]
+    ],
+    "expect": {
+     "result": "accept"
+    }
+   }
+  },
+  {
+   "name": "nonce-expired",
+   "description": "The nonce is 10 s and 1 ns before now.",
+   "sign": {
+    "key": "alice-ed25519",
+    "method": "GET",
+    "url": "http://miner.test/v1/models",
+    "target": "/v1/models",
+    "bodyHex": "",
+    "nonce": "1752076789999999999",
+    "receiver": "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty",
+    "bodySha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "payload": "btauth/1\ned25519\nGET\n/v1/models\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\n1752076789999999999\n5FA9nQDVg267DEd8m1ZypXLBnvN7SFxYwV7ndqSYGiN9TTpu\n5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty",
+    "signature": "0x3176f472b7d9996d3797c4312b6f857de808bb390d81d5548186771624e8c09e34210719ac75f58bd33b2e79461ca10e695ec2fc18c7dd3d97e30116ded02b01",
+    "deterministic": true,
+    "headers": {
+     "X-Bittensor-Version": "1",
+     "X-Bittensor-Hotkey": "5FA9nQDVg267DEd8m1ZypXLBnvN7SFxYwV7ndqSYGiN9TTpu",
+     "X-Bittensor-Receiver": "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty",
+     "X-Bittensor-Nonce": "1752076789999999999",
+     "X-Bittensor-Signature": "0x3176f472b7d9996d3797c4312b6f857de808bb390d81d5548186771624e8c09e34210719ac75f58bd33b2e79461ca10e695ec2fc18c7dd3d97e30116ded02b01",
+     "X-Bittensor-Crypto": "ed25519"
+    }
+   },
+   "verify": {
+    "method": "GET",
+    "target": "/v1/models",
+    "bodyHex": "",
+    "headers": [
+     [
+      "X-Bittensor-Version",
+      "1"
+     ],
+     [
+      "X-Bittensor-Hotkey",
+      "5FA9nQDVg267DEd8m1ZypXLBnvN7SFxYwV7ndqSYGiN9TTpu"
+     ],
+     [
+      "X-Bittensor-Receiver",
+      "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty"
+     ],
+     [
+      "X-Bittensor-Nonce",
+      "1752076789999999999"
+     ],
+     [
+      "X-Bittensor-Signature",
+      "0x3176f472b7d9996d3797c4312b6f857de808bb390d81d5548186771624e8c09e34210719ac75f58bd33b2e79461ca10e695ec2fc18c7dd3d97e30116ded02b01"
+     ],
+     [
+      "X-Bittensor-Crypto",
+      "ed25519"
+     ]
+    ],
+    "expect": {
+     "result": "refuse",
+     "kind": "stale_request"
+    }
+   }
+  },
+  {
+   "name": "nonce-at-max-skew",
+   "description": "The nonce is exactly 2 s after now: still accepted (the skew is inclusive).",
+   "sign": {
+    "key": "alice-ed25519",
+    "method": "GET",
+    "url": "http://miner.test/v1/models",
+    "target": "/v1/models",
+    "bodyHex": "",
+    "nonce": "1752076802000000000",
+    "receiver": "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty",
+    "bodySha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "payload": "btauth/1\ned25519\nGET\n/v1/models\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\n1752076802000000000\n5FA9nQDVg267DEd8m1ZypXLBnvN7SFxYwV7ndqSYGiN9TTpu\n5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty",
+    "signature": "0x83a5882f3002ab019b933b4d13b5618bce9f3fc940c8ae0294a38fa01672c044b33fa0fc94fd23ea9a5a6e800a4b4cd4e69f42e48e4ff72838415b119b87d104",
+    "deterministic": true,
+    "headers": {
+     "X-Bittensor-Version": "1",
+     "X-Bittensor-Hotkey": "5FA9nQDVg267DEd8m1ZypXLBnvN7SFxYwV7ndqSYGiN9TTpu",
+     "X-Bittensor-Receiver": "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty",
+     "X-Bittensor-Nonce": "1752076802000000000",
+     "X-Bittensor-Signature": "0x83a5882f3002ab019b933b4d13b5618bce9f3fc940c8ae0294a38fa01672c044b33fa0fc94fd23ea9a5a6e800a4b4cd4e69f42e48e4ff72838415b119b87d104",
+     "X-Bittensor-Crypto": "ed25519"
+    }
+   },
+   "verify": {
+    "method": "GET",
+    "target": "/v1/models",
+    "bodyHex": "",
+    "headers": [
+     [
+      "X-Bittensor-Version",
+      "1"
+     ],
+     [
+      "X-Bittensor-Hotkey",
+      "5FA9nQDVg267DEd8m1ZypXLBnvN7SFxYwV7ndqSYGiN9TTpu"
+     ],
+     [
+      "X-Bittensor-Receiver",
+      "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty"
+     ],
+     [
+      "X-Bittensor-Nonce",
+      "1752076802000000000"
+     ],
+     [
+      "X-Bittensor-Signature",
+      "0x83a5882f3002ab019b933b4d13b5618bce9f3fc940c8ae0294a38fa01672c044b33fa0fc94fd23ea9a5a6e800a4b4cd4e69f42e48e4ff72838415b119b87d104"
+     ],
+     [
+      "X-Bittensor-Crypto",
+      "ed25519"
+     ]
+    ],
+    "expect": {
+     "result": "accept"
+    }
+   }
+  },
+  {
+   "name": "nonce-future",
+   "description": "The nonce is 2 s and 1 ns after now.",
+   "sign": {
+    "key": "alice-ed25519",
+    "method": "GET",
+    "url": "http://miner.test/v1/models",
+    "target": "/v1/models",
+    "bodyHex": "",
+    "nonce": "1752076802000000001",
+    "receiver": "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty",
+    "bodySha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "payload": "btauth/1\ned25519\nGET\n/v1/models\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\n1752076802000000001\n5FA9nQDVg267DEd8m1ZypXLBnvN7SFxYwV7ndqSYGiN9TTpu\n5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty",
+    "signature": "0xd27725f57a1257787048a7a46b500b5bbc8f6f6d60302ee85df14536d4ef08fe9d6447a694a6cf641dd290af7e0f68708025ffafae9991d3b4bbd35b90810103",
+    "deterministic": true,
+    "headers": {
+     "X-Bittensor-Version": "1",
+     "X-Bittensor-Hotkey": "5FA9nQDVg267DEd8m1ZypXLBnvN7SFxYwV7ndqSYGiN9TTpu",
+     "X-Bittensor-Receiver": "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty",
+     "X-Bittensor-Nonce": "1752076802000000001",
+     "X-Bittensor-Signature": "0xd27725f57a1257787048a7a46b500b5bbc8f6f6d60302ee85df14536d4ef08fe9d6447a694a6cf641dd290af7e0f68708025ffafae9991d3b4bbd35b90810103",
+     "X-Bittensor-Crypto": "ed25519"
+    }
+   },
+   "verify": {
+    "method": "GET",
+    "target": "/v1/models",
+    "bodyHex": "",
+    "headers": [
+     [
+      "X-Bittensor-Version",
+      "1"
+     ],
+     [
+      "X-Bittensor-Hotkey",
+      "5FA9nQDVg267DEd8m1ZypXLBnvN7SFxYwV7ndqSYGiN9TTpu"
+     ],
+     [
+      "X-Bittensor-Receiver",
+      "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty"
+     ],
+     [
+      "X-Bittensor-Nonce",
+      "1752076802000000001"
+     ],
+     [
+      "X-Bittensor-Signature",
+      "0xd27725f57a1257787048a7a46b500b5bbc8f6f6d60302ee85df14536d4ef08fe9d6447a694a6cf641dd290af7e0f68708025ffafae9991d3b4bbd35b90810103"
+     ],
+     [
+      "X-Bittensor-Crypto",
+      "ed25519"
+     ]
+    ],
+    "expect": {
+     "result": "refuse",
+     "kind": "stale_request"
+    }
+   }
+  },
+  {
+   "name": "wrong-receiver",
+   "description": "Signed for //Charlie, sent to a service whose hotkey is //Bob.",
+   "sign": {
+    "key": "alice-sr25519",
+    "method": "POST",
+    "url": "http://miner.test/generate?stream=false",
+    "target": "/generate?stream=false",
+    "bodyHex": "7b2270726f6d7074223a202268656c6c6f227d",
+    "nonce": "1752076800000000000",
+    "receiver": "5FLSigC9HGRKVhB9FiEo4Y3koPsNmBmLJbpXg2mp1hXcS59Y",
+    "bodySha256": "341c57448e531310fbbe83f44cea2a5e838bd9e8a6b82b269f01d0dbbc23c3cc",
+    "payload": "btauth/1\nsr25519\nPOST\n/generate?stream=false\n341c57448e531310fbbe83f44cea2a5e838bd9e8a6b82b269f01d0dbbc23c3cc\n1752076800000000000\n5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY\n5FLSigC9HGRKVhB9FiEo4Y3koPsNmBmLJbpXg2mp1hXcS59Y",
+    "signature": "0x2c713955ccda05ce3af7dd609189dbc29e544f4f54cb432b26267d48c3fc064e2831996f6ca2823f5a0185168c91f69075fc4d30a4c2d9627bead895af459984",
+    "deterministic": false,
+    "headers": {
+     "X-Bittensor-Version": "1",
+     "X-Bittensor-Hotkey": "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY",
+     "X-Bittensor-Receiver": "5FLSigC9HGRKVhB9FiEo4Y3koPsNmBmLJbpXg2mp1hXcS59Y",
+     "X-Bittensor-Nonce": "1752076800000000000",
+     "X-Bittensor-Signature": "0x2c713955ccda05ce3af7dd609189dbc29e544f4f54cb432b26267d48c3fc064e2831996f6ca2823f5a0185168c91f69075fc4d30a4c2d9627bead895af459984"
+    }
+   },
+   "verify": {
+    "method": "POST",
+    "target": "/generate?stream=false",
+    "bodyHex": "7b2270726f6d7074223a202268656c6c6f227d",
+    "headers": [
+     [
+      "X-Bittensor-Version",
+      "1"
+     ],
+     [
+      "X-Bittensor-Hotkey",
+      "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY"
+     ],
+     [
+      "X-Bittensor-Receiver",
+      "5FLSigC9HGRKVhB9FiEo4Y3koPsNmBmLJbpXg2mp1hXcS59Y"
+     ],
+     [
+      "X-Bittensor-Nonce",
+      "1752076800000000000"
+     ],
+     [
+      "X-Bittensor-Signature",
+      "0x2c713955ccda05ce3af7dd609189dbc29e544f4f54cb432b26267d48c3fc064e2831996f6ca2823f5a0185168c91f69075fc4d30a4c2d9627bead895af459984"
+     ]
+    ],
+    "expect": {
+     "result": "refuse",
+     "kind": "wrong_receiver"
+    }
+   }
+  },
+  {
+   "name": "strict-duplicate-header",
+   "description": "X-Bittensor-Signature is sent twice with the same value. Every btauth header must appear exactly once.",
+   "sign": {
+    "key": "alice-sr25519",
+    "method": "POST",
+    "url": "http://miner.test/generate?stream=false",
+    "target": "/generate?stream=false",
+    "bodyHex": "7b2270726f6d7074223a202268656c6c6f227d",
+    "nonce": "1752076800000000000",
+    "receiver": "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty",
+    "bodySha256": "341c57448e531310fbbe83f44cea2a5e838bd9e8a6b82b269f01d0dbbc23c3cc",
+    "payload": "btauth/1\nsr25519\nPOST\n/generate?stream=false\n341c57448e531310fbbe83f44cea2a5e838bd9e8a6b82b269f01d0dbbc23c3cc\n1752076800000000000\n5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY\n5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty",
+    "signature": "0x64c982003aab50b2904ac2f91b34fe1ab823f4ad8eee02aa83569d3be405390d94a76dd2200445b0a2b4292d3285db6f7edc8a34c9cfbb9b0aae4b9d87598e87",
+    "deterministic": false,
+    "headers": {
+     "X-Bittensor-Version": "1",
+     "X-Bittensor-Hotkey": "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY",
+     "X-Bittensor-Receiver": "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty",
+     "X-Bittensor-Nonce": "1752076800000000000",
+     "X-Bittensor-Signature": "0x64c982003aab50b2904ac2f91b34fe1ab823f4ad8eee02aa83569d3be405390d94a76dd2200445b0a2b4292d3285db6f7edc8a34c9cfbb9b0aae4b9d87598e87"
+    }
+   },
+   "verify": {
+    "method": "POST",
+    "target": "/generate?stream=false",
+    "bodyHex": "7b2270726f6d7074223a202268656c6c6f227d",
+    "headers": [
+     [
+      "X-Bittensor-Version",
+      "1"
+     ],
+     [
+      "X-Bittensor-Hotkey",
+      "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY"
+     ],
+     [
+      "X-Bittensor-Receiver",
+      "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty"
+     ],
+     [
+      "X-Bittensor-Nonce",
+      "1752076800000000000"
+     ],
+     [
+      "X-Bittensor-Signature",
+      "0x64c982003aab50b2904ac2f91b34fe1ab823f4ad8eee02aa83569d3be405390d94a76dd2200445b0a2b4292d3285db6f7edc8a34c9cfbb9b0aae4b9d87598e87"
+     ],
+     [
+      "X-Bittensor-Signature",
+      "0x64c982003aab50b2904ac2f91b34fe1ab823f4ad8eee02aa83569d3be405390d94a76dd2200445b0a2b4292d3285db6f7edc8a34c9cfbb9b0aae4b9d87598e87"
+     ]
+    ],
+    "expect": {
+     "result": "refuse",
+     "kind": "malformed_auth"
+    }
+   }
+  },
+  {
+   "name": "strict-0x0X-signature-prefix",
+   "description": "The signature is 0x0X followed by the 128 valid hex digits. Only 0x plus exactly 128 hex digits is accepted.",
+   "sign": {
+    "key": "alice-ed25519",
+    "method": "POST",
+    "url": "http://miner.test/generate?stream=false",
+    "target": "/generate?stream=false",
+    "bodyHex": "7b2270726f6d7074223a202268656c6c6f227d",
+    "nonce": "1752076800000000000",
+    "receiver": "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty",
+    "bodySha256": "341c57448e531310fbbe83f44cea2a5e838bd9e8a6b82b269f01d0dbbc23c3cc",
+    "payload": "btauth/1\ned25519\nPOST\n/generate?stream=false\n341c57448e531310fbbe83f44cea2a5e838bd9e8a6b82b269f01d0dbbc23c3cc\n1752076800000000000\n5FA9nQDVg267DEd8m1ZypXLBnvN7SFxYwV7ndqSYGiN9TTpu\n5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty",
+    "signature": "0x1a6b631988bf1f7ea093ab9d5acf61f05c316d0b0e428b24b487b75a5f6ee0e1a56a26918fdf871b6cf09437e6588023a4ce423cf622621b2a7feee17612f704",
+    "deterministic": true,
+    "headers": {
+     "X-Bittensor-Version": "1",
+     "X-Bittensor-Hotkey": "5FA9nQDVg267DEd8m1ZypXLBnvN7SFxYwV7ndqSYGiN9TTpu",
+     "X-Bittensor-Receiver": "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty",
+     "X-Bittensor-Nonce": "1752076800000000000",
+     "X-Bittensor-Signature": "0x1a6b631988bf1f7ea093ab9d5acf61f05c316d0b0e428b24b487b75a5f6ee0e1a56a26918fdf871b6cf09437e6588023a4ce423cf622621b2a7feee17612f704",
+     "X-Bittensor-Crypto": "ed25519"
+    }
+   },
+   "verify": {
+    "method": "POST",
+    "target": "/generate?stream=false",
+    "bodyHex": "7b2270726f6d7074223a202268656c6c6f227d",
+    "headers": [
+     [
+      "X-Bittensor-Version",
+      "1"
+     ],
+     [
+      "X-Bittensor-Hotkey",
+      "5FA9nQDVg267DEd8m1ZypXLBnvN7SFxYwV7ndqSYGiN9TTpu"
+     ],
+     [
+      "X-Bittensor-Receiver",
+      "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty"
+     ],
+     [
+      "X-Bittensor-Nonce",
+      "1752076800000000000"
+     ],
+     [
+      "X-Bittensor-Signature",
+      "0x0X1a6b631988bf1f7ea093ab9d5acf61f05c316d0b0e428b24b487b75a5f6ee0e1a56a26918fdf871b6cf09437e6588023a4ce423cf622621b2a7feee17612f704"
+     ],
+     [
+      "X-Bittensor-Crypto",
+      "ed25519"
+     ]
+    ],
+    "expect": {
+     "result": "refuse",
+     "kind": "malformed_auth"
+    }
+   }
+  },
+  {
+   "name": "strict-empty-version",
+   "description": "X-Bittensor-Version is present but empty: that is a btauth/1 claim, and it is malformed.",
+   "sign": {
+    "key": "alice-ed25519",
+    "method": "POST",
+    "url": "http://miner.test/generate?stream=false",
+    "target": "/generate?stream=false",
+    "bodyHex": "7b2270726f6d7074223a202268656c6c6f227d",
+    "nonce": "1752076800000000000",
+    "receiver": "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty",
+    "bodySha256": "341c57448e531310fbbe83f44cea2a5e838bd9e8a6b82b269f01d0dbbc23c3cc",
+    "payload": "btauth/1\ned25519\nPOST\n/generate?stream=false\n341c57448e531310fbbe83f44cea2a5e838bd9e8a6b82b269f01d0dbbc23c3cc\n1752076800000000000\n5FA9nQDVg267DEd8m1ZypXLBnvN7SFxYwV7ndqSYGiN9TTpu\n5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty",
+    "signature": "0x1a6b631988bf1f7ea093ab9d5acf61f05c316d0b0e428b24b487b75a5f6ee0e1a56a26918fdf871b6cf09437e6588023a4ce423cf622621b2a7feee17612f704",
+    "deterministic": true,
+    "headers": {
+     "X-Bittensor-Version": "1",
+     "X-Bittensor-Hotkey": "5FA9nQDVg267DEd8m1ZypXLBnvN7SFxYwV7ndqSYGiN9TTpu",
+     "X-Bittensor-Receiver": "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty",
+     "X-Bittensor-Nonce": "1752076800000000000",
+     "X-Bittensor-Signature": "0x1a6b631988bf1f7ea093ab9d5acf61f05c316d0b0e428b24b487b75a5f6ee0e1a56a26918fdf871b6cf09437e6588023a4ce423cf622621b2a7feee17612f704",
+     "X-Bittensor-Crypto": "ed25519"
+    }
+   },
+   "verify": {
+    "method": "POST",
+    "target": "/generate?stream=false",
+    "bodyHex": "7b2270726f6d7074223a202268656c6c6f227d",
+    "headers": [
+     [
+      "X-Bittensor-Version",
+      ""
+     ],
+     [
+      "X-Bittensor-Hotkey",
+      "5FA9nQDVg267DEd8m1ZypXLBnvN7SFxYwV7ndqSYGiN9TTpu"
+     ],
+     [
+      "X-Bittensor-Receiver",
+      "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty"
+     ],
+     [
+      "X-Bittensor-Nonce",
+      "1752076800000000000"
+     ],
+     [
+      "X-Bittensor-Signature",
+      "0x1a6b631988bf1f7ea093ab9d5acf61f05c316d0b0e428b24b487b75a5f6ee0e1a56a26918fdf871b6cf09437e6588023a4ce423cf622621b2a7feee17612f704"
+     ],
+     [
+      "X-Bittensor-Crypto",
+      "ed25519"
+     ]
+    ],
+    "expect": {
+     "result": "refuse",
+     "kind": "malformed_auth"
+    }
+   }
+  },
+  {
+   "name": "strict-absolute-form-target",
+   "description": "The client signed path plus query; the server received the absolute form (as a forward proxy is sent) and reduces it to the same path plus query.",
+   "sign": {
+    "key": "alice-sr25519",
+    "method": "GET",
+    "url": "http://api.heyditto.test/v1/a%20b?x=1",
+    "target": "/v1/a%20b?x=1",
+    "bodyHex": "",
+    "nonce": "1752076800000000000",
+    "receiver": "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty",
+    "bodySha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "payload": "btauth/1\nsr25519\nGET\n/v1/a%20b?x=1\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\n1752076800000000000\n5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY\n5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty",
+    "signature": "0x0a71998049df6b6981ccc1f0069739631981552445d548aa2c50fbc26a894b23602e74ffc52b6d37e09947dffdd4d67e5ab9d7ae48c720f1f39a6ab2a7cb188c",
+    "deterministic": false,
+    "headers": {
+     "X-Bittensor-Version": "1",
+     "X-Bittensor-Hotkey": "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY",
+     "X-Bittensor-Receiver": "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty",
+     "X-Bittensor-Nonce": "1752076800000000000",
+     "X-Bittensor-Signature": "0x0a71998049df6b6981ccc1f0069739631981552445d548aa2c50fbc26a894b23602e74ffc52b6d37e09947dffdd4d67e5ab9d7ae48c720f1f39a6ab2a7cb188c"
+    }
+   },
+   "verify": {
+    "method": "GET",
+    "target": "http://api.heyditto.test/v1/a%20b?x=1",
+    "bodyHex": "",
+    "headers": [
+     [
+      "X-Bittensor-Version",
+      "1"
+     ],
+     [
+      "X-Bittensor-Hotkey",
+      "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY"
+     ],
+     [
+      "X-Bittensor-Receiver",
+      "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty"
+     ],
+     [
+      "X-Bittensor-Nonce",
+      "1752076800000000000"
+     ],
+     [
+      "X-Bittensor-Signature",
+      "0x0a71998049df6b6981ccc1f0069739631981552445d548aa2c50fbc26a894b23602e74ffc52b6d37e09947dffdd4d67e5ab9d7ae48c720f1f39a6ab2a7cb188c"
+     ]
+    ],
+    "expect": {
+     "result": "accept"
+    }
+   }
+  }
+ ]
+}

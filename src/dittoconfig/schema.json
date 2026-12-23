@@ -38,6 +38,12 @@
           "maximum": 1,
           "minimum": 1,
           "description": "Schema version; only 1 is defined"
+        },
+        "review": {
+          "$ref": "#/$defs/Review"
+        },
+        "pentest": {
+          "$ref": "#/$defs/Pentest"
         }
       },
       "additionalProperties": false,
@@ -123,6 +129,69 @@
       "additionalProperties": false,
       "type": "object"
     },
+    "Pentest": {
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "mode": {
+          "type": "string",
+          "enum": [
+            "local_sandbox",
+            "authorized_staging",
+            "authorized_prod_readonly"
+          ]
+        },
+        "authorized_targets": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "fault_modes": {
+          "items": {
+            "type": "string",
+            "enum": [
+              "inputs",
+              "fault_injection",
+              "simulated_env",
+              "concurrency",
+              "tool_api_misuse",
+              "authz_boundary"
+            ]
+          },
+          "type": "array"
+        },
+        "memory_space_kg_id": {
+          "type": "string"
+        },
+        "max_minutes": {
+          "type": "integer",
+          "maximum": 45,
+          "minimum": 1
+        },
+        "max_runs": {
+          "type": "integer",
+          "maximum": 500,
+          "minimum": 1
+        },
+        "scaffold_pr": {
+          "type": "boolean"
+        },
+        "scaffold_dir": {
+          "type": "string"
+        },
+        "stubs": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "additionalProperties": false,
+      "type": "object",
+      "description": "HeyDitto Security Review & Code Augmentation repository opt-in read by the Ditto backend from the default branch."
+    },
     "RepairPolicy": {
       "properties": {
         "maxAttempts": {
@@ -151,6 +220,20 @@
         },
         "defaultEndpoint": {
           "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "type": "object"
+    },
+    "Review": {
+      "properties": {
+        "updates": {
+          "type": "string",
+          "enum": [
+            "live",
+            "final_only"
+          ],
+          "description": "How Ditto Review writes to a pull request: live (default) keeps a progress comment and streams findings; final_only writes once, when the review is published. Read by the Ditto backend from the default branch."
         }
       },
       "additionalProperties": false,

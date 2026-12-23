@@ -347,6 +347,29 @@ test("company setup replaces an old provider and restores provider, picker and m
   } finally { stub.close(); }
 });
 
+test("--unset does not leave a model chosen in Desktop's Ditto picker behind, even after a second setup", async () => {
+  const stub = await startStub({ models: [{ slug: "alpha" }, { slug: "anthropic/claude" }] });
+  STUB_BASE = stub.base;
+  const codexDir = mkdtempSync(path.join(os.tmpdir(), "heyditto-codexapp-home-"));
+  const configDir = mkdtempSync(path.join(os.tmpdir(), "heyditto-codexapp-cfg-"));
+  const configPath = path.join(codexDir, "config.toml");
+  writeFileSync(configPath, 'model = "gpt-6"\n');
+  const choose = () => writeFileSync(configPath, upsertTopLevelString(readFileSync(configPath, "utf8"), "model", "anthropic/claude"));
+  try {
+    for (let i = 0; i < 2; i++) {
+      const setup = await run(["codex-app", "--yes"], codexDir, configDir);
+      assert.equal(setup.status, 0, setup.stderr);
+      choose();
+    }
+    const unset = await run(["codex-app", "--unset"], codexDir, configDir);
+    assert.equal(unset.status, 0, unset.stderr);
+    assert.deepEqual(parseToml(readFileSync(configPath, "utf8")), { model: "gpt-6" });
+    assert.equal(existsSync(path.join(codexDir, "ditto-models.json")), false);
+  } finally {
+    stub.close();
+  }
+});
+
 test("setup keeps a model chosen in the app when the new catalog includes it", async () => {
   const stub = await startStub();
   STUB_BASE = stub.base;
@@ -386,7 +409,8 @@ for (const fixture of [{ catalogStatus: 503 }, { models: [] }]) {
   });
 }
 
-test("a write that fails after the key is minted restores config.toml and revokes the unused key", async () => {
+// root ignores file modes, so the write would succeed.
+test("a write that fails after the key is minted restores config.toml and revokes the unused key", { skip: process.getuid?.() === 0 }, async () => {
   const stub = await startStub();
   STUB_BASE = stub.base;
   const codexDir = mkdtempSync(path.join(os.tmpdir(), "heyditto-codexapp-home-"));

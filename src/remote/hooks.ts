@@ -132,6 +132,7 @@ export function withHookArgs(harness: Harness, args: string[], extra: string[]):
     }
     return [...args, ...extra];
   }
+  if (harness === "gemini") return [...args, ...extra];
   let i = 0;
   while (i < args.length && (args[i] === "exec" || args[i] === "resume")) i += 1;
   return [...args.slice(0, i), ...extra, ...args.slice(i)];

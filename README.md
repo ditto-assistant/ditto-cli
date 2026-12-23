@@ -1,1351 +1,655 @@
-# Ditto CLI
+# HeyDitto CLI
 
-### Personal BYOK Router endpoints and local inference keys
+HeyDitto CLI is from [HeyDitto](https://heyditto.ai), formerly Ditto. [Read the CLI docs](https://heyditto.ai/docs/ditto-cli).
 
-```sh
-heyditto endpoints provider-keys --output json
-heyditto endpoints models gm --output json
-heyditto endpoints create --name "Infinite Disk" --slug infinite-disk \
-  --model gm/gpt-6-luna --billing-mode byok --provider-key <saved-key-UUID>
-heyditto endpoints set infinite-disk --recall off --record off --record-trace off
-heyditto endpoints keys create infinite-disk --key-file /absolute/private/router-key --yes
-```
+Manage your HeyDitto memory graph, Router inference endpoints, coding-agent launches (`claude`, `codex`), HeyDitto Review runs (local and GitHub), connected MCP tools, developer apps, and Teleport capsules.
 
-Provider-key discovery returns only your personal vault's selection metadata,
-never raw credentials. `--provider-key` is repeatable (or comma-separated),
-replaces the selected list, and never accepts an empty list as an implicit
-"all keys". `byok` does not fall back to Ditto-funded providers. Endpoints created
-without an organization are personal; an existing saved default is unchanged
-unless you pass `--default`.
+- **Package**: `@heyditto/cli` (MIT, Node `22+`, installs the `heyditto` binary — **not** `ditto`, which collides with macOS `/usr/bin/ditto`).
 
-`--key-file` (also `--store file --secret /absolute/private/router-key`) requires
-an existing owner-only 0700 parent directory. It creates a new 0600 file without
-overwriting existing files or following symlinks. No plaintext key is printed,
-put in argv, or returned in JSON. Delivery failure revokes the newly minted key.
-Use an endpoint key in your local app, never your management or provider key.
-On Windows use one of the external secret managers instead. Router discovery
-requires the matching server capability; an older server fails explicitly.
+## Install & Updates
 
-`@heyditto/cli` — save, search, fetch, and traverse the [Ditto](https://heyditto.ai) memory graph from the shell.
+Install locally with `npm i @heyditto/cli`. For a global install or a one-time run, use the commands below.
 
 ```bash
 npm install -g @heyditto/cli
-heyditto init --name "NAME_OF_AGENT" --json   # the name is set once, here
-
-heyditto save "I prefer TypeScript over JS for new projects"
-heyditto search "language preferences"
-heyditto fetch <id> --memory-format outline
-heyditto subjects "memory architecture" --top-k 5
-```
-
-## Install
-
-```bash
-npm install -g @heyditto/cli
-# or one-shot via npx
+# or one-shot without global install
 npx -y --package @heyditto/cli heyditto search "what did I say about X"
 ```
 
-The package installs the `heyditto` command. On macOS, `ditto` is Apple’s file-copy utility and is not installed by this package.
+Global npm installs run a bounded, SHA512-verified background update check roughly every 6 hours (skipped for `--help`, `--version`, offline commands, `review local --preview`, Homebrew/Nix/CI/`npx`, or `DITTO_CLI_AUTO_UPDATE=0` / `--no-auto-update`):
 
-The published npm package is **`@heyditto/cli`**. Use the installed `heyditto`
-binary or the scoped `npx --package` form above; the unscoped `heyditto` npm name
-is not our published package.
-
-### Occasional background updates
-
-Eligible global npm installations check for a newer CLI about every six hours
-when invoked. The check and download run quietly in a finite background worker;
-your current command keeps running its selected version. A fully verified update
-takes effect on a later invocation. Help, version, offline and review `--preview`
-commands do not start a network check. JSON stdout is unchanged.
-
-```sh
+```bash
 heyditto self-update status --output json
-heyditto self-update check             # verify and activate for the next invocation
-heyditto self-update disable
-heyditto self-update enable
-heyditto self-update pin               # retain the currently selected version
-heyditto self-update unpin
-DITTO_CLI_AUTO_UPDATE=0 heyditto search "a memory"  # suppress this background check
-DITTO_CLI_PINNED=1 heyditto --version   # run the installed package, bypassing cached updates
+heyditto self-update check             # verify and stage for next invocation
+heyditto self-update disable | enable
+heyditto self-update pin | unpin       # pin currently selected version (or DITTO_CLI_PINNED=1)
 ```
 
-`self-update check` uses the same bounded verification path even when automatic
-checks are disabled, and explicitly activates the verified update for the next
-invocation. A persistent pin still prevents it from installing another
-version. `heyditto --no-auto-update <command>` also suppresses a background check;
-`DISABLE_AUTOUPDATER=1` is supported. Disabling checks retains a validated version
-already selected by an earlier launch (or an explicit manual check). It ignores
-new background candidates, including a worker that finishes publishing after
-disable has acknowledged. Running commands keep their selected version. A pin
-selects its retained version even if a newer update has downloaded concurrently.
-All `self-update` controls run the pinned, previously activated or bundled
-version; they never adopt a staged candidate before executing the control.
-`status` only inspects. `enable` and `unpin` allow a later ordinary launch to
-activate a candidate; `check` can activate only after its explicit manual action.
-An ordinary launch that already selected a version under an enabled policy may
-finish and record that selection after a concurrent disable returns. Disable
-does not restart or undo commands already in progress.
-
-Manual checks return their own worker result in `manualResult`, separately from
-shared last-attempt health. If another worker is active, `check` reports `busy`
-and exits 75; retry it after that worker finishes. A missing or incomplete worker
-result exits nonzero. A concurrent change to shared health cannot turn a blocked
-manual request into a successful check.
-
-Homebrew, Nix and operating-system package locations, project installs, npm
-scripts, CI and ephemeral `npx` executions keep their package-manager version;
-the updater does not replace their files or override their ownership. Historical
-`npm install -g @heyditto/cli@<version>` intent is not recoverable reliably from
-installed npm metadata. Use the persistent pin or `DITTO_CLI_PINNED=1` when that
-global installation must remain exact. Older CLI versions need one normal npm
-upgrade before they have this updater.
-
-Updates are stored under the CLI config directory's `updates/` folder, with
-separate immutable version directories, an atomic candidate pointer and
-append-only activation markers for each
-OS, CPU architecture and libc target. Enable/disable is one shared user
-preference; pins and cached bundles are target-specific. Each control writes its
-own atomic preference file, so concurrent pin and disable commands cannot
-overwrite each other's intent. Relative
-`DITTO_CONFIG_DIR` values are resolved before starting a worker. Every
-root and locked dependency archive is restricted to the public npm registry and
-checked against SHA512 integrity; archive links, unsafe paths and special files
-are rejected. No npm configuration, credentials, project files, install scripts,
-daemon, sudo or command restart is used. Compatible prebuilt PTY packages and
-ordinary executable bits are retained for coding-agent commands.
-
-Each attempt is bounded to 60 seconds plus five seconds of worker cleanup,
-128 MiB downloaded, 512 MiB unpacked and
-50,000 files. Cached versions are retained so active commands can still read
-them; at 2 GiB per target, the updater pauses for manual cleanup instead of deleting a
-potentially active version. Immutable attempt leases also have a metadata cap.
-A crashed attempt blocks at most its six-hour window and never steals another
-worker's live lease. `self-update status` reports the bundled, selected and
-cached versions, eligibility, policy and last result. Invalid selection metadata
-falls back before execution; a cached CLI execution failure is quarantined for
-the next invocation and **never retries the command**.
-
-### macOS command name
-
-Use `heyditto` for the Ditto CLI. Apple’s `/usr/bin/ditto` is a separate file-copy utility. If an older CLI installation left a `ditto` alias, remove that alias or upgrade the package so it no longer shadows Apple’s command.
-
-## Auth
-
-Humans sign in through the browser:
+## Authentication
 
 ```bash
+# Humans: browser device-code flow (auto-switches to headless background polling when stdin is not a TTY)
 heyditto login
-```
+heyditto login --headless --json   # prints tappable URL + code immediately; background worker saves on approval and exits
+heyditto login --stdin < key.txt
 
-This prints a short code, opens `https://heyditto.ai/device` (pre-filled with the
-code), and saves the resulting key to your CLI config directory once you approve
-it. Pass a key as an argument (`heyditto login ditto_mcp_…`), pipe it with
-`--stdin`, or use `--paste` for the older copy-a-key page.
-
-Agents can self-provision without a browser, email, or OTP:
-
-```bash
-heyditto init --json
-```
-
-The command creates a free claimable agent account, stores the key in
-your CLI config directory (defaults to `~/.config/heyditto/cli/config.json`;
-override with `DITTO_CONFIG_DIR`), and prints a claim URL without printing the
-agent key. Humans claim the account later from `claimURL`; agents should share
-that link. The claim token is carried in the query string (`?t=...`).
-
-### Name the agent at init
-
-Decide the agent's name **before** you run `init` and pass it with `--name`:
-
-```bash
+# Agents: self-provision a claimable account (set --name up front; it labels every saved memory)
 heyditto init --name "NAME_OF_AGENT" --json
+
+# Or supply a key via environment
+export DITTO_API_KEY=ditto_mcp_...
+
+# Bittensor: fund a hotkey with SN118 gamma and log in with one command
+# (mints only the shortfall if the on-chain deposit is short, spends at Ditto,
+# waits for credit, and saves the wallet reference, never the key).
+heyditto gamma fund 2 --wallet my_wallet --hotkey my_hotkey
+heyditto gamma fund 2 --wallet my_wallet --hotkey my_hotkey --dry-run
+
+# Or log in directly with a btcli hotkey that already spent SN118 gamma
+# (btauth/1; then search, fetch, chat, and claude work).
+heyditto login --hotkey my_wallet/my_hotkey      # asks to bind to its coldkey, shows the terms
+heyditto chat "hello"
+
+# Binding the hotkey into its coldkey's HeyDitto account needs the COLDKEY's
+# signature over a one-time challenge (valid 10 minutes). Either sign here with
+# the btcli coldkey file (password typed at the terminal, never saved; scripts
+# may set DITTO_COLDKEY_PASSWORD; needs Node.js 24.7+ for an encrypted file):
+heyditto login --hotkey my_wallet/my_hotkey --bind --coldkey-wallet my_wallet
+# ...or sign elsewhere: without --coldkey-wallet, login prints the challenge and
+#   btcli wallet sign --wallet-name my_wallet --no-use-hotkey --message '<challenge>'
+# (at a terminal, paste the signature; otherwise it exits 3 and you run)
+heyditto login --hotkey my_wallet/my_hotkey --bind --bind-challenge <id> --coldkey-signature <hex>
+
+# Sign a browser in with a hotkey login (an API key cannot)
+heyditto login-link --expires 24h                # one-time link
+heyditto login --approve ABCD-EFGH               # a code shown on app.heyditto.ai; needs a terminal
+heyditto logout --all-sessions                   # revoke those browser sessions
+
+# Terms of Service and AI processing notice
+heyditto terms
+heyditto terms accept                            # type I agree; scripts: --accept-terms
 ```
 
-The caller name is set **once, at account creation**, and it labels everything
-the agent saves: after a human claims the account, the agent's memories show up
-in the owner's graph as an *external agent thread* titled by this name. If you
-init without `--name`, the name defaults to `agent` and every memory is
-labeled `agent` — generic and hard to tell apart from other agents.
+## Core Commands
 
-So: use the agent's own name, or a name the user has already chosen, and set it
-up front. Renaming after init is not yet supported from the CLI, so picking the
-right name at init avoids a stuck label.
+Run `heyditto --help` or `heyditto <command> --help` for full flags. Most commands support `--output json` (or `--json`).
 
-### Humans: sign in through the browser
+### Memory & Knowledge Graph
 
 ```bash
-heyditto login
-```
-
-opens the Ditto web app with a one-time device code (sign in with Google, X, Apple
-or GitHub, or create an account), approves it, and hands the key back to the CLI —
-nothing to copy. `heyditto claude` / `heyditto codex` run the same flow
-automatically on first use, and the web page lets you pick or create the
-inference endpoint to launch through, so a fresh machine needs exactly one
-command:
-
-```bash
-npx @heyditto/cli@latest claude --yolo --worktree
-```
-
-You can still paste a key from **https://app.heyditto.ai/mcp/newkey**
-(`heyditto login <key>`, `--paste`, or `--stdin`), or set it in the environment:
-
-```bash
-export DITTO_API_KEY=ditto_mcp_…
-# add to ~/.zshrc / ~/.bashrc to persist
-```
-
-## Commands
-
-```
-heyditto save <content> [--source <s>] [--source-context <c>]
-heyditto search <query>... [--include-public] [--filter-username <u>]
-heyditto fetch <id>... [--memory-format full|outline|blocks]
-heyditto list [--username <u>] [--limit <n>] [--offset <n>] [--source <s>]
-heyditto my-memories [--limit <n>] [--offset <n>] [--source <s>]
-heyditto update <id> [--content <text>|--content-file <path>] [--title <t>]
-             [--source-context <c>] [--edits-json <json>|--edits-file <path>]
-             [--base-revision <n>]
-heyditto publish <id> [--title <t>] [--privacy-mode <mode>]
-heyditto unpublish (--memory-id <id>|--share-id <id>|<id>)
-heyditto delete <memory-id> --confirm
-heyditto subjects <query> [--top-k <n>]
-heyditto subject-edges <subject-id> [--limit <n>] [--min-weight <n>] [--kg <alias>]
-heyditto memories <subject-id>... [--query <q>]
-heyditto network <pair-id> [--limit <n>]
+heyditto save "Project X uses Bun + SolidJS" [--source document --source-context note.md --space <alias>]
+heyditto search "typescript preferences" [--include-public --filter-username <u> --space <alias>]
+heyditto fetch <id>... [--memory-format full|outline|blocks --space <alias>]
+heyditto list [--username <u> --limit <n> --offset <n> --source <s> --space <alias>]
+heyditto my-memories [--limit <n> --source <s> --space <alias>]
+heyditto update <id> [--content <text>|--content-file <path>|--edits-file <path> --base-revision <n> --space <alias>]
+heyditto publish <id> [--title <t> --privacy-mode <mode>]
+heyditto unpublish <id>
+heyditto delete <memory-id> --confirm [--space <alias>]
+heyditto subjects <query> [--top-k <n> --space <alias>]
+heyditto subject-edges <subject-id> [--limit <n> --min-weight <n> --space <alias>]
+heyditto memories <subject-id>... [--query <q> --space <alias>]
+heyditto network <pair-id> [--limit <n> --space <alias>]
 heyditto friends
-heyditto knowledge-graphs
-heyditto graph-sharing (--enable|--disable) [--title <t>] [--description <d>]
-heyditto graphs create <name>
-heyditto graphs list
-heyditto graphs available
-heyditto graphs add <@username>
-heyditto graphs remove <@username>
-heyditto graphs subscribers
-heyditto graphs sharing (--enable|--disable) [--title <t>] [--description <d>]
-heyditto init [--name <name>] [--subscribe <@graph>]... [<@graph>...] [--json]
-heyditto login [<key>] [--paste] [--stdin]
-heyditto endpoints [--set-default <slug>] [--clear-default]
-heyditto apps list [--company <id>]
-heyditto apps create <name> [--gh-secret NAME --repo o/r | --gcp-secret NAME | …]
-heyditto apps show|update|oidc|icon set|origins verify|secret rotate|consent set …
-heyditto apps endpoints list|attach|billing|detach <app> [<endpoint>]
-heyditto receipts [--leg ditto|byok|covered] [--app <app_id>] [--days <n>]
-heyditto claude [options] [-- <claude args>]
-heyditto codex  [options] [-- <codex args>]
-heyditto codex-app [--endpoint <slug>] [--model <id>] [--unset]
-heyditto sessions [--json] [--all]
-heyditto sessions rm <id>
-heyditto session new [<name>...] [--id <id>]
-heyditto session list [--all]
-heyditto session use <id>
-heyditto session current
-heyditto session end
-heyditto agents [--output <format>]
-heyditto logout
-heyditto status [--output <format>]
-heyditto config
-heyditto help [command]
+heyditto spaces create <name...> [--description <text> --parent <alias>|--app <appId>]
+heyditto spaces available | list | add <@user> | remove <@user> | subscribers | sharing   # alias: graphs
 ```
 
-### Help
+### Space files (`files`)
 
-Use `-h` or `--help` globally or after any command:
+Use `heyditto spaces available` to find your Space aliases. With your HeyDitto account login, browse files across agents, read Markdown, HTML or CSV, and copy a specific revision to another Space. Listing, reading and copying stay in the signed-in primary account, even when other accounts are linked. A copy has its own ID. The original and its share link stay in place. Members of the destination Space can access the copy.
 
 ```bash
-heyditto --help
-heyditto search --help
-heyditto graphs add --help
+heyditto files list --space main --query map --output json
+heyditto files read "$id" --space main --all --base-revision 3 > map.html
+heyditto files copy "$id" --space main --to acme/research --base-revision 3
+heyditto files save drafts/plan.md --space acme/research --from plan.md
+heyditto files update "$id" --space main --from map.html --base-revision 3
 ```
 
-### `feedback`
+All commands support `--output json`. List returns up to 25 files by default. Pass `next_cursor` to `--cursor` with the same Space and query to continue. A read returns up to 16 KiB by default. Use `--offset` with the returned `next_offset` and `--base-revision` with the returned `revision` to resume. For a complete export, `--all` buffers up to 25 MiB across at most 512 requests, checking the revision before printing. Redirect text output to preserve exact UTF-8 bytes. Terminal output filters control characters.
 
-Submit a bug report or feature request to the Ditto team. Use a concise report
-without memories, private user content, credentials, or raw tool responses.
+Save and update use HeyDitto’s connected tools for Markdown and HTML. Pass `--from -` to read standard input or `--endpoint <name>` to use a specific Router endpoint. Existing approval rules apply. Save creates a new file even if a path already exists. Update requires the revision you reviewed. If another editor changed it, read the new revision before retrying.
 
-```sh
-heyditto feedback "The search tool timed out twice" --title "Search timeouts" --tool search_memories
-heyditto feedback --file ./report.txt --title "Missing capability" --include-recent-traces
-```
+#### Organize a Space into folders
 
-Recent request diagnostics are omitted by default. The flag opts in for the
-current session; start one with `heyditto session new` to group CLI calls.
-The command submits immediately and reports any server-side refusal.
-
-### `save`
-
-Save a document or note to the user's memory base.
+Space owners, admins and editors can move and rename files into folders. Approve the permission once on the browser consent screen with `heyditto login --permission files:organize`. A moved file keeps its ID, so its transcript, index and citations stay attached.
 
 ```bash
-heyditto save "Project X uses Bun + SolidJS, deployed to Cloud Run"
-heyditto save "$(cat note.md)" --source document --source-context note.md
+heyditto files list --space acme/course --tree
+heyditto files list --space acme/course --folder "Test Course/Module 1"
+heyditto files move "$id" --space acme/course --to "Test Course/Module 1" --dry-run
+heyditto files move "$id" --space acme/course --to "Test Course/Module 1" --name "Lesson 1.mp3" --base-revision 2
+heyditto files organize --space acme/course --suggest > plan.json   # changes nothing
+heyditto files organize --space acme/course --plan plan.json --dry-run
+heyditto files organize --space acme/course --plan plan.json
 ```
 
-### `search`
+`--tree` and `--folder` read every page of the listing (up to 5,000 files). Each move is checked against the file's revision; without `--base-revision` the listed revision is used. A plan is JSON: `{"moves":[{"id":"…","to":"Module 1","name":"optional new name","baseRevision":3}]}`. The whole plan is validated before any move: unknown or repeated files, two files landing on one path, or a destination taken by another file stop it. Moves then run one at a time, and a stale or conflicting move is reported while the rest continue. `--suggest` groups numbered files by their shared name, for example `Premium CD 7 Track 3.mp3` into `Premium CD 7/`, and prints a plan to review and edit.
 
-Semantic search across memories. Multiple positional args become an array of queries.
-Use `--include-public` to also search public DittoHub memories, optionally scoped
-with `--filter-username <u>`.
+### HeyDitto Router Endpoints, BYOK & Keys
 
 ```bash
-heyditto search "typescript preferences"
-heyditto search "typescript" "language choices"
-heyditto search "launch notes" --include-public --filter-username peyton
+heyditto endpoints [--set-default <slug> | --clear-default]
+heyditto endpoints provider-keys --output json
+heyditto endpoints models gm --output json
+heyditto endpoints create --name "My Endpoint" --slug my-endpoint \
+  --model gm/gpt-6-luna --billing-mode byok --provider-key <saved-key-UUID>
+heyditto endpoints set my-endpoint --recall off --record off --record-trace off
+heyditto endpoints keys create my-endpoint --key-file /abs/private/router-key --yes   # 0700 dir, 0600 new file, no stdout print
+heyditto keys list | providers | set | enable | disable | remove | validate
+heyditto receipts [--leg ditto|byok|covered --app <app_id> --days <n>]
 ```
 
-### `review`
+`byok` never falls back to HeyDitto-funded providers; `--key-file` refuses symlinks/existing files and revokes the key on write failure.
 
-#### Review a working diff before opening a PR
-
-```sh
-heyditto review local --preview
-heyditto review local --staged --profile quick --org omniaura
-heyditto review local --base main --context-file .tmp/task.md --output json
-heyditto review local-status <run-id> --org omniaura
-heyditto review local-cancel <run-id> --org omniaura
-```
-
-`local` uses your existing login and selected organization, and the current
-checkout's GitHub origin identifies its configured Review repository. Override
-that mapping with `--repository owner/name`, or the checkout with `--directory`.
-The backend must support local Review runs and the repository must be enabled.
-The same permissions and spending policy as manual PR reviews apply.
-
-The default reviews staged, unstaged and eligible untracked changes. `--staged`
-reviews the index bytes, including when a file also has unstaged edits.
-`--base main` includes branch and working changes since the merge base with
-`main`. It cannot be combined with `--staged`. No commit, push, PR or index
-mutation is required.
-
-`--preview` is offline: it shows the selected paths, snapshot digest, file and
-byte counts, exclusions and omitted context without logging in or uploading.
-Running without `--preview` uploads the selected source changes and bounded
-surrounding tracked source to Ditto Review, which uses the existing independent
-review and verification engine. The immutable snapshot is limited to 16 MiB of
-decoded source and 4096 files per tree. Every eligible changed file must fit;
-nearby surrounding files fill the remaining budget. Binary files, symlinks and
-submodules are recorded as skipped rather than followed or executed.
-Git paths must be valid UTF-8. Unsupported path encodings abort capture before
-upload rather than changing path identity or silently omitting changes.
-
-Choose `quick` (default), `standard` or `deep`. The service returns the effective
-time and budget ceilings; queue and capture time are additional. These profiles
-are effort policies, not measured speed guarantees. `--timeout` bounds the
-whole CLI operation and requests cancellation when it expires. Ctrl-C also
-requests cancellation; use the printed run ID to inspect or cancel a run later.
-An uncertain admission is identified by its request ID and is never retried
-automatically. Use the printed recovery command with `--request-id <uuid>` to
-recover that same admission. The server reuses the original run for identical
-input and refuses changes to the source snapshot, profile or context under that
-ID, so this recovery does not start another paid attempt.
-
-Readable and JSON results identify the reviewed snapshot, findings, coverage,
-cost receipts and whether the current working tree still matches. Partial
-reviews return a nonzero exit code. Bounded surrounding context is stated
-explicitly; "no findings in reviewed scope" is not an assertion that the
-checkout is bug-free. Results are unpublished local reviews and post nothing
-to GitHub. Organization learning-memory and complete hosted repository-policy
-parity remain separate capabilities and are not implied by this command.
-
-Manage Ditto Review and follow reviews with `heyditto`.
-Commands use your selected organization (`orgs use`) or `--org`; without one,
-they use your personal workspace. Repositories must already be set up for
-Review. Workspace membership and manager permissions are enforced by the API.
+### Coding Agents, Profiles & `.ditto/` Config
 
 ```bash
-heyditto review repos --org omniaura
-heyditto review set ditto-assistant/console --max-minutes 20 --org omniaura
-heyditto review pulls ditto-assistant/console --org omniaura
-heyditto review start ditto-assistant/console 88 --org omniaura --watch
-heyditto review runs ditto-assistant/console --org omniaura --output json
-heyditto review status <run-id> --org omniaura --output json
-heyditto review watch <run-id> --org omniaura --interval 10 --timeout 3600
-heyditto review retry <run-id> --org omniaura
-heyditto review cancel <run-id> --org omniaura
+heyditto claude [options] [-- <claude args>]   # routes Claude Code through a HeyDitto Router endpoint
+heyditto codex  [options] [-- <codex args>]    # routes Codex through a HeyDitto Router endpoint
+heyditto antigravity [options] [-- <agy args>] # routes Antigravity CLI (agy) through HeyDitto Router (any model), --cliproxy, or --mcp-only subscription (alias: agy)
+heyditto codex-app [--endpoint <slug> --model <id> --unset]
+heyditto profile ...                           # named endpoint profiles
+heyditto session new|list|use|current|end      # explicit MCP session bookkeeping
+heyditto sessions [--json --all] | rm <id>
+heyditto agents [--space <alias>] | threads | send <msg> | message <id> | archive|restore <id...>
+heyditto harnesses [--json] [--project <dir>]  # harnesses, sign-ins, inference routes and models on this machine
+heyditto host --project <dir> [--project …]    # let HeyDitto start coding sessions here (until Ctrl+C)
 ```
 
-Skip entire PRs from the console's repository settings or a JSON policy file:
+`heyditto codex-app` connects Codex Desktop (ChatGPT.app) to a Router endpoint. It saves a key and loads the full model picker, with no change to the endpoint's settings, so organization members can run it too. Quit Desktop first, then reopen it and pick a model. The picker is a local snapshot: run the command again to refresh it. It shares `~/.codex` with the Codex CLI, so a bare `codex` run uses the same endpoint. `--dry-run` previews the changes and `--unset` restores the previous login and settings.
 
-```sh
-heyditto review set owner/repo --skip-rules-file rules.json --org omniaura
-heyditto review repos --org omniaura --output json
-heyditto review set owner/repo --clear-skip-rules --org omniaura
-```
+Cloud agents and workflows can list your machines, see what each can run (`heyditto harnesses --json`), and start a session on one with a chosen harness, model and inference route: HeyDitto Router (credits), a local CLIProxy, or the harness's own sign-in. Run `heyditto host` on a machine to allow that; HeyDitto Desktop does the same with its bundled heyditto when you turn it on. See [docs/remote-session-start.md](docs/remote-session-start.md).
 
-The JSON object accepts `headBranches`, `baseBranches`, `titles`, `authors`, and `labels` arrays, plus `bots` (boolean). For example, `{"authors":["dependabot[bot]"],"titles":["chore(i18n):*"],"labels":["skip-review"]}`. Any match excludes the PR. `*` spans any text including slashes; `?` matches one character; brackets and all other characters are literal. Authors and labels ignore case; branches and titles match case. Each list permits 50 patterns of up to 200 UTF-8 bytes. Empty rules skip nothing, and bots are included by default. Rules skip automatic reviews. An explicit `heyditto review start`, console Review now/retry, or authorized `@ditto review` request overrides skip rules for that review, without changing the saved policy. Settings writes preserve the policy and use the repository revision to refuse concurrent edits. This requires a backend that returns `skipRules`; an unsupported backend is reported as a failed save.
+Repositories can commit `.ditto/config.toml`, `.ditto/endpoints/<name>.toml` (schema in `src/dittoconfig/schema.json`) and `.ditto/workflows/<slug>.toml` (see [Workflows](#workflows-workflows-and-dittoworkflows)) to pin default Router endpoints, prompt files, `[review]` defaults, and `claude_hooks`. See [docs/t3-code.md](docs/t3-code.md), [docs/claude-hooks.md](docs/claude-hooks.md), [docs/claude-channel-approval.md](docs/claude-channel-approval.md), and [docs/claude-remote-input.md](docs/claude-remote-input.md).
 
-`start` reviews the PR's current head using the repository's saved budget and
-settings. Starting a previously completed head requests another paid attempt.
-`retry` can reuse a stored result after publication failure; other eligible
-retries can spend a new per-run budget. It does not raise any budget or enable
-a paused repository. `cancel` requests cancellation; a running review stops
-asynchronously, and a review already being published may refuse cancellation.
-
-`runs` lists the API's recent workspace runs; `status --output json` includes findings and
-prior attempts. `watch` polls without starting, retrying, or cancelling the run.
-It stops on completion, partial coverage, failure, cancellation, skip, or
-supersession. Failed runs and timeouts return a nonzero exit code. A partial
-review remains partial even though the command succeeds. A timeout or Ctrl-C
-only stops the local watcher; use `cancel` to stop the server review.
-`--output json` prints one final JSON document, with watch progress on stderr.
-
-The lifecycle commands require a backend with CLI-key access to Review run
-and PR routes. On an older backend they return an authentication refusal;
-upgrading the CLI alone cannot enable those routes.
-
-### `fetch`
-
-Fetch memory content for private pair ids or public share ids. The default
-`--memory-format full` returns the full body. Use `outline` to get stable block
-ids before a structured `update`, or `blocks` when you need each block body.
+### Workflows (`workflows`) and `.ditto/workflows/`
 
 ```bash
-heyditto fetch 3a1084ae-235a-433d-9493-2335a0dfeb57
-heyditto fetch 3a1084ae-235a-433d-9493-2335a0dfeb57 --memory-format outline --output json
+heyditto workflows [list] [--space <alias>]              # NAME, SCHEDULE, STATE, LAST RUN
+heyditto workflows get|runs|pause|resume <id|name> [--space <alias>]
+heyditto workflows run <id|name> [--input k=v ...] [--inputs-json '{"k":"v"}']
+heyditto workflows apply .ditto/workflows/<slug>.toml [--dry-run]
+heyditto workflows run-info <run-id> [--space <alias>]
+heyditto workflows output <run-id> [--step <step>] [--page 1 | --offset 0] [--page-size 4000]
+heyditto workflows preview <id|name> [--simulate] [--inputs-json '{}']
+heyditto workflows cancel <run-id> [--reason <text>]
+heyditto workflows retry <run-id>
+heyditto workflows restart <run-id> [--step <step>] [--inputs-json '{}']
+heyditto workflows triggers <id|name>
+heyditto workflows test-trigger <id|name> <trigger-id> [--payload '{}']
+heyditto workflows delete-trigger <id|name> <trigger-id> --confirm
+heyditto workflows clone <id|name> <new-name>
+heyditto workflows resolve <action-id> --decision approve|decline
+heyditto workflows access <workflow-id>
+heyditto workflows set-access <workflow-id> --agent <id> --role runner --confirm
+heyditto workflows types [--space <alias>] [--names a,b] [--out <file>]   # .d.ts for script steps
+heyditto repo apply [--dry-run] [--json]                 # endpoints, then every workflow
 ```
 
-### `list`
+Each command is a thin front end over a HeyDitto MCP tool (`list_workflows`, `get_workflow`, `list_workflow_runs`, `run_workflow`, `set_workflow_paused`, `apply_workflow`); `--output json` prints the tool's result. A repository can declare workflows in `.ditto/workflows/<slug>.toml`. `heyditto repo apply` plans every workflow with `apply_workflow` (`dry_run = true`) before it writes anything, endpoints included, then upserts each one by slug; re-applying an unchanged file writes nothing. `managed = false` files are skipped. `repo validate` checks these files and `repo show` lists them. Workflows are not part of the `.ditto` config digest.
 
-List saved memories, or public DittoHub publishes for a username.
+```toml
+managed = true                      # default true; false = skipped by repo apply
+name = "Weekly digest"              # required, 1-120 chars
+slug = "weekly-digest"              # default: file basename; ^[a-z0-9][a-z0-9-]{0,62}$
+description = "Monday-morning digest of last week"
+# space = "acme/research"          # omit for personal; a workflow cannot move spaces
+enabled = true                      # false = saved but paused
+
+[schedule]                          # omit the table for a manual-only workflow
+cron = "0 9 * * 1"                  # required when [schedule] is present
+timezone = "UTC"
+
+[[steps]]                           # 1-20 steps, run in order
+key = "digest"                      # ^[a-z0-9_-]{1,40}$, unique
+name = "Write the digest"
+kind = "agentic"                    # agentic (default) | script (takes script = "...")
+goal_file = "prompts/weekly-digest.md"     # OR goal = "..."; exactly one, <= 32 KiB
+model = "claude-sonnet-5-5"
+allowed_tools = ["search_memories", "search_web", "notify_me"]   # `heyditto workflows types` lists yours
+# auto_approve_tools = ["..."]     # tools that would wait for approval; a subset of allowed_tools
+timeout_seconds = 1500
+max_tool_calls = 150
+max_turns = 30
+# budget_millicents = 50000
+```
+
+Unknown keys fail. `goal_file` is relative to `.ditto/` and must resolve (symlinks included) inside it; its contents are sent as the step's `goal`. `auto_approve_tools` in the reviewed file is the consent for unattended runs. Credential-named keys and token-shaped text in goals and scripts are refused.
+
+`[schedule]` takes `cron` (with an optional `timezone`), `event = true` (the workflow runs when a signed webhook or GitHub event arrives), or `manual = true`. Any step can carry `condition = { key = "...", op = "...", value = "..." }` to run only when it holds; `otherwise = "stop"` ends the run instead of skipping the step.
+
+#### Decision steps (`kind = "decision"`)
+
+A decision step asks a model one question with no tools and answers in a fixed shape; the workflow branches on the answer. Fetch what it decides from in an earlier step.
+
+```toml
+[[steps]]
+key = "fetch"
+name = "Fetch the newest report"
+kind = "script"
+script_file = "workflows/fetch-report.ts"
+
+[[steps]]
+key = "triage"                       # its answer is read as triage.<field>
+name = "Worth acting on?"
+kind = "decision"
+goal = "Is this report worth acting on, and what kind of report is it?"
+[steps.output_schema]                # required: a JSON Schema object
+type = "object"
+required = ["worth_acting", "category", "reason"]
+properties.worth_acting = { type = "boolean" }
+properties.category = { type = "string", enum = ["spam", "abuse", "actionable", "other"] }
+properties.reason = { type = "string" }
+
+[[steps]]
+key = "close"
+name = "Close it as spam"
+goal = "Close the report as spam."
+allowed_tools = ["close_report"]
+
+[[steps]]
+key = "file"
+name = "File an issue"
+goal = "File an issue for the report, using triage.reason."
+allowed_tools = ["create_issue"]
+
+[[edges]]
+from = "fetch"
+to = "triage"
+
+[[edges]]
+from = "triage"
+to = "close"
+kind = "branch"
+guard = { key = "triage.category", op = "equals", value = "spam" }
+
+[[edges]]
+from = "triage"
+to = "file"
+kind = "branch"
+guard = { key = "triage.worth_acting", op = "truthy" }
+```
+
+With `[[edges]]` the workflow is a graph with exactly those edges (kinds `seq`, the default, `branch`, `parallel` and `loop_back` with `max_iterations`); without it the steps run in order. A decision's guarded out-edges are tried in order and the first that holds wins; at most one out-edge without a guard is its default, and leaving it out means "none of these" does nothing. A guard must read the decision's own declared fields, an `equals`/`not_equals` value must be one of the field's `enum` values, and a true/false field compares with `true` or `false`; `repo validate` checks this offline. When the model's answer does not fit `output_schema`, no branch runs. A decision has no `allowed_tools` or `auto_approve_tools`.
+
+When an event starts the workflow, the decision reads that event, and whoever sends it writes what it judges. If a step on one of its branches can send, change or delete something without asking (`auto_approve_tools`), `repo apply` prints a `warning:` line under that workflow; the apply still goes through.
+
+#### TypeScript script steps (`script_file`)
+
+A `kind = "script"` step runs synchronous JavaScript in HeyDitto's sandbox: tools are methods on the global `tools` (alias `mcp`), the step's input is the global `context`, and a top-level `return` sets the step's output. Instead of an inline `script = "..."`, a step can name a file with `script_file` (exactly one of the two). It resolves like `goal_file`: relative to `.ditto/`, and it must stay inside it.
+
+- A `.js` file is sent as `script` unchanged.
+- A `.ts` file is a module whose **default export is the step function**. `heyditto` erases the types with Node's built-in `stripTypeScriptTypes` and turns the default export into the step body. Type-only imports and exports (`import type`, `export type`, interfaces) are fine. A runtime `import`, any other `export`, a missing default export, an `async` step function, and TypeScript that needs code generation (`enum`, `namespace`, parameter properties) are validation errors. Types are replaced by whitespace, so a runtime error's line number points into the `.ts` file.
+
+```toml
+[[steps]]
+key = "recall"
+name = "Recall last week"
+kind = "script"
+script_file = "workflows/recall-week.ts"
+allowed_tools = ["search_memories"]
+```
+
+```ts
+// .ditto/workflows/recall-week.ts
+interface Ctx { since?: string }
+
+export default function main(context: Ctx) {
+  const r = tools.search_memories({ queries: ["what I worked on"], since: context?.since ?? "7 days ago" });
+  console.log("recalled");
+  return { memories: r };
+}
+```
+
+is sent as (spaces where the types were; the comment and the now-blank `interface` line stay too):
+
+```js
+function main(context     ) {
+  const r = tools.search_memories({ queries: ["what I worked on"], since: context?.since ?? "7 days ago" });
+  console.log("recalled");
+  return { memories: r };
+}
+const __step = main;
+return __step(typeof context === 'undefined' ? undefined : context);
+```
+
+Run controls use the signed-in operator's permissions and the server's feature flags.
+Use `preview --simulate` for rehearsal. Retrying, restarting, approving or delivering
+a test event can run tools and incur charges. A clone starts without copied
+auto-approvals. Access changes require a personal connection and explicit
+`--confirm`. Run output may contain private data. Page through it in the same
+space as the original run and avoid forwarding it to shared logs.
+
+`heyditto workflows types` generates declarations for the tools those globals expose from the `list_workflow_tools` MCP tool: `declare const tools: DittoWorkflowTools` and `mcp`, one typed method per tool (JSON Schema parameters mapped to TypeScript, with the description, `@returns` and an approval note), a generic `tools.call(name, args)`, and `console.log`. `context` is not declared globally; type it as the step function's parameter. `--names` limits the output to some tools (an unknown name exits 1), `--space` lists the tools a space's workflows can use, and `--out` writes the file instead of stdout. The output has no timestamp, so regenerating it is diff-free. Typecheck the steps with a tsconfig that includes the generated file and leaves out DOM and Node types:
 
 ```bash
-heyditto list --limit 10
-heyditto list --username peyton --limit 10 --output json
-heyditto my-memories --source cli --limit 10 --output json
+heyditto workflows types --names search_memories,search_web,notify_me --out .ditto/workflows/ditto-tools.d.ts
+npx tsc -p .ditto/workflows
 ```
 
-`my-memories` is the CLI wrapper for `list_my_memories`. It only lists your
-saved memories, while `list --username <u>` can switch to public DittoHub
-publishes for another user.
+```jsonc
+// .ditto/workflows/tsconfig.json
+{
+  "compilerOptions": {
+    "noEmit": true,
+    "strict": true,
+    "target": "es2022",
+    "module": "es2022",
+    "lib": ["es2022"],
+    "types": []
+  },
+  "include": ["./**/*.ts", "./ditto-tools.d.ts"]
+}
+```
 
-### `update`
+### HeyDitto Review (`review`)
 
-Edit a saved memory in place. Replace the full body with `--content` or
-`--content-file`, or use block edits after fetching `--memory-format outline`.
-Block edits require the current revision returned by `save` or a previous
-`update`.
+#### Local pre-PR review (`review local`)
 
 ```bash
-heyditto update <memory-id> --content-file revised.md --output json
-heyditto fetch <memory-id> --memory-format outline --output json
-heyditto update <memory-id> --edits-file edits.json --base-revision 3 --output json
+heyditto review local --preview                                    # offline: changedPaths, byte/file counts, digest
+heyditto review local --base origin/main --profile standard --org acme --gate --output json
+heyditto review local --staged --profile quick --org acme
+heyditto review local-status <run-id> --org acme
+heyditto review local-cancel <run-id> --org acme
 ```
 
-### `publish` / `unpublish`
+- Snapshots are bounded to 16 MiB decoded source / 4,096 files per tree, post nothing to GitHub, and never mutate git state.
+- Uncertain admissions print a recovery `--request-id <uuid>`; re-running with the identical snapshot/profile/context reuses the original run without double billing.
+- **`recommendation`** (fail-closed):
+  - `approve` only on a `completed` run with a well-formed findings list, every changed file covered on every lens, no undecided withheld candidate, a working tree matching the reviewed snapshot, and no blocking finding (`low`/`info`/`nit` do not block; bounded surrounding context is reported in `reasons` and does not block).
+  - `changes` when a completed or partial run has a blocking finding.
+  - `none` for failed, partial, cancelled, skipped, superseded, timed-out, interrupted, malformed, budget-exhausted, or unverifiable runs (never approval).
+  - `--gate` exit codes: `0` approve, `2` changes, `1` no recommendation (`124` timeout, `130`/`143` interrupt).
 
-Publish a saved memory to the user's public DittoHub profile, or disable an
-existing share without deleting the private memory.
+#### Hosted PR review management
 
 ```bash
-heyditto publish <memory-id> --title "Launch notes" --privacy-mode scan_and_block --output json
-heyditto unpublish --share-id abc123def4 --output json
+heyditto review repos --org acme
+heyditto review pulls owner/repo --org acme
+heyditto review start owner/repo <pr> --org acme --watch
+heyditto review runs owner/repo --org acme --output json
+heyditto review status|watch|retry|cancel <run-id> --org acme
+heyditto review set owner/repo --max-minutes 20 --skip-rules-file rules.json --org acme
+heyditto review set owner/repo --mode suggest --org acme   # autofix off: comments only
+heyditto review set owner/repo --mode autofix --org acme   # HeyDitto may push fix commits
 ```
 
-### `delete`
+`review repos` shows each repository's `MODE` (`suggest` or `autofix`; `mode` in `--output json`).
+`review set` changes only the flags you pass; every other setting is kept as saved. Only
+organization owners and admins can change settings.
 
-Permanently delete a saved memory. This is destructive, so the CLI requires
-`--confirm`.
+### Compute Router VMs (`vm` / `sandbox`)
+
+Run Boat-style remote build/dev VMs backed by HeyDitto's Compute Router (Cathedral SN94, Boat, E2B, Hippius):
 
 ```bash
-heyditto delete <memory-id> --confirm --output json
+id=$(heyditto vm pick --size large --org acme)                    # reuse least-loaded, prune, resume, or spawn
+ws=$(heyditto vm push "$id" ./backend --slug my-task)             # clean git-index tar.gz sync (no macOS xattr noise)
+heyditto vm run "$id" --cwd "ws/$(basename "$ws")" -- go test ./...   # live SSE streaming + exact remote exit code
+heyditto vm cleanup "$id" "$ws"                                   # exact workspace + pg-<slug> container removal
+heyditto vm prune "$id" --apply                                   # safe stale workspace/volume/Go-cache disk hygiene
+heyditto vm idle-stop --minutes 30 --apply --org acme             # prune & snapshot-stop idle builders
+heyditto vm forward "$id" --remote 5173 --local 5173              # loopback HTTP/WS proxy (no provider tokens exposed)
+heyditto vm new|list|info|stop|resume|extend|snapshot|rm|port|history|usage ...
 ```
 
-### `subjects`
+### Provision customer accounts
 
-Search the subject (topic) graph. Returns subject ids you can pass to `memories` or `network`.
+Use an owner login or an authorized `DITTO_API_KEY` with `endpoints:read` and `endpoints:write`. Changing sponsorship also requires `billing:spend`. To request these permissions interactively, run `heyditto login --permission endpoints:read --permission endpoints:write --permission billing:spend`. A preauthorized key allows unattended setup.
+
+Select the organization UUID from `heyditto orgs list --output json`, or use `personal` to bill the app owner's own account. Reuse an existing app when available.
 
 ```bash
-heyditto subjects "memory architecture"
-heyditto subjects "performance" --top-k 5
-heyditto subject-edges <subject-id> --limit 10 --min-weight 0.5 --output json
+heyditto apps list --company "$COMPANY" --output json
+# Only if the app does not exist. Use app.appID from the result for APP_ID.
+heyditto apps create "Example" --company "$COMPANY" --output json
+heyditto apps provisioning show "$APP_ID" --company "$COMPANY" --output json
+heyditto apps admin-keys list "$APP_ID" --company "$COMPANY" --output json
 ```
 
-`subject-edges` is the CLI wrapper for `get_subject_edges`.
-
-### `memories`
-
-Fetch memory previews scoped to specific subjects.
+The following example enables both controls and stores a server key as a GitHub Actions secret. Run it only after the owner approves the charges, memory links, and destination. Pass `off` to disable either control. Omit `--yes` for typed confirmation.
 
 ```bash
-heyditto memories <subject-id>
-heyditto memories <subject-id> --query "deployment tradeoffs"
+heyditto apps provisioning set "$APP_ID" --company "$COMPANY" \
+  --sponsor-memory on --allow-memory-links on --yes --output json
+heyditto apps admin-keys create "$APP_ID" --company "$COMPANY" --name server \
+  --scopes admin:users:write,admin:agents:write,admin:memory-links:write \
+  --store github --secret DITTO_ADMIN_KEY --repo "$REPO" --yes --output json
 ```
 
-### `network`
+Grant only `admin:users:write` for user creation alone. Use a unique name for each active key. The CLI checks for a matching name before minting. Avoid concurrent requests with the same name. Check the list before retrying and use `heyditto apps admin-keys revoke "$APP_ID" "$KEY_ID" --company "$COMPANY"` to retire a key. The [provisioning guide](https://developer.heyditto.ai/docs/apps) covers server requests. Keep the admin key on your server and separate from the OIDC client secret and customer MCP credentials.
 
-Traverse a memory's network (related memories via shared subjects).
+### Bittensor Subnet Discord Gateway (`subnet-discord`)
+
+Connect any Bittensor subnet's official Discord channel to a Ditto agent through the OpenTensor Subnet Discord Gateway. `--agent` accepts either a Ditto agent ID or name (resolved via `list_agents`, or `main` for your Main Agent).
 
 ```bash
-heyditto network <pair-id> --limit 30
+# Start a 15-minute Finney owner-remark challenge (prints btcli + ProxyType::Owner Python SDK commands)
+heyditto subnet-discord connect 118 --agent "SN118 Bot" --mention-role "SN118 Agent" --only-when-mentioned
+heyditto subnet-discord connect 118 --agent main --instructions-file ./sn118-prompt.md --wait
+
+# Poll after submitting SubtensorModule.subnet_owner_remark on Finney (auto-registers webhook + test ping)
+heyditto subnet-discord confirm 118 --wait
+
+# Inspect connected subnets, bound Ditto agents, routing settings, and live webhook health
+heyditto subnet-discord status [118] [--output json]
+
+# Bind or switch the Ditto agent, instructions, or webhook routing (alias: bind)
+heyditto subnet-discord bind 118 --agent "SN118 Bot"
+heyditto subnet-discord configure 118 --all-messages --debounce-ms 2000 --instructions-file ./prompt.md
+
+# List readable Bittensor Discord channels (#owners + all public subnet channels) and read/post/create threads
+heyditto subnet-discord channels [118]
+heyditto subnet-discord read [118] [--channel <id> --thread <id> --limit 25 --include-threads]
+heyditto subnet-discord post 118 "Validator upgrade v2.4 is live!" [--reply-to <id> --thread <id> --idempotency-key <key>]
+cat release-notes.md | heyditto subnet-discord post 118 --stdin
+heyditto subnet-discord thread 118 "Upgrade Q&A" [--message-id <id> --auto-archive 1440]
+
+# Delete the gateway webhook, revoke the bearer token, and disconnect
+heyditto subnet-discord disconnect 118 [--keep-mention-role] [--yes]
 ```
 
-### `friends`
+All 9 underlying tools (`subnet_discord_connect`, `subnet_discord_confirm`, `subnet_discord_status`, `subnet_discord_configure_webhook`, `subnet_discord_disconnect`, `subnet_discord_list_channels`, `subnet_discord_read`, `subnet_discord_post`, `subnet_discord_create_thread`) are also available directly via Ditto's native MCP server (`https://api.heyditto.ai/mcp`, print client config with `heyditto config`).
 
-List Ditto friends for commands that need usernames.
+### HeyDitto Code, Tools, Apps, Teleport, Storage & Feedback
 
 ```bash
-heyditto friends --output json
+heyditto code run "<prompt>" [--repo <url> --harness pi|claude-code|codex --model <id> --space <alias>]
+heyditto code followup <job-id> "<prompt>" [--repo <url> --publish --deploy --space <alias>]
+heyditto code list | status <job-id> | events <job-id> | artifacts <job-id> | files <job-id> | read-file <job-id> <path> | cancel <job-id>
+heyditto code settle <thread-id> | unsettle <thread-id> | prs <thread-id> [--refresh]
+heyditto tools [servers] [--endpoint <slug> | --personal] [--json]
+heyditto tools list [server] [--search <q>] [--endpoint <slug> | --personal] | describe <server> <tool> | call <server> <tool> [--arg k=v] [--download <path>] | read-resource <server> <uri> [--download <path>] | refresh [server] [--all]
+heyditto tools policy [show | set --approval-mode off|warn|park --add-auto-approve 'discord_*' --add-deny '...' --client-approvals] [--json]
+heyditto apps list|create|show|update|oidc|icon|origins|secret|consent|endpoints|provisioning|admin-keys ...
+heyditto teleport [path] [--cloud | --cloud-local --host <id> --harness pi|claude-code|codex]
+heyditto teleport push|pull|list|status|verify|generations|targets|plan|archive|rm ...
+heyditto teleport handoff [--job <id>|--thread <id>|--capsule <ref>|--session <id>] --target host|cloud|cloud_local [--host <id> --harness pi|claude-code|codex]
+heyditto teleport handoffs | handoff-status <id> | reconcile <id>
+heyditto offload ... | storage list
+heyditto feedback "<concise report>" --title "<title>" [--tool <name> --include-recent-traces]
+heyditto status | config | logout
 ```
 
-### `graphs`
-
-Manage the public workspaces you're subscribed to. Subscribed workspaces are
-folded into your `search`/`fetch` read paths (read-only). Subscriptions only ever
-cover **other** users' public workspaces by `@username` — this command can't touch
-your own workspace or an app's workspace, since those aren't subscriptions.
-
-```bash
-heyditto graphs create feedback-triager  # create a NEW dedicated workspace you own (mint its CI key in the Ditto UI)
-heyditto graphs list              # workspaces you're subscribed to
-heyditto graphs available         # readable workspaces, including main/app workspaces
-heyditto graphs add @minos        # subscribe to @minos's public workspace
-heyditto graphs remove @minos     # unsubscribe
-heyditto graphs subscribers       # who's subscribed to your workspace
-heyditto graphs sharing --disable # disable public subscriptions to your workspace
-```
-
-Top-level aliases are also available:
-
-```bash
-heyditto knowledge-graphs --output json
-heyditto graph-sharing --enable --title "Support Workspace" --description "Public support notes"
-```
-
-### `apps` — developer apps ("Sign in with Ditto")
-
-Everything the developer console (developer.heyditto.ai) does for an app, from the
-shell, so an agent can set an app up end to end. The client secret follows the same
-rule as endpoint keys: it is **forwarded straight into a secret store** over that
-store CLI's stdin and never printed.
-
-```bash
-heyditto apps create "DittoBench" --gh-secret DITTO_OIDC_CLIENT_SECRET --repo ditto-assistant/ditto-subnet
-heyditto apps origins verify dittobench-3f9a https://dittobench.ai            # serve the token, then:
-heyditto apps origins verify dittobench-3f9a https://dittobench.ai --confirm
-heyditto apps consent set dittobench-3f9a credits:spend "Pays for the inference your miner uses."
-heyditto apps icon set dittobench-3f9a ./logo.png
-heyditto apps oidc dittobench-3f9a --callback https://dittobench.ai/auth/ditto/callback >> .env
-heyditto apps endpoints attach dittobench-3f9a screener --billing sponsor
-heyditto apps endpoints attach dittobench-3f9a competition --billing user
-heyditto endpoints keys create competition --gh-secret DITTO_ROUTER_KEY --repo ditto-assistant/ditto-subnet
-```
-
-- `create` mints the app and its secret. With a store flag the secret is stored and
-  never shown; without one it is minted but hidden — rotate it into a store later
-  with `apps secret rotate` (the previous secret stops working).
-- `oidc` prints the non-secret OIDC configuration (`DITTO_OIDC_ISSUER`,
-  `DITTO_OIDC_CLIENT_ID`, authorization/token/userinfo/JWKS endpoints) as env lines
-  or `--output json`. `client_id` is the app id; redirect URIs must live on a
-  verified callback origin.
-- `consent set <app> <scope> "<why>"` sets the app's own reason under each requested
-  permission on the consent screen; `consent show` renders the public consent
-  profile (`GET /api/v5/consent-profile/<app>`).
-- `endpoints attach <app> <endpoint> --billing user|sponsor` makes a Router endpoint
-  app-owned: the app's users get inference through it (never keys or edits). `user`
-  bills the consenting user under their `credits:spend` grant to this app
-  (`X-Ditto-On-Behalf-Of: <ditto uid>` from your server, 402 when not authorized);
-  `sponsor` bills the endpoint owner and only records the user for attribution.
-- `apps` commands use your first-party key against `/api/v5/admin/apps`; pass
-  `--company <id>` to act on an organization's apps.
-
-### `receipts`
-
-Your receipts for the last 30 days by billing leg (`ditto` = your balance, `byok` =
-your own provider keys, no Ditto charge, `covered` = paid by Ditto) and by the app
-that spent under your consent; sponsored app calls show up on the sponsor's account.
-
-```bash
-heyditto receipts
-heyditto receipts --leg byok --days 7
-heyditto receipts --app dittobench-3f9a --output json
-```
-
-### `status`
-
-Print whether `DITTO_API_KEY` is set and the configured MCP endpoint resolves.
-
-### `init`
-
-Create a free claimable agent account and save its key locally. Use `--json` for
-machine-readable output that includes `apiKeyStored`, `userID`, and `claimURL`.
-Share `claimURL` with the human owner. The CLI stores the generated key locally
-without printing it. The claim URL uses a `?t=...` query parameter.
-
-Pass `--name <name>` to set the agent's name. This is set once at init,
-defaults to `agent`, labels every memory the agent saves, and (after the account
-is claimed) becomes the title of the agent's external thread in the owner's
-graph. Choose it up front — renaming after init isn't yet supported. See
-[Name the agent at init](#name-the-agent-at-init).
-
-`--agent-caller <name>` is still accepted as a backward-compatible alias.
-
-### `config`
-
-Print a Claude Desktop / Cursor / generic-MCP-client config snippet for the Ditto memory server.
-
-## Coding agents
-
-`heyditto claude` and `heyditto codex` launch Claude Code or Codex through one of
-your Ditto **inference endpoints** (managed at https://developer.heyditto.ai/endpoints;
-the Ditto app's Settings → Developer page still works too). Each launch:
-
-1. signs you in through the browser if this machine has no key yet, then uses
-   the endpoint you picked there, `--endpoint`, the saved default, or a picker,
-2. mints a temporary endpoint key (optionally capped with `--budget <tokens>`),
-3. starts the agent with that key and a fresh `X-Ditto-Session-Id`, so the
-   session becomes its own thread with full traces under the endpoint,
-4. **revokes the key when the agent exits** (Ctrl+C included). The thread and
-   traces are kept; `--keep-key` opts out, `--expires` sets a server-side
-   safety expiry (default `1mo`, so a session left open for days keeps
-   working; the key is still revoked on exit).
-
-```bash
-npx -y @heyditto/cli login
-npx -y @heyditto/cli claude --endpoint my-endpoint
-
-heyditto endpoints --set-default my-endpoint   # skip the picker next time
-heyditto claude                                # interactive Claude Code
-heyditto codex --yellow                        # Codex, auto-accept edits
-heyditto claude --yolo --worktree fix-login    # bypass prompts in <repo>/.worktrees/fix-login
-heyditto codex -p "summarize this repo" --json # headless (codex exec)
-heyditto claude -p "list TODOs" --output-format json --max-turns 3
-heyditto claude --resume                       # pick a session (type words to search every project)
-heyditto claude --resume "Fix login bug"       # resume by title, as `claude --resume` prints it
-heyditto claude -- --verbose                   # anything after -- goes to the agent
-```
-
-Options shared by both commands:
-
-| Flag | Meaning |
-| --- | --- |
-| `-e, --endpoint <slug>` | endpoint to route through (default: saved default, else a picker) |
-| `--budget <tokens>` | spend cap for this session's key, in Ditto tokens |
-| `--expires <1h…never>` | server-side key expiry; the key is still revoked on exit unless `--keep-key` |
-| `--session <id>` | reuse a Ditto session id so traces land in an existing thread |
-| `--resume [id]` / `-c, --continue` | resume a local session (`heyditto sessions`) / the agent's most recent conversation. Claude also takes a Claude session id or title here, including sessions started in Claude Desktop or plain `claude`, and runs in the directory that session ran in; with no value, a terminal gets a searchable picker. Claude's own `-r` / `--resume` / `-c` after `--` do the same. |
-| `--yolo` / `--yellow` / `--plan` | bypass permissions / auto-accept edits / plan mode (Claude only) |
-| `--mcp` / `--no-mcp` | attach the endpoint's tools to Claude Code as its own MCP servers, or keep them on the router (default: the endpoint's `claude_tool_surface`, else MCP) |
-| `-p, --prompt <text>` | headless run: `claude -p` or `codex exec` |
-| `-m, --model <id>` | model to request (default: the agent's own model id passes through and the endpoint routes it) |
-| `-w, --worktree [name]` | run inside `<repo>/.worktrees/<name>` on a branch of that name; `.worktrees/` is added to `.gitignore` |
-| `--name <label>` | key name shown in the app (default `cli:<agent>:<hostname>`) |
-| `--dry-run` | print the command, args and env with the key masked; mints nothing |
-
-Unknown flags and everything after `--` are forwarded to the agent, so Claude's
-and Codex's own options keep working.
-
-How the wiring works:
-
-- **Claude Code** gets `ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN` (a bearer
-  token, which skips Claude's "use this API key?" prompt) and
-  `ANTHROPIC_CUSTOM_HEADERS` with the session id. Any inherited
-  `ANTHROPIC_API_KEY` is removed from the child environment.
-  With `--no-mcp`, router tools run on the server, so Claude Code's own
-  permission rules never see them. `permissions.deny` entries for `mcp__ditto__<tool>` (globs allowed;
-  a bare `mcp__ditto` denies them all) in your user, project or local
-  `settings.json` are forwarded as `X-Ditto-Tool-Deny`, and the router refuses
-  those tools for the session. The header can only add denials.
-- **Claude Code** gets the endpoint's tools as its own MCP servers by default: `ditto` for Ditto's built-ins, plus one server per
-  connected app or MCP server (`ditto-github`, `ditto-jira`, …). Claude Code
-  discovers them with its own ToolSearch and calls them natively. Every call
-  still runs on Ditto (`/v1/mcp/<server>`) with the credentials Ditto holds and
-  behind the endpoint's approval gate and deny rules, and the router is told
-  not to offer the same tools again. The session key reaches the MCP headers
-  as `${DITTO_ROUTER_MCP_KEY}`, never argv or disk. Who asks before a gated
-  call is the endpoint's choice:
-
-  | Endpoint | What happens to a gated call |
-  | --- | --- |
-  | default | Ditto holds it for approval; Claude Code does not ask a second time |
-  | `client_approvals = true` | Claude Code asks; `--yolo` runs it without asking. Deny rules still refuse |
-
-  `client_approvals` hands approval to whoever runs the session, so only an
-  organization's managers can turn it on for an org endpoint. An endpoint
-  with no tools attaches nothing, and one the MCP surface cannot serve falls
-  back to the router's tools. `--no-mcp` keeps the tools on the router (Code
-  Mode or injected tools, as described above) for one session, and
-  `claude_tool_surface = "router"` in an endpoint profile makes that the
-  endpoint's default.
-- **Codex** speaks the Responses API only, so the endpoint is injected as a
-  `ditto` model provider via `-c` overrides (nothing is written to
-  `~/.codex/config.toml`) with the key in `DITTO_INFERENCE_API_KEY`.
-
-### `codex-app`
-
-Use Codex Desktop (ChatGPT.app) with your Ditto Router key and choose models
-in the app, including Claude, OpenAI and open models from Ditto's catalog.
-Quit Desktop, then run:
-
-```bash
-heyditto codex-app
-# Or connect directly to your team's router:
-heyditto codex-app --endpoint ditto-dev
-```
-
-Sign in and choose a router if prompted. Setup saves the API key and loads
-the complete model picker automatically; no model flag, pasted key or config
-edit is needed. Reopen Desktop and start a new chat, then choose your model
-in the app. The initial selection uses the endpoint's routing; selecting a
-provider model still follows that endpoint's routing and billing policy.
-
-Setup works for company members without changing the shared endpoint's
-settings. It also replaces a previously selected custom provider locally.
-The picker is a local snapshot: rerun the command to refresh it or switch
-routers. Catalog reads are paginated so the full list is loaded without
-making an unbounded gateway response.
-
-```bash
-heyditto codex-app --dry-run                # preview without creating a key or writing files
-heyditto codex-app --unset                  # restore the previous login and settings
-```
-
-A previous login is backed up and confirmed before replacement. Setup uses
-`~/.codex/config.toml` and `~/.codex/auth.json`, shared by Desktop and the
-Codex CLI, so a bare `codex` run uses the same router. `heyditto codex` keeps
-its own per-session connection. The app key is rotated on setup and revoked
-by `--unset`; `--budget` and `--expires` remain available for explicit limits.
-
-`--model` sets an optional initial selection; it does not lock the picker.
-`--no-models` skips downloading the local catalog. Setup never prints the key
-unless explicitly asked with `--show-key`.
-
-`codex app` can open Desktop after setup. It opens the app rather than
-forwarding a CLI session's provider overrides, so the saved configuration is
-what makes a Dock launch work too. Desktop also shares the CLI's MCP settings;
-connecting the model router preserves those existing tool connections.
-
-### `endpoints`
-
-Manage the inference endpoints the launchers route through — a CLI mirror of
-the developer console at https://developer.heyditto.ai/endpoints (`open` takes
-you to an endpoint's page there; set `DITTO_DEVELOPER_BASE` to point elsewhere):
-
-```
-heyditto endpoints [--set-default <slug>] [--clear-default]   list (* = default)
-heyditto endpoints create [--name <n>] [--slug <s>] [--model <id>] [--org <org>] [--default]
-heyditto endpoints move <endpoint> (--org <org> | --personal)   change who owns and pays for it
-heyditto endpoints show <endpoint>
-heyditto endpoints use <endpoint>          make it the default
-heyditto endpoints pick                    choose the default interactively
-heyditto endpoints open [endpoint]         open the editor in the Ditto app
-heyditto endpoints set <endpoint> [settings flags — see the table below]
-heyditto endpoints usage <endpoint> [--window 7d|30d|month]   requests, tokens, spend and cap
-heyditto endpoints delete <endpoint> [--yes]
-heyditto endpoints keys <endpoint>         list keys
-heyditto endpoints keys create <endpoint> --store <destination> --secret <NAME> [scoping flags]
-                                   [--name <label>] [--expires <1h…never>] [--budget <tokens>]
-                                   [--spend-period <p>] [--yes]
-heyditto endpoints keys stores              which destinations this machine can write to
-heyditto endpoints keys revoke <endpoint> <keyId> [--yes]
-```
-
-Endpoints spend your Ditto credits, so deleting one, revoking a key or raising a
-spend limit asks you to type the slug back; pass `--yes` in scripts. `--output
-json` is available everywhere and includes the gateway base URL.
-
-#### `endpoints set` — every setting the console has
-
-`set` is a full mirror of the endpoint editor at
-https://developer.heyditto.ai/endpoints: anything the web form can change, this
-can change. `heyditto endpoints show <endpoint>` prints all of it back, and
-`--output json` gives the raw fields.
-
-| Flag | What it does |
-| --- | --- |
-| `--name <name>` / `--model <id>` | display name / default model id |
-| `--system-prompt <text>` | prompt prepended to every request |
-| `--spend-limit <tokens\|none>` `--spend-period <daily…never>` | spend cap and the window it resets on |
-| `--recall on\|off` `--record on\|off` `--memory-depth <0-25>` | memory recall and recording |
-| `--record-trace on\|off` `--record-attachments on\|off` | store raw traces / store images sent on the user turn |
-| `--trace-retention <days>` | days traces are kept; `0` = forever. Clamped to your plan — the CLI says so when it was |
-| `--context-compaction off\|light\|balanced\|aggressive` | how eagerly finished tool results are digested |
-| `--result-compression off\|conservative\|grouped` | compress tool results at ingestion |
-| `--tool-compression on\|off` | swap harness tool descriptions for stored condensed rewrites |
-| `--precompact-at <tokens>` | start a background compaction snapshot at this prompt size; `0` = off |
-| `--routing cheap\|fast\|balanced` | how a provider is picked for a model |
-| `--failover on\|off` | opt into fallback; off by default, sticky for the session |
-| `--failover-model <id\|same>` | use a different, potentially cheaper fallback model, or keep the same model |
-| `--failover-max-cost <usd>` | required ceiling for cold-cache input and bounded output across fallback attempts in each request; zero never means unlimited |
-| `--model-mode default\|passthrough` | what happens to a request model that is neither alias, route nor provider id |
-| `--billing-mode ditto\|byok\|both` | whose provider keys pay for requests |
-| `--stream-granularity final\|tool\|full` | how much server-side tool activity the stream shows |
-| `--max-tool-rounds <0-32>` | server-side tool loop cap per request |
-| `--batch on\|off` `--batch-max-requests <0-50000>` | admit batch submissions, and the per-batch cap |
-| `--kind-route <kind=model>` | pin a request archetype to a model: `chat`, `tool_round`, `aside`, `compaction`, `structured_output`, `probe` |
-| `--model-route <requested=target>` | map a model id exactly as a harness sends it to a provider model |
-| `--alias <name=model>` | name a model on this endpoint |
-| `--clear-kind-routes` `--clear-model-routes` `--clear-aliases` | empty a whole map |
-
-The three map flags are repeatable and **merge** onto what the endpoint already
-has, so setting one route never drops the others. An empty value removes a
-single entry:
-
-```
-heyditto endpoints set my-endpoint --kind-route aside=openai/gpt-5.6-nano \
-                                   --kind-route probe=openai/gpt-5.6-nano
-heyditto endpoints set my-endpoint --kind-route aside=          # remove just that one
-heyditto endpoints set my-endpoint --clear-kind-routes          # remove all of them
-```
-
-Choices and numeric bounds are checked locally against the gateway's own
-enums, so a typo fails instantly instead of costing a round trip.
-
-#### Put a key straight into a secret manager
-
-`keys create` mints a long-lived key on an endpoint and stores it in a secret
-manager by delegating to that platform's own CLI — **the key is never shown**.
-The plaintext goes to the platform CLI over stdin (or through `/dev/stdin`, for
-the CLIs that read a file instead), so it does not appear in argv, `ps`, shell
-history, logs or the CLI's own output, and nothing is kept locally. If the
-platform CLI fails, the freshly minted key is revoked again.
-
-| Destination | Shorthand | Scoping flags | CLI it delegates to |
-| --- | --- | --- | --- |
-| GitHub Actions | `--gh-secret NAME` | `--repo` `--env` `--org` | `gh secret set` |
-| GitLab CI/CD | `--gitlab-var NAME` | `--project` `--org` `--env` | `glab variable set --masked` |
-| AWS Secrets Manager | `--aws-secret NAME` | `--region` | `aws secretsmanager create-secret` (then `put-secret-value`) |
-| Google Secret Manager | `--gcp-secret NAME` | `--project` | `gcloud secrets create` (then `versions add`) |
-| Azure Key Vault | `--az-secret NAME` | `--key-vault` (required) | `az keyvault secret set --file` |
-| 1Password | `--op-item TITLE` | `--op-vault` | `op item create` (JSON template on stdin) |
-| HashiCorp Vault | `--vault-secret PATH` | `--mount` `--field` | `vault kv patch` (then `kv put`) |
-| Doppler | `--doppler-secret NAME` | `--project` `--doppler-config` | `doppler secrets set` |
-| Cloudflare Workers | `--cf-secret NAME` | `--worker` | `wrangler secret put` |
-| Vercel | `--vercel-env NAME` | `--vercel-target` | `vercel env add --sensitive` |
-| Kubernetes | `--k8s-secret NAME` | `--namespace` `--k8s-key` | `kubectl patch secret` (then `apply`) |
-| Fly.io | `--fly-secret NAME` | `--app` | `fly secrets import` |
-
-Every shorthand is sugar for `--store <id> --secret <NAME>`; use whichever
-reads better. `heyditto endpoints keys stores` lists the destinations with the
-CLI each one needs and whether it is installed here (`--output json` for
-scripts).
-
-```bash
-cd my-repo
-heyditto endpoints keys create my-endpoint --gh-secret DITTO_KEY               # repo from the current directory (like gh)
-heyditto endpoints keys create my-endpoint --gh-secret DITTO_KEY --repo acme/app --budget 5000000
-heyditto endpoints keys create my-endpoint --gh-secret DITTO_KEY --org acme --expires 6mo --output json
-heyditto endpoints keys create my-endpoint --store aws --secret DITTO_KEY --region us-east-1
-heyditto endpoints keys create my-endpoint --gcp-secret ditto-key --project my-gcp-project
-heyditto endpoints keys create my-endpoint --az-secret ditto-key --key-vault my-vault
-heyditto endpoints keys create my-endpoint --op-item "Ditto inference" --op-vault Engineering
-heyditto endpoints keys create my-endpoint --vault-secret ditto/inference --mount secret --field token
-heyditto endpoints keys create my-endpoint --k8s-secret ditto-inference --namespace prod
-```
-
-Requirements: the platform CLI on `PATH` and signed in — both are checked
-*before* anything is minted, so a missing CLI costs you nothing. Without a
-terminal the command needs `--yes`; interactively it shows what it will do and
-asks you to type the secret name back. Defaults: expiry `1y`, key label
-`<store>:<target>:<NAME>` (GitHub keeps its original `gh:<owner>/<repo>:<NAME>`);
-`--budget` caps the key's spend (`--spend-period` defaults to `monthly`). A
-scoping flag that belongs to another destination is an error rather than being
-ignored. The output shows the key's last four characters, expiry, budget, where
-it was stored, and how to consume it — for GitHub Actions:
-
-```yaml
-env:
-  ANTHROPIC_AUTH_TOKEN: ${{ secrets.DITTO_KEY }}
-  ANTHROPIC_BASE_URL: https://api.heyditto.ai
-  # OpenAI-compatible clients: OPENAI_API_KEY: ${{ secrets.DITTO_KEY }} with OPENAI_BASE_URL: https://api.heyditto.ai/v1
-```
-
-Revoke it any time with `heyditto endpoints keys revoke my-endpoint <keyId>`.
-
-**Agent accounts.** An agent set up with `heyditto init` can create and manage
-endpoints too, but an endpoint created by an unclaimed agent starts **inactive**:
-it serves requests once the person the agent works for claims the agent and
-subscribes to Ditto Hero. The CLI prints the server's explanation together with
-an activation link (the agent's claim link plus the endpoint) — hand that link
-to the user.
-
-### `sessions`
-
-List the coding-agent sessions launched from this machine (stored under
-`~/.config/heyditto/cli/sessions/`). `heyditto sessions rm <id>` forgets a local
-record; the Ditto thread and traces are unaffected.
-
-### `session`
-
-Explicit MCP sessions. Without one, the server groups your saves and searches
-into a time-based *implicit* session (activity within a cooldown, auto-named
-when it goes quiet). `heyditto session new [name]` pins an explicit session:
-every MCP request from then on carries `X-Ditto-Session-Id`, and the name goes
-out once as `X-Ditto-Session-Name` so the thread gets that title. Saves and
-searches land in one thread inside the agent your key is attached to.
-
-```bash
-heyditto session new "refactor auth module"   # prints the id and makes it active
-heyditto save "Decided to keep JWT refresh in the gateway"
-heyditto session current                      # the active id (exit 1 when none)
-heyditto session list                         # local history, * marks the active one
-heyditto session end                          # back to implicit sessions
-heyditto session use 9e9a93c3                 # reactivate by id or unique prefix
-```
-
-`DITTO_SESSION_ID=<id>` pins a session for one shell or script (it overrides the
-saved one and never sends a name). Sessions are tracked locally in
-`~/.config/heyditto/cli/mcp-sessions.json`; the server keeps the threads.
-
-### `agents`
-
-List your Ditto agents (`GET /api/v5/chat-agents`): id, kind (`main`, `chat`,
-`inference_endpoint`, `mcp`, `connector`), name, thread count, last activity and
-the live connections (API keys, OAuth grants, endpoints) writing into each.
-
-### `review` — Ditto Review from the shell
-
-The developer console's Review pages, as commands. Repository settings:
-
-```bash
-heyditto review repos --org omniaura                       # repositories set up for Ditto Review
-heyditto review set ditto-assistant/console --max-minutes 20 --org omniaura
-```
-
-Findings on a pull request (its newest run), and acting on one. A finding is
-named the way you meet it: by the GitHub review comment's URL
-(`…/pull/12#discussion_r<id>`), by `<run-id>:<finding-id>`, or by a bare
-finding id with `--pr`. Without `--org` the PR's repository is looked up in
-your personal workspace and then in each organization you belong to.
-
-```bash
-heyditto review findings https://github.com/ditto-assistant/backend/pull/3158
-heyditto review findings ditto-assistant/ditto-app#3163 --all --output json   # include dismissed
-
-# Managers: dismiss with a reason. Ditto replies on the GitHub thread, resolves
-# it, and keeps the same issue off this PR on later reviews.
-heyditto review dismiss "https://github.com/ditto-assistant/backend/pull/3112#discussion_r4171976544" \
-  --reason "Retrying with different arguments is the documented design (trace_test.go:106-115)."
-heyditto review undismiss <run-id>:<finding-id>
-
-# Any member: say whether a finding was useful, wrong or not useful.
-heyditto review feedback "<comment-url>" wrong --note "The retry test covers different arguments."
-```
-
-Every action is recorded as the same signal the console records
-(`review_finding_feedback`, `review_finding_dismissals`), so it feeds
-false-positive learning; a plain GitHub reply does not. The key reaches the run
-detail, feedback and dismiss routes only — not cancel, retry, the event stream
-or posting a withheld finding.
-
-## Remote Control
-
-Every `heyditto claude` / `heyditto codex` session is reachable from the Ditto
-app by default: open the session's thread on your phone and the chat input
-becomes the terminal's input. Text and attachments you send there are typed
-into the harness on your machine; the harness's own slash commands, skills and
-permission prompts work from the app too.
-
-```bash
-heyditto claude                        # remote-controllable (the default)
-heyditto claude --no-remote-control    # local only: never talks to the host bridge
-heyditto codex --headless              # no terminal UI; each app prompt runs one turn until Ctrl+C
-heyditto claude --headless -p "start"  # run one turn now, then keep taking turns from the app
-```
-
-How it works:
-
-- The CLI opens one WebSocket to `/api/v5/hosts/ws` (host bridge protocol
-  v1.1), announces the session (`session.announce`) and its command catalog
-  (`session.commands`), and reconnects with backoff when the backend goes
-  away. The host id the backend assigns is kept in the CLI config so a
-  machine stays the same device across launches. A backend without the bridge,
-  or no network, never blocks the harness: remote control just stays off.
-- **TUI mode** runs the harness in a pseudo-terminal the CLI owns (via the
-  optional `@lydell/node-pty` dependency, which ships prebuilt binaries for
-  macOS, Linux and Windows on x64/arm64 and runs no install scripts) and
-  mirrors it to your terminal. A prompt from the app is pasted into the
-  harness's input box (bracketed paste) and submitted; `turn.interrupt` sends
-  Esc (Claude Code) or Ctrl+C (Codex). Without a PTY module for your platform,
-  or outside a terminal, the launch falls back to a plain spawn and says why
-  remote control is off.
-- **Turn boundaries come from the harnesses, not from parsing the screen.**
-  Claude Code is launched with `--settings` hooks (`UserPromptSubmit`, `Stop`,
-  `Notification`, `PreToolUse` for `AskUserQuestion`); Codex with
-  `-c notify=[…]`. Each hook runs `dist/remote/hook.js`, which writes one JSON
-  line to a Unix socket the CLI listens on. `Stop` / `agent-turn-complete`
-  mark `turn.finished`; if a harness never reports (older builds, builtin
-  commands that run no model turn), a quiet-screen fallback ends the turn.
-- **Attachments** are downloaded to `<cwd>/.tmp/ditto/attachments/<turnId>/`
-  (size and sha256 verified, mode 0600). `.tmp/` is added to the clone's
-  `.git/info/exclude`, never to `.gitignore`. The prompt the harness sees is
-  your text followed by `Attached files:` and the relative paths.
-- **Commands** (`turn.deliver {kind: "command"}`): the catalog lists Claude
-  Code builtins, `.claude/commands/**` and `~/.claude/commands/**`, skills from
-  `.claude/skills` and `~/.claude/skills`, installed plugin skills; Codex
-  builtins, `~/.codex/prompts/*.md` (as `/prompts:<name>`) and skills (as
-  `$<name>`). It is re-sent when those directories change. TUI mode types the
-  command; headless mode runs it through `claude -p "/name args" --resume` or
-  `codex exec resume --last`, and answers `turn.finished {unsupported}` for
-  TUI-only builtins.
-- **Prompts** (`prompt.request` / `prompt.answer`): a Claude Code permission
-  dialog or `AskUserQuestion` is forwarded to the app with its options; the
-  answer is typed back as the option's hotkey (or as text). Codex exposes no
-  hook for its approval dialogs, so those still need the keyboard.
-- Claude Code terminal hosts advertise prompt delivery modes separately from
-  Stop. Normal busy sends remain in the CLI's FIFO; native keyboard activity
-  observed through Claude hooks also holds that FIFO until its Stop hook. Explicit `deliveryMode:
-  "steer"` bypasses that FIFO and submits the prompt with native Ctrl+Enter;
-  queued prompts remain queued. Escape still performs the independent Stop.
-  After the first successful steer, Claude Stop hooks remain uncorrelated for
-  the rest of that session. Remote receipts and later local keyboard activity
-  therefore use the existing quiet fallback (eight seconds by default), which
-  can delay completion receipts and queue draining. Physical cancellation and receipt timing are
-  separate. Headless and other harnesses reject steering. MCP Channels also
-  rejects forced steering and interruption; Claude schedules its notifications,
-  which does not establish a host FIFO or immediate-delivery guarantee.
-
-- **Headless mode** runs one `claude -p --resume <id> --output-format
-  stream-json` / `codex exec resume --last` per turn, prints a compact progress
-  line per event, and reports `turn.finished {exitCode}`. Ctrl+C finishes the
-  current turn, announces the session closed and revokes the session key.
-- `checkpoint.request` runs the same push as `heyditto teleport push` and
-  answers `checkpoint.done {generation}`.
-
-### `fork`
-
-Start a new session from a copy of an existing conversation.
-
-```bash
-heyditto fork <session-id>                    # copy the transcript under a new session id
-heyditto fork <session-id> --worktree try-b   # same, in <repo>/.worktrees/try-b on branch try-b
-heyditto fork <session-id> --cloud            # teleport the fork and resume it in Ditto Cloud
-```
-
-Claude Code transcripts are copied to a new uuid (session id fields rewritten,
-and the project directory moved when the fork lives in a new worktree); Codex
-rollouts are copied under a new thread id. The original stays untouched; the
-fork is a normal local session (`heyditto sessions`, `--resume <new-id>`).
-
-## Teleport
-
-Worktrees, clones, package caches and agent traces pile up until a laptop runs
-out of disk. **Teleport** moves a coding project — one repo or a whole folder of
-repos, plus your Claude Code / Codex session — to Ditto Cloud, so you can resume
-it in the cloud or on another machine, and reclaim the local space. It is a
-Hero-tier ($20) feature.
-
-A **capsule** is one teleportable root. Each `push` appends an immutable
-**generation**; only content-addressed chunks (≤ 24 MiB, deduplicated) reach
-storage, and unchanged chunks are never re-uploaded, so re-pushing a mostly
-unchanged tree is cheap. Secrets never travel: `.env*`, key files and package
-caches are excluded by construction.
-
-```bash
-heyditto teleport                       # push the current directory as a capsule
-heyditto teleport --cloud --endpoint work   # push, then resume in a Ditto Code cloud job
-heyditto teleport push ~/code/project --mirror all
-heyditto teleport pull project ~/code/project --restore-harness --resume
-heyditto teleport list
-heyditto teleport status project        # mirror + verification state
-heyditto teleport generations project   # every committed generation
-heyditto teleport targets               # mirror targets, quota and capsule limit for your plan
-```
-
-Every teleport command accepts `--json` (or `--output json`). `pull --json`
-prints `{cwd, harnessSessionId, harnessKind, …}`, which is what the Ditto Code
-runner reads when it restores a capsule before starting the harness. Capsules
-can be referred to by name or id everywhere. `--endpoint` for `--cloud` takes an
-endpoint id, slug or name; with a single endpoint it is chosen automatically.
-
-Under the hood a push negotiates which content-addressed chunks the server
-lacks, uploads only those via presigned URLs, then `commit`s the manifest (the
-server answers `201 Created` with the new generation and its mirror state).
-Every branch's upstream (`branchUpstreams`) and the real remote-tracking shas
-(`upstreamTips`) travel in the manifest, so a pull recreates remotes and
-tracking refs without a network fetch and `offload` sees exactly the unpushed
-commits the source machine saw. A push reports what actually moved, e.g.
-`Pushed generation 2: 1.2 KiB uploaded (2.0 MiB logical, 99.9% reused), 3 chunks
-(1 uploaded, 2 reused)`; `--json` adds `uploadedBytes`, `logicalBytes`,
-`reusedBytes` and `savingsRatio`, and `teleport --cloud --json` prints a single
-`{ push, cloudSession }` document. `--cloud` opens
-the thread URL the backend returns for its linked app (falling back to the
-production app link on older backends). `pull --resume` always resumes the
-harness inside the restored tree (add `--dry-run` to see the launch plan), so
-the next prompt lands in the restored transcript even when the original
-directory still exists on the same machine. Restored Claude transcripts are
-filed under Claude Code's own project slug for the destination path (every
-non-alphanumeric character becomes `-`), so `claude --resume` finds them in
-paths with underscores or dots such as `/opt/workspace_base/capsule`. macOS
-AppleDouble `._*` files and `.DS_Store` never enter the worktree archive. Worktrees compressed with `zstd`
-are decompressed by Node itself when the `zstd` binary is missing; on a Node
-without zstd support the pull fails with a message naming the binary to install.
-
-`push` bundles each repo (thin against the previous generation when possible),
-tars the dirty and untracked files, and captures the harness transcript for the
-session that was working there. `pull` reconstructs the repos from their
-bundles, restores branches, upstreams and the dirty worktree, and places the
-harness transcript under the restored path so `--resume` continues the exact
-session.
-
-## Offload
-
-`offload` pushes the project, waits until the capsule is verified on redundant
-mirrors, then removes the local copy. On macOS, project files move to Trash.
-Recognized, excluded, untracked `node_modules` directories are deleted from
-that Trash copy by default, so dependency bytes actually leave the disk.
-`--keep-dependencies` retains them in Trash. Other caches remain in Trash until
-their cleanup patterns have been confirmed. If the move to Trash fails, offload
-stops without deleting the project. It refuses when a repo holds commits no
-remote has, unless you pass `--allow-unpushed`.
-
-```bash
-heyditto offload ~/code/old-project      # verify, confirm, delete
-heyditto offload --yes                   # skip the confirmation
-heyditto offload --keep-dependencies     # preserve node_modules in Trash
-```
-
-Recover any time with `heyditto teleport pull <capsule> <path>`.
-After pulling, reinstall Node dependencies that were removed during offload;
-`node_modules` is not stored in the capsule.
-
-## Storage mirrors
-
-Ditto stores capsules redundantly on its own storage. You can also bring your
-own S3-compatible bucket (AWS S3, Cloudflare R2, Backblaze B2, MinIO, Hippius)
-and mirror capsules to it — to all buckets or a chosen subset.
-
-```bash
-heyditto storage add --name my-r2 --endpoint https://<acct>.r2.cloudflarestorage.com \
-  --region auto --bucket ditto-teleport --access-key … --secret-key …
-heyditto storage list
-heyditto storage test my-r2               # name or id
-heyditto storage remove my-r2
-heyditto storage mirror project all      # or: heyditto storage mirror project <id>,<id>
-```
-
-Buckets are managed through the teleport API (`/api/v5/teleport/buckets`), so the
-saved CLI key is all you need. A bucket added with `storage add` is a teleport
-mirror by default; pass `--no-mirror` to keep it out of mirror policies.
-
-`teleport pull` and `teleport --cloud` need a committed generation: a capsule that
-was created but whose push failed reports `has no generations yet`.
-
-## Environment
-
-- `DITTO_API_KEY` (optional) — MCP API key override. Agents can instead run `heyditto init --json` for no-human setup.
-- `DITTO_API_BASE` (optional) — API base URL. Defaults to `https://api.heyditto.ai`. Useful for local dev (`http://localhost:3400`).
-- `DITTO_SESSION_ID` (optional) — pin an explicit MCP session id for this shell (see `session`).
-- `DITTO_CONFIG_DIR` (optional) — config directory for the saved key, default endpoint and session records. Defaults to `$XDG_CONFIG_HOME/heyditto/cli` or `~/.config/heyditto/cli`.
-
-## Output
-
-Every data command and `status` accepts `--output <format>`, where `<format>` is one of:
-
-- `json` — guaranteed structured JSON (parses the server text block, re-emits pretty-printed JSON).
-- `text` — the server's text block as-is (the default; for data commands this is already JSON).
-- `markdown` — same as `text`; reserved for future markdown rendering.
-- `raw` — the full MCP response envelope as JSON.
-
-```bash
-heyditto search "X" --output json | jq '.results[] | {id, similarity, preview: .userPreview}'
-heyditto status --output json | jq '.tools'
-```
-
-## Related
-
-- **[`@heyditto/mcp`](https://github.com/ditto-assistant/ditto-mcp)** — local stdio MCP bridge with OAuth (different surface; pair with Claude Desktop / Cursor).
-- **[ditto-clawhub](https://github.com/ditto-assistant/ditto-clawhub)** — the ClawHub / OpenClaw skill that ships alongside this CLI.
-- **Web app:** https://app.heyditto.ai
+Inside a repository whose `.ditto/config.toml` sets `default_endpoint`, `heyditto tools`
+(`servers`, `list`, `describe`, `call`, `read-resource`) attaches to that Router endpoint
+automatically (matching `heyditto claude` and `heyditto codex`). Outside a configured
+repository, `heyditto tools` defaults to your signed-in **personal HeyDitto account's** connected
+apps, personal custom MCP servers, and personal chat connectors (ignoring any saved global
+default endpoint). Pass `--endpoint <slug>` (or `--profile <name>` / `DITTO_PROFILE=<name>`)
+to attach to a specific Router endpoint instead; pass `--personal` to force personal account
+mode even inside a `.ditto` repository or when `DITTO_PROFILE` is set. Use `heyditto tools policy`
+to view or update your personal account `/v1/mcp` approval settings (for example
+`heyditto tools policy set --add-auto-approve 'discord_*'`).
+
+## Environment Variables
+
+- `DITTO_API_KEY`: static `ditto_mcp_` API key (overrides config file).
+- `DITTO_API_BASE`: API origin (default `https://api.heyditto.ai`).
+- `DITTO_PROFILE`: named endpoint profile override for the current shell (overridden by `--endpoint` or `--personal` on `heyditto tools`).
+- `DITTO_HOST_ID`: Remote Control host id for this process's sessions (set by HeyDitto Desktop so the sessions it starts belong to its machine).
+- `DITTO_CONFIG_DIR`: config and `updates/` directory (default `~/.config/heyditto/cli`).
+- `DITTO_CLI_AUTO_UPDATE=0` / `DISABLE_AUTOUPDATER=1`: disable background update checks.
+- `DITTO_CLI_PINNED=1`: bypass cached self-updates and run the installed package.
 
 ## Development
 
+Requires Node `22.23.4+` (see `.nvmrc`). Defined in [package.json](package.json) and [Justfile](Justfile):
+
 ```bash
-just install
-just check       # tsc --noEmit
-just build       # tsc to dist/
-just verify      # check + build + pack --dry-run
+npm install
+npm run check         # tsc -p tsconfig.json --noEmit (just check)
+npm run build         # compile dist/ + build update lock (just build)
+npm test              # node --test (just test)
+npm run verify        # check + build + test + npm pack --dry-run (just verify)
+just local-status     # smoke against http://localhost:3400
 ```
 
-Releases are automated via [semantic-release](https://github.com/semantic-release/semantic-release) on push to `main`. npm provenance is enabled — every published version is signed by the GitHub Actions OIDC identity. Trusted publishing is configured at the npm registry.
+| Path | Purpose |
+| --- | --- |
+| `src/` | CLI entry (`entry.ts`, `cli.ts`), command modules (`commands.ts`, `review-commands.ts`, `org-commands.ts`, `app-commands.ts`), `agents/`, `dittoconfig/`, `gamma/`, `relay/`, `remote/` |
+| `test/` | Node test suites (`*.test.mjs`) |
+| `plugins/ditto-remote/` | Remote-control plugin assets (`npm run plugin:build`) |
+| `scripts/` | Build lock, remote plugin build, and Claude router launcher |
+| `docs/` | T3 Code, Claude hooks, channel approvals, and remote input docs |
+| `.depot/workflows/ci.yml` | Depot CI runs typecheck, build, `npm test`, and pack dry-run on PRs and `main` |
+| `.github/workflows/publish.yml` | `semantic-release` npm OIDC trusted publish on `main` |
+
+## Agent Guidance
+
+Read [AGENTS.md](AGENTS.md) and [CLAUDE.md](CLAUDE.md) before opening a PR. Non-negotiable rules:
+
+- **Conventional commits & PR titles are mandatory**: `feat:` (minor), `fix:` (patch), `BREAKING CHANGE:` footer (major — do not rely on `feat!:` alone), `docs:`/`chore:`/`refactor:`/`test:`/`ci:` (no release).
+- **Squash merge only**: PR title becomes the squash commit header consumed by `semantic-release`.
+- **Never edit `package.json` `version`, create tags, or commit `dist/`**: `semantic-release` computes versions and rebuilds via `prepack`.
+- **CI preflight**: run `depot ci run --workflow .depot/workflows/ci.yml --job verify` before pushing code changes.
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+[MIT](LICENSE)
 
-## Repository configuration (`.ditto/`)
+### Funding a scheduled coding job
 
-`.ditto/` is the versioned, discoverable contract a repository gives Ditto — endpoint
-bindings, Teleport policy, environment and task settings — validated by the same
-schema in the CLI, backend, web and desktop (vendored as `src/dittoconfig/schema.json`).
+A script can pass a typed `workflowBilling` reference to
+`tools.execute_budgeted_agent_job`. The runner accepts one pi job per workflow
+per UTC week, starting Monday. It reserves the full compute window before
+limiting inference. A failed dispatch can consume the week's reservation.
+Other tools and agentic steps have independent budgets.
 
-```sh
-heyditto repo init               # scaffold .ditto/config.toml + .ditto/mise.toml from detected projects
-heyditto repo validate           # exit 1 on any problem, naming the file and key
-heyditto repo show               # effective document with the layer each table came from
-heyditto teleport plan [path]      # what a push would capture, per project, with byte estimates
-heyditto repo apply [--dry-run]  # make your Router endpoints match .ditto/endpoints/*.toml
-```
-
-### Router profiles
-
-A `.ditto/endpoints/<name>.toml` is a Router profile checked into the repository:
-model, routing, tools, and the Claude Code or Codex system prompt, which is read
-from a file next to it. `repository.default_endpoint` in `.ditto/config.toml`
-names the profile that `heyditto claude` / `codex` use when no `--endpoint` is
-given, from anywhere inside the repository. `--endpoint` always wins.
+In the repository's `.ditto/config.toml`, choose credits with
+`[workflow.billing]`, `mode = "ditto_credits"` and `weekly_limit_cents = 500`.
+For BYOK, reference an existing vault key by provider and label.
 
 ```toml
-# .ditto/endpoints/dev.toml
-managed = true
-name = "dev"
-slug = "ditto-dev"                       # the endpoint slug within its owner
-model = "openai/gpt-6.1-sol"
-[settings]
-owner = "@omniaura"                      # or "personal" (the default)
-model_mode = "passthrough"
-code_mode = true
-kind_routes = { aside = "z-ai/glm-5.3-flash" }
-claude_prompt = { file = "../prompts/claude.md", mode = "replace" }
+[vault.ci]
+provider = "openrouter"
+key_name = "release"
+# org_id = "..." # organization UUID for an admin in a space it owns
+
+[workflow.billing]
+mode = "byok"
+vault = "ci"
+weekly_limit_cents = 500
 ```
 
-`owner = "@<org>"` targets that organization's endpoint, so you must be a member
-who can manage it. `owner = "personal"` creates the endpoint in your own account,
-billed to you, so anyone who clones the repository gets the same setup.
-`heyditto repo apply` creates the endpoint when it is missing and otherwise
-changes only the fields that differ. Settings the file does not name, such as a
-tool list curated in the console, are left alone. An unknown setting is an
-error, not a no-op. Edit the prompt by editing its file and running
-`heyditto repo apply`. `heyditto endpoints set <slug> --claude-prompt @file`
-still works for a one-off change, but the next apply returns the endpoint to
-what the repository says.
-
-Settings: `owner`, `claude_prompt` / `codex_prompt` (`file`, `mode`,
-`autoupdate`), `system_prompt`, `model_mode`, `routing_mode`, `billing_mode`,
-`stream_granularity`, `context_compaction`, `result_compression`,
-`speculative_compaction`, `tool_compression`, `code_mode`,
-`precompact_at_tokens`, `max_tool_rounds`, `memory_depth`, `recall`, `record`,
-`record_trace`, `record_attachments`, `trace_retention_days`, `batch`,
-`batch_max_requests`, `tools`, `tool_approval_mode`, `auto_approve_tools`,
-`tool_deny`, `claude_native_tool_blocks`, `required_connections`, `kind_routes`, `model_routes`,
-`subagent_routes`, `aliases`, `failover`.
-
-Failover is off unless explicitly enabled. For example, a repository profile can
-set `failover = { enabled = true, model = "openai/gpt-5.6-luna", max_cost_usd = 0.25 }`.
-The equivalent command is `heyditto endpoints set <slug> --failover on
---failover-model openai/gpt-5.6-luna --failover-max-cost 0.25 --yes`.
-It uses only the endpoint's permitted provider keys and billing mode. Switching
-may refill the prompt cache, so the Router checks a conservative cold-cache quote
-before sending the request. Missing pricing, an unbounded cost, or a quote above
-the cap stops fallback. The chosen provider and model stay pinned for normal
-turns and compaction, across backend restarts, until a new session (or seven days
-of inactivity). The cap applies to each request on the fallback, not the session
-total. Endpoint/key spend limits still apply separately. A session identifier is
-required for fallback; Claude Code and Codex supply one automatically.
-
-`tool_deny` lists router tools the endpoint never runs, whatever a client asks:
-tool names, globs such as `"gmail__send_*"`, or a class (`"class:gated"`,
-`"class:write"`). Denied tools are hidden from the model, and a call to one is
-refused. On an organization endpoint, changing it needs endpoint policy
-authority.
-
-`claude_native_tool_blocks = true` writes each router tool call and its result
-into Claude Code's own transcript (`server_tool_use` / `mcp_tool_result`), so
-the router rebuilds earlier turns from the transcript instead of its memory, and
-a deploy no longer loses them. Claude Code does not draw these blocks in its live
-view; they appear in the session file and in tools that read it.
-
-Layers: workspace `.ditto/` (a parent folder of many repos) < repository `.ditto/` <
-ignored `.ditto/local.toml` < flags. Secrets are never literals: use `secret://`
-references. Paths are repository-relative and cannot escape it.
-
-`teleport plan` discovers repositories, worktrees and nested projects under a folder
-(the folder itself need not be a repository), detects project types from a catalog
-adapted from [Kondo](https://github.com/tbillington/kondo) (MIT; detection and exclusion
-knowledge only, never its cleanup), and applies regenerable-artifact exclusions per
-project and path: a directory named `build` is only excluded under a project whose type
-says so. Tracked artifact directories are flagged rather than claimed excluded.
-`heyditto offload` refuses to delete a folder when unrelated files, unknown projects or
-escaping symlinks beneath it would be lost.
-
-### Native Claude inference and remote delivery
-
-`heyditto claude` keeps using Ditto Router for inference. `--mcp` changes
-how tools are attached; it does not change the inference provider.
-
-Use your native Claude Code account while attaching only the endpoint's selected
-MCP tools:
-
-```sh
-claude auth login
-heyditto claude --mcp-only --endpoint my-tools
-```
-
-The CLI terminal bridge remains the default remote transport. The launch prints
-a direct Ditto chat link, and live launches are listed by harness in the app's
-Apps view, with Router or MCP-only labels and device presence. MCP-only launches
-are saved under Claude Code in Main Memory; the endpoint supplies tools with its
-existing deny rules and approvals. The endpoint credential is never used for
-native model inference. Missing MCP configuration fails without switching to
-Router inference.
-
-For Claude Code's Channels research preview:
-
-```sh
-heyditto claude --mcp-only --endpoint my-tools --remote-transport channels
-```
-
-This attaches a launch-scoped local stdio MCP server declaring `claude/channel`
-and explicitly selects it using Claude's development-channel flag. Claude shows
-its own opt-in prompt; organization policy must also permit Channels. A regular
-MCP tools connection alone does not enable inbound prompts. Keep a supported,
-current Claude Code version and native account signed in.
-
-The adapter pushes `notifications/claude/channel` with a turn ID. A transport
-write is not a model receipt: the session stays awaiting receipt until Claude
-calls `acknowledge`, and finishes only after `reply`. The reply is shown in the
-remote composer. Native local conversation history remains in Claude Code;
-this mode does not proxy model requests or mirror its entire transcript.
-
-Channels supports prompt text and attachments. Use the CLI transport for slash
-commands, remote permission answers, interruption and Teleport checkpoints;
-Channels cannot perform those terminal operations. Senders authenticate through
-the same owned-session host bridge as CLI remote control. Redelivery of a turn
-ID does not inject a second prompt.
-
-Claude Code launch defaults can be saved on an endpoint in the developer console
-or in a repository endpoint profile:
+Opt in from a workflow TOML file.
 
 ```toml
-[settings]
-claude_inference = "native" # native Claude account; "router" uses Ditto Router
-claude_remote_transport = "channels" # "cli" uses the terminal bridge
+name = "Maintenance"
+[billing]
+from = "config"
+
+[[steps]]
+key = "repair"
+name = "Run a repair"
+kind = "script"
+allowed_tools = ["execute_budgeted_agent_job"]
+script = 'return tools.execute_budgeted_agent_job({prompt:"Run the project checks.", model:"openai/gpt-5", billing:workflowBilling});'
 ```
 
-`heyditto claude` reads the repository's default endpoint profile; `--endpoint`
-selects the cloud profile directly. Repository launch settings override cloud
-settings without requiring `repo apply`; `repo apply` also saves them to the
-cloud. Explicit `--mcp-only`, `--no-mcp-only`, and `--remote-transport` flags
-win for one launch. Resuming retains the previous session's choices. Channels
-requires interactive native Claude Code, an eligible signed-in account and an
-organization that allows Channels. The CLI attaches `ditto-remote` and adds the
-development channel flag in one launch; Claude's experimental-channel
-confirmation still appears. Router inference defaults to the CLI bridge.
+For per-workflow settings, put the mode, limit and optional vault alias
+directly under `[billing]` in place of `from`. A BYOK job takes a provider-native
+model ID. Omit `org_id` to use your own key and omit `key_name` for the
+unlabeled key. Store only references in Git. Repository billing is independent
+of machine-local overrides. Running unattended requires preauthorizing the
+budgeted tool explicitly. If the service lacks that tool, apply the server
+update before scheduling paid work.
 
-Channel distribution and approval: [Claude Code channel approval plan](docs/claude-channel-approval.md).
+### Ditto Garden quality, security, and augmentation workflows
 
-### Organization member access
-
-Use explicit organization scope when inspecting or changing access:
+A company manager chooses one enrolled repository, its Review Space and a job budget.
+The GitHub installation must already grant access. Use `heyditto review access`
+to inspect it and `heyditto garden add owner/repo --org acme` for a new registration.
+A staff member with Backroom access can pin `review_memories`, `ditto_garden`, and
+`agentic_pentest` individually with `heyditto garden flag --org acme --key NAME --state on --confirm`.
 
 ```sh
-heyditto orgs members --org your-team --output json
-heyditto orgs allowance @teammate --org your-team --output json
-heyditto orgs set-role @teammate member --org your-team --expected-role viewer --dry-run
-heyditto orgs set-role @teammate member --org your-team --expected-role viewer
+heyditto garden org-status --org acme
+heyditto garden policy acme/widgets --org acme --auto-merge on --merge-method squash --max-prs-per-day 2 --max-merges-per-day 2 --daily-budget-cents 500 --security-sweep on --augmentation on
+heyditto garden memory acme/widgets --org acme --space acme/dev
+heyditto garden memories acme/widgets --org acme --status active
+heyditto garden revoke-memory PAIR_ID --repository acme/widgets --org acme --reason "rule overturned"
+heyditto garden configure acme/widgets --org acme --space acme/dev --task regression --weekly-cents 500
+heyditto garden configure acme/widgets --org acme --space acme/dev --task security --sweep-scope org --apply
+heyditto garden security-sweep --org acme --mode local_sandbox
+heyditto garden pulls acme/widgets --org acme
+heyditto garden merge 42 --repository acme/widgets --org acme --dry-run
+heyditto garden audit --org acme
 ```
 
-`allowance` reads your own allowance when the member is omitted. Current org managers can inspect another member by exact id, email or handle. It uses Ditto MCP, exposes no company balance or purchase history, and changes no budget. MCP refusals exit with an error.
+`heyditto garden scan` finds functions that are near copies of each other, even
+when the variables were renamed. It reads TypeScript, JavaScript, Go and Python on
+your machine and needs no account, model or network.
 
-`set-role` resolves exactly one member, sends only the role, and reports the previous role. `--expected-role` is a client preflight, not an atomic compare-and-set. Owner/admin authorization and last-owner/last-manager protections are enforced by the backend. Reverting a role uses the same command with the reported previous role and current authorization. Directory listing is capped at 2000 rows and reports possible truncation. Role changes refuse a directory at that cap, since an exact name lookup cannot be guaranteed complete. These commands need a full account CLI key and a backend that admits the member routes; narrowed space/tool/thread keys are refused.
+```sh
+heyditto garden scan                       # largest groups first
+heyditto garden scan --min-copies 3 --min-lines 20 --similarity 90
+heyditto garden scan --write-baseline      # accept today's copies in .ditto/duplicates.json
+heyditto garden scan --check               # exit 1 on a new copy and name the function to reuse
+```
 
+Commit the baseline and add `--check` to your lint script to stop new copies while
+the old ones are cleaned up. A match is a lead. Some copies are meant to differ.
 
-Stop also covers a steering command that races its server enqueue. Unknown
-cancellation IDs are retained for 5 minutes (at most 256 entries) in the current
-CLI session and cancel only the matching later steer. They do not cancel normal
-queued prompts or interrupt unrelated current turns. Repeated exact Stop frames
-send one physical interrupt. This intent does not survive a fresh CLI process;
-steering is not automatically replayed offline.
+Two Garden tasks do that work on a schedule. `duplicates` merges one group per
+job and records the baseline. `lint` looks for a mistake fixed in at least two of
+your reviewed PRs and adds a check that fails on the old code. Each has its own
+workflow and weekly budget, and opens at most one PR per job.
+
+```sh
+heyditto garden configure acme/widgets --org acme --space acme/dev --task duplicates --weekly --apply
+heyditto garden configure acme/widgets --org acme --space acme/dev --task lint --weekly --apply
+```
+
+If the repository already has a saved policy, a manager must first add the new
+tasks with `heyditto garden policy acme/widgets --org acme --tasks ...`, listing
+every allowed task.
+
+Configure defaults to a dry run. Add `--apply` to authorize the budgeted tool,
+`--weekly` to run on Mondays at 14:00 UTC, and `--auto-merge` to opt the workflow
+into the server-side closed-loop merge rail (only active when repository policy
+explicitly enables `auto_merge`). Choose `regression`, `property`, `e2e`,
+`simulation`, `simplify`, `cleanup`, `security`, or `augmentation`.
+Inspect tracked PRs with `heyditto garden pulls`, evaluate readiness with
+`heyditto garden gate 42 --repository acme/widgets --org acme`, and execute or
+dry-run exact-head merges with `heyditto garden merge`.
+
+### Shared to-dos
+
+Use the same personal MCP connection and Space permissions as Ditto. Omit
+`--space` for personal tasks. Use `heyditto knowledge-graphs` to find aliases.
+
+```sh
+heyditto todos list --space team/work --limit 50 --json
+heyditto todos create "Verify totals" --project QA --notes-file notes.md --space team/work
+heyditto todos get QA-1 --history --space team/work
+heyditto todos comment QA-1 --file results.md --space team/work
+heyditto todos update QA-1 --priority 2 --status doing --space team/work
+heyditto todos close QA-1 --space team/work
+```
+
+Closing changes Ditto status. External changes depend on an explicitly configured mirror.
+After a timeout check history before resubmitting comments or creates.

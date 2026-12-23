@@ -18,6 +18,7 @@ import { openInBrowser } from "../browser.js";
 import { endpointURL, resolveApiKey } from "../config.js";
 import { deviceLogin } from "../device-login.js";
 import { formatActivation } from "../endpoint-format.js";
+import { addProfileOption, explicitProfileEndpoint, readDefaultEndpoint } from "../profiles.js";
 import { readStoredAuth, saveLogin, updateStoredAuth } from "../store.js";
 import { err as c } from "../ui.js";
 import { assertEndpointActive, pickEndpoint } from "./launch.js";
@@ -260,13 +261,13 @@ async function confirmYes(question: string): Promise<boolean> {
 async function resolveEndpointFor(options: CodexAppOptions, selected: SelectedEndpoint | undefined): Promise<{ endpoint: InferenceEndpoint; catalog: InferenceEndpointsResponse }> {
   const catalog = await listEndpoints();
   const endpoints = catalog.endpoints;
-  const stored = (await readStoredAuth())?.defaultEndpoint;
-  const wanted = options.endpoint?.trim();
+  const wanted = options.endpoint?.trim() || (await explicitProfileEndpoint())?.endpoint;
   if (wanted) {
     const match = findEndpoint(endpoints, wanted);
     if (match) return { endpoint: match, catalog };
     throw new Error(`no endpoint named "${wanted}". Available: ${endpoints.map((e) => e.slug).join(", ")}`);
   }
+  const stored = await readDefaultEndpoint();
   if (selected) {
     const match = findEndpoint(endpoints, selected.id) ?? findEndpoint(endpoints, selected.slug);
     if (match) return { endpoint: match, catalog };
@@ -306,6 +307,23 @@ async function ensureLogin(endpoint: string | undefined): Promise<SelectedEndpoi
   return result.endpoint;
 }
 
+/**
+ * True when `model` came from codex-app: the one it wrote, or one the user
+ * then chose in Desktop's Ditto picker, which Desktop saves to config.toml.
+ * Such a model means nothing to the login that --unset restores.
+ */
+async function isDittoModel(model: string | undefined, record: { model?: string; modelCatalog?: string } | undefined): Promise<boolean> {
+  if (model === undefined || record === undefined) return false;
+  if (model === record.model) return true;
+  if (record.modelCatalog === undefined) return false;
+  try {
+    const catalog = JSON.parse((await readMaybe(record.modelCatalog)) ?? "") as CodexModelCatalog;
+    return catalog.models.some((m) => m.slug === model);
+  } catch {
+    return false;
+  }
+}
+
 /** Restores a key codex-app took over: previous value back, or ours removed. */
 function restoreKey(raw: string | undefined, key: string, ours: string | undefined, previous: string | null | undefined): string | undefined {
   const current = topLevelString(raw, key);
@@ -332,11 +350,17 @@ export async function unsetCodexApp(): Promise<void> {
   if (record.modelProvider !== undefined) configText = restoreKey(configText, "model_provider", record.modelProvider, record.previousModelProvider) ?? configText;
   if (record.modelCatalog !== undefined) configText = restoreKey(configText, "model_catalog_json", record.modelCatalog, record.previousModelCatalog) ?? configText;
   if (record.model !== undefined) {
-    configText = restoreKey(configText, "model", record.model, record.previousModel) ?? configText;
+    const currentModel = topLevelString(configText, "model");
+    const ours = (await isDittoModel(currentModel, record)) ? currentModel : record.model;
+    configText = restoreKey(configText, "model", ours, record.previousModel) ?? configText;
   }
   if (configText !== undefined && configText !== configRaw) {
     await writeFile(configPath, configText, { mode: 0o600 });
     log(`restored ${configPath}`);
+  }
+  // Kept when config.toml still names it: Codex refuses to start without the file.
+  if (record.modelCatalog !== undefined && topLevelString(configText, "model_catalog_json") !== record.modelCatalog) {
+    await rm(record.modelCatalog, { force: true });
   }
 
   const authRaw = await readMaybe(authPath);
@@ -396,7 +420,9 @@ export async function runCodexApp(options: CodexAppOptions): Promise<void> {
   // default, not a pin: the user can keep choosing models in Desktop.
   const catalogPath = path.join(home, "ditto-models.json");
   const previousBaseUrl = previousValue(configRaw, "openai_base_url", record?.baseUrl, record?.previousBaseUrl);
-  const previousModel = previousValue(configRaw, "model", record?.model, record?.previousModel);
+  const configuredModel = topLevelString(configRaw, "model");
+  const oursModel = (await isDittoModel(configuredModel, record)) ? configuredModel : record?.model;
+  const previousModel = previousValue(configRaw, "model", oursModel, record?.previousModel);
   const previousModelProvider = previousValue(configRaw, "model_provider", record?.modelProvider, record?.previousModelProvider);
   const previousModelCatalog = previousValue(configRaw, "model_catalog_json", record?.modelCatalog, record?.previousModelCatalog);
   const previousForcedLogin = previousValue(configRaw, "forced_login_method", record?.forcedLogin ?? "api", record?.previousForcedLogin ?? null);
@@ -552,7 +578,7 @@ export async function runCodexApp(options: CodexAppOptions): Promise<void> {
 /** Registers `codex-app` on the program (which must have enablePositionalOptions()). */
 export function registerCodexAppCommand(program: Command, addExamples: (c: Command, ex: string) => Command): void {
   addExamples(
-    program
+    addProfileOption(program
       .command("codex-app")
       .description("connect Codex Desktop (ChatGPT.app) to Ditto Router and load its model picker")
       .summary("wire the Codex desktop app to a Ditto endpoint")
@@ -572,7 +598,7 @@ export function registerCodexAppCommand(program: Command, addExamples: (c: Comma
       .option("--dry-run", "print what would be written without touching anything")
       .action(async (options: CodexAppOptions) => {
         await runCodexApp(options);
-      }),
+      })),
     `  heyditto codex-app                          sign in, pick an endpoint, wire the app
   heyditto codex-app --endpoint my-endpoint --budget 500000
   heyditto codex-app --model glm-5.3-flash    pin the app's model

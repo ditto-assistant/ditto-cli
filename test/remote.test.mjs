@@ -401,6 +401,8 @@ test("headless: one codex exec per turn, resumed thread, catalog rules, clean Ct
     stub.send({ type: "turn.deliver", turnId: "h2", sessionId: announce.sessionId, text: "second" });
     const f2 = await stub.waitFor((f) => f.type === "turn.finished" && f.turnId === "h2");
     assert.equal(f2.exitCode, 0);
+    assert.equal(f1.response, "answer: first");
+    assert.equal(f2.response, "answer: second");
     const runs = fakes.entries().filter((e) => e.mode === "headless");
     assert.equal(runs.length, 2);
     assert.equal(runs[0].args[0], "exec");
@@ -449,7 +451,8 @@ test("headless: claude turns resume the session id after the first one and -p se
     assert.equal(announce.sessionId, "sess-abc");
     await waitUntil(() => fakes.entries().some((e) => e.mode === "headless"), { what: "seed turn" });
     stub.send({ type: "turn.deliver", turnId: "c2", sessionId: "sess-abc", text: "next" });
-    await stub.waitFor((f) => f.type === "turn.finished" && f.turnId === "c2");
+    const completed = await stub.waitFor((f) => f.type === "turn.finished" && f.turnId === "c2");
+    assert.equal(completed.response, "done: next");
     const runs = fakes.entries().filter((e) => e.mode === "headless");
     assert.equal(runs.length, 2);
     assert.deepEqual(runs[0].args.slice(0, 2), ["--session-id", "sess-abc"]);

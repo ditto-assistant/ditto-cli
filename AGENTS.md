@@ -10,8 +10,10 @@ Every commit subject AND every PR title MUST match conventional commits:
 | --- | --- |
 | `feat: <…>` | minor bump (1.x.0) |
 | `fix: <…>` | patch bump (1.1.x) |
-| `feat!: <…>` or body containing `BREAKING CHANGE:` | major bump (x.0.0) |
+| `feat: <…>` with a `BREAKING CHANGE:` commit footer | major bump (x.0.0) |
 | `chore:`, `docs:`, `refactor:`, `test:`, `ci:`, `build:`, `style:`, `perf:` | no release |
+
+The installed analyzer did not release a `feat!:` title alone in PR #121. Put `BREAKING CHANGE:` in the squash commit body for a major release.
 
 Subject is lowercase, verb-first, no trailing period.
 
@@ -45,7 +47,7 @@ The built-in `GITHUB_TOKEN` cannot push the generated version commit through the
 
 ## CI validation
 
-`.depot/workflows/ci.yml` runs `npm run verify` (typecheck, build, tests, and pack dry-run) on pull requests and pushes to `main`. Before pushing affected changes, run `depot ci run --workflow .depot/workflows/ci.yml --job verify`. After pushing, inspect GitHub checks at the current PR head and use `depot ci diagnose` and `depot ci logs` for Depot failures.
+`.depot/workflows/ci.yml` runs the `npm run verify` commands as separate steps (typecheck, build, `npm test`, and pack dry-run) on pull requests and pushes to `main`. Before pushing affected changes, run `depot ci run --workflow .depot/workflows/ci.yml --job verify`. After pushing, inspect GitHub checks at the current PR head and use `depot ci diagnose` and `depot ci logs` for Depot failures.
 
 The existing GitHub `CLI verification` workflow stays enabled during migration so its results can be compared with Depot. Retire `.github/workflows/ci.yml` in a follow-up after observing a successful automatic Depot run on the landed commit and confirming the required check contexts. Keep the `Release` workflow on GitHub-hosted runners for npm trusted publishing; do not duplicate publishing in Depot or copy `RELEASE_TOKEN` there.
 

@@ -1,6 +1,8 @@
 import { TOOL_DENY_HEADER } from "./claude-deny.js";
-import { MCP_KEY_ENV, TOOL_SURFACE_HEADER, TOOL_SURFACE_MCP, attachmentSettings, withClaudeSettings } from "./claude-mcp.js";
-import { type HarnessPlan, type PlanInput, SESSION_HEADER, apiRootOf } from "./types.js";
+import { CLASSIFIER_APPLIED_ENV } from "./cliproxy.js";
+import { MCP_KEY_ENV, TOOL_SURFACE_HEADER, TOOL_SURFACE_MCP, attachmentSettings, mergeSettings, withClaudeSettings } from "./claude-mcp.js";
+import { harnessHeaders } from "./harness-headers.js";
+import { HARNESS_HEADER, HARNESS_VERSION_HEADER, type HarnessPlan, type PlanInput, SESSION_HEADER, apiRootOf } from "./types.js";
 
 /**
  * Builds the `claude` invocation.
@@ -31,11 +33,16 @@ export function planClaude(input: PlanInput): HarnessPlan {
   // the router told not to inject them a second time.
   if (input.mcp) args.push("--mcp-config", input.mcp.config);
   args.push(...input.passthrough);
-  const finalArgs = input.mcp ? withClaudeSettings(args, attachmentSettings(input.mcp), { cwd: input.cwd }) : args;
+  // One --settings carries everything Ditto adds: native MCP's permission
+  // rules and Ditto's own hooks, merged into any --settings the user passed.
+  // Hooks apply whoever runs inference (Router, CLIProxy or --mcp-only).
+  const ours = mergeSettings(input.mcp ? attachmentSettings(input.mcp) : {}, input.hooks?.settings ?? {});
+  const finalArgs = withClaudeSettings(args, ours, { cwd: input.cwd });
 
   const deny = input.toolDeny?.length ? `${TOOL_DENY_HEADER}: ${input.toolDeny.join(",")}` : undefined;
   const surface = input.mcp ? `${TOOL_SURFACE_HEADER}: ${TOOL_SURFACE_MCP}` : undefined;
-  const headers = [inheritedHeaders(input.env.ANTHROPIC_CUSTOM_HEADERS), `${SESSION_HEADER}: ${input.sessionId}`, deny, surface]
+  const identity = harnessHeaders("claude", input.harnessVersion).map(([name, value]) => `${name}: ${value}`);
+  const headers = [inheritedHeaders(input.env.ANTHROPIC_CUSTOM_HEADERS), `${SESSION_HEADER}: ${input.sessionId}`, deny, surface, ...identity]
     .filter((h): h is string => Boolean(h))
     .join("\n");
 
@@ -45,21 +52,48 @@ export function planClaude(input: PlanInput): HarnessPlan {
     ANTHROPIC_CUSTOM_HEADERS: headers,
   };
   if (input.model) envSet.ANTHROPIC_MODEL = input.model;
-  if (input.mcp) envSet[MCP_KEY_ENV] = input.apiKey;
+  if (input.mcp) envSet[MCP_KEY_ENV] = input.mcpApiKey ?? input.apiKey;
+  // A launch inside a classifier-routed session inherits the classifier id
+  // that launch set. Anywhere this launch does not set it, the id names a
+  // model nobody serves (native, another proxy) or one the Router quietly
+  // resolves to the endpoint default, so drop it. A value the user set
+  // themselves carries no marker and stays.
+  const inheritedClassifier = input.env[CLASSIFIER_APPLIED_ENV];
+  const staleClassifier = !input.autoModeClassifierModel && inheritedClassifier !== undefined
+    ? [CLASSIFIER_APPLIED_ENV, ...(input.env.CLAUDE_CODE_AUTO_MODE_MODEL === inheritedClassifier ? ["CLAUDE_CODE_AUTO_MODE_MODEL"] : [])]
+    : [];
   if (input.mcpOnly) {
     // Endpoint keys are only MCP credentials in this mode. Never forward one
     // to Anthropic or inherit a parent launch's inference gateway settings.
     return {
       command: "claude", args: finalArgs,
       envSet: input.mcp ? { [MCP_KEY_ENV]: input.apiKey } : {},
-      envUnset: ["ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_CUSTOM_HEADERS", "ANTHROPIC_MODEL", "ANTHROPIC_API_KEY"],
+      envUnset: ["ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_CUSTOM_HEADERS", "ANTHROPIC_MODEL", "ANTHROPIC_API_KEY", ...staleClassifier],
       installHint: "install Claude Code and sign in with `claude auth login`",
     };
   }
-  // Claude Code's server-side auto-mode classifier needs the dangerous-tool-use
-  // beta and `safeguards` field, which the router does not forward; a rejection
-  // denies every auto-mode tool use. Decide locally unless the caller chose.
+  // Intermediaries do not forward Claude Code's auto-mode classifier fields.
+  // Decide locally for Router and CLIProxy inference unless the caller chose.
   if (input.env.CLAUDE_CODE_AUTO_MODE_SERVER === undefined) envSet.CLAUDE_CODE_AUTO_MODE_SERVER = "0";
+  if (input.localInference) {
+    // Cloud MCP auth never becomes the local inference credential, and a
+    // parent Router launch's custom headers/other provider modes stay out.
+    delete envSet.ANTHROPIC_CUSTOM_HEADERS;
+    if (input.autoModeClassifierModel) {
+      // Only the Auto Mode classifier reads this id, so CLIProxy can route
+      // permission checks by model alone. The request-class header lets the
+      // proxy confirm the call is auxiliary rather than a main-loop turn that
+      // happened to name the same id.
+      envSet.CLAUDE_CODE_AUTO_MODE_MODEL = input.autoModeClassifierModel;
+      envSet[CLASSIFIER_APPLIED_ENV] = input.autoModeClassifierModel;
+      if (input.env.CLAUDE_CODE_GATEWAY_HINT_HEADERS === undefined) envSet.CLAUDE_CODE_GATEWAY_HINT_HEADERS = "1";
+    }
+    return {
+      command: "claude", args: finalArgs, envSet,
+      envUnset: ["ANTHROPIC_API_KEY", "ANTHROPIC_CUSTOM_HEADERS", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY", ...(!input.model ? ["ANTHROPIC_MODEL"] : []), ...(!input.mcp ? [MCP_KEY_ENV] : []), ...staleClassifier],
+      installHint: "install Claude Code: npm i -g @anthropic-ai/claude-code",
+    };
+  }
   // Claude Code only labels requests (x-claude-code-request-class: main,
   // subagent, auxiliary) for gateways when asked. The router uses the label to
   // skip memory recall on housekeeping calls such as the auto-mode classifier.
@@ -69,7 +103,7 @@ export function planClaude(input: PlanInput): HarnessPlan {
     command: "claude",
     args: finalArgs,
     envSet,
-    envUnset: ["ANTHROPIC_API_KEY"],
+    envUnset: ["ANTHROPIC_API_KEY", ...staleClassifier],
     installHint: "install Claude Code: npm i -g @anthropic-ai/claude-code (or see https://code.claude.com)",
   };
 }
@@ -103,9 +137,11 @@ export function liftResumeFlags(args: string[]): { args: string[]; resume?: stri
  * Headers that describe one launch. A `heyditto claude` started inside another
  * inherits the parent's, and a second session id would file the child's turns
  * under the parent's thread, and a stale tool surface would leave a `--no-mcp`
- * child with no tools at all. Inherited deny rules stay: they only tighten.
+ * child with no tools at all. A parent's harness version is dropped even when
+ * this launch could not read its own, so the router never gets a stale one.
+ * Inherited deny rules stay: they only tighten.
  */
-const LAUNCH_HEADERS = new Set([SESSION_HEADER, TOOL_SURFACE_HEADER].map((h) => h.toLowerCase()));
+const LAUNCH_HEADERS = new Set([SESSION_HEADER, TOOL_SURFACE_HEADER, HARNESS_HEADER, HARNESS_VERSION_HEADER].map((h) => h.toLowerCase()));
 
 /** The caller's own custom headers, minus a parent launch's. */
 function inheritedHeaders(raw: string | undefined): string | undefined {

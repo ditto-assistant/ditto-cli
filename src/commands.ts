@@ -6,9 +6,9 @@ import { launchHarness, pickEndpoint } from "./agents/launch.js";
 import { listSessions, removeSession } from "./agents/sessions.js";
 import { DEFAULT_LAUNCH_EXPIRY, HARNESSES, type Harness, KEY_EXPIRIES, type KeyExpiry, apiRootOf } from "./agents/types.js";
 import {
+  ApiError,
   BILLING_MODES,
   CONTEXT_COMPACTION_LEVELS,
-  type ChatAgent,
   type EndpointInput,
   type EndpointUsage,
   type InferenceEndpoint,
@@ -27,6 +27,7 @@ import {
   ROUTING_MODES,
   STREAM_GRANULARITIES,
   USAGE_WINDOWS,
+  apiErrorCode,
   createEndpoint,
   createKey,
   deleteEndpoint,
@@ -34,14 +35,20 @@ import {
   getEndpoint,
   getEndpointUsage,
   isEndpointPending,
-  listChatAgents,
+  listArchivedEndpoints,
   listEndpoints,
   listCompanies,
   listKeys,
+  moveChatAgent,
   resolveCompany,
   revokeKey,
+  unarchiveEndpoint,
   updateEndpoint,
+  type ChatAgentMoveResult,
 } from "./api.js";
+import { type WithMcp } from "./dittoconfig/commands.js";
+import { resolveAgentReference, resolveSpaceKgId } from "./subnet-discord-commands.js";
+import { terminalSafe, terminalSafeJSON } from "./terminal-text.js";
 import { openInBrowser } from "./browser.js";
 import { endpointURL } from "./config.js";
 import { activationLink, formatActivation } from "./endpoint-format.js";
@@ -64,12 +71,14 @@ import {
   startSession,
   useSession,
 } from "./mcp-session.js";
-import { readStoredAuth, updateStoredAuth } from "./store.js";
+import { addProfileOption, forgetEndpointInProfiles, readDefaultEndpoint, renameEndpointInProfiles, selectedProfile, writeDefaultEndpoint } from "./profiles.js";
+import { readStoredAuth } from "./store.js";
 
 interface EndpointsOptions {
   output?: string;
   setDefault?: string;
   clearDefault?: boolean;
+  archived?: boolean;
 }
 
 function pad(s: string, n: number): string {
@@ -142,12 +151,23 @@ async function endpointJSON(e: InferenceEndpoint): Promise<Record<string, unknow
   };
 }
 
+/** " (profile subnet)" when named profiles are in use, so a write says where it went. */
+async function profileSuffix(name: string): Promise<string> {
+  const selected = await selectedProfile();
+  return selected.implicit ? "" : ` (profile ${name})`;
+}
+
 export async function cmdEndpoints(options: EndpointsOptions): Promise<void> {
   if (options.setDefault && options.clearDefault) throw new Error("use either --set-default or --clear-default");
+  if (options.archived) {
+    if (options.setDefault || options.clearDefault) throw new Error("--archived lists archived endpoints only; it cannot be combined with --set-default or --clear-default");
+    await listArchived(options);
+    return;
+  }
   const catalog = await listEndpoints();
   if (options.clearDefault) {
-    await updateStoredAuth({ defaultEndpoint: undefined });
-    process.stderr.write("Cleared the default endpoint.\n");
+    const name = await writeDefaultEndpoint(undefined);
+    process.stderr.write(`Cleared the default endpoint${await profileSuffix(name)}.\n`);
   }
   if (options.setDefault) {
     const wanted = options.setDefault.trim();
@@ -155,10 +175,10 @@ export async function cmdEndpoints(options: EndpointsOptions): Promise<void> {
     if (!match) {
       throw new Error(`no endpoint named "${wanted}". Available: ${catalog.endpoints.map((e) => e.slug).join(", ") || "(none)"}`);
     }
-    await updateStoredAuth({ defaultEndpoint: match.slug });
-    process.stderr.write(`Default endpoint set to ${match.slug}.\n`);
+    const name = await writeDefaultEndpoint(match.slug);
+    process.stderr.write(`Default endpoint set to ${match.slug}${await profileSuffix(name)}.\n`);
   }
-  const defaultSlug = (await readStoredAuth())?.defaultEndpoint;
+  const defaultSlug = await readDefaultEndpoint();
   if (isJSON(options)) {
     const endpoints = await Promise.all(catalog.endpoints.map(endpointJSON));
     process.stdout.write(`${JSON.stringify({ ...catalog, endpoints, defaultEndpoint: defaultSlug ?? null }, null, 2)}\n`);
@@ -187,6 +207,24 @@ export async function cmdEndpoints(options: EndpointsOptions): Promise<void> {
   await noteActivation(catalog.endpoints);
 }
 
+/** `heyditto endpoints list --archived`: archived endpoints with when they were archived. */
+async function listArchived(options: { output?: string }): Promise<void> {
+  const catalog = await listArchivedEndpoints();
+  if (isJSON(options)) {
+    process.stdout.write(`${JSON.stringify(catalog, null, 2)}\n`);
+    return;
+  }
+  if (catalog.endpoints.length === 0) {
+    process.stdout.write("No archived endpoints.\n");
+    return;
+  }
+  printTable(
+    ["SLUG", "MODEL", "ARCHIVED"],
+    catalog.endpoints.map((e) => [e.slug, e.model, e.archivedAt ? e.archivedAt.slice(0, 16).replace("T", " ") : ""]),
+  );
+  process.stdout.write("\nRestore one with `heyditto endpoints unarchive <slug>`.\n");
+}
+
 interface EndpointCreateOptions {
   output?: string;
   name?: string;
@@ -211,11 +249,11 @@ export async function cmdEndpointCreate(options: EndpointCreateOptions): Promise
   const company = options.org?.trim() ? await resolveCompany(options.org) : undefined;
   if (company) input.companyId = company.id;
   const created = await createEndpoint(input);
-  const stored = await readStoredAuth();
-  const makeDefault = options.default || !stored?.defaultEndpoint;
-  if (makeDefault) await updateStoredAuth({ defaultEndpoint: created.slug });
+  const previousDefault = await readDefaultEndpoint();
+  const makeDefault = options.default || !previousDefault;
+  if (makeDefault) await writeDefaultEndpoint(created.slug);
   if (isJSON(options)) {
-    process.stdout.write(`${JSON.stringify({ ...(await endpointJSON(created)), defaultEndpoint: makeDefault ? created.slug : (stored?.defaultEndpoint ?? null) }, null, 2)}\n`);
+    process.stdout.write(`${JSON.stringify({ ...(await endpointJSON(created)), defaultEndpoint: makeDefault ? created.slug : (previousDefault ?? null) }, null, 2)}\n`);
   } else {
     process.stdout.write(`Created endpoint ${created.slug} (model ${created.model})${company ? ` in ${company.slug}, which owns and pays for it` : ""}${makeDefault ? " — now the default" : ""}.\n`);
     if (!isEndpointPending(created)) {
@@ -279,7 +317,7 @@ async function ownerWord(endpoint: { companyId?: string }): Promise<string> {
 
 export async function cmdEndpointShow(ref: string, options: { output?: string }): Promise<void> {
   const { endpoint, catalog } = await getEndpoint(ref);
-  const defaultSlug = (await readStoredAuth())?.defaultEndpoint;
+  const defaultSlug = await readDefaultEndpoint();
   if (isJSON(options)) {
     process.stdout.write(`${JSON.stringify({ ...(await endpointJSON(endpoint)), baseUrl: catalog.baseUrl, isDefault: endpoint.slug === defaultSlug }, null, 2)}\n`);
     return;
@@ -395,12 +433,12 @@ function codingAgentLines(endpoint: InferenceEndpoint): string[] {
 
 export async function cmdEndpointUse(ref: string, options: { output?: string }): Promise<void> {
   const { endpoint } = await getEndpoint(ref);
-  await updateStoredAuth({ defaultEndpoint: endpoint.slug });
+  const profile = await writeDefaultEndpoint(endpoint.slug);
   if (isJSON(options)) {
-    process.stdout.write(`${JSON.stringify({ defaultEndpoint: endpoint.slug }, null, 2)}\n`);
+    process.stdout.write(`${JSON.stringify({ defaultEndpoint: endpoint.slug, profile }, null, 2)}\n`);
     return;
   }
-  process.stdout.write(`Default endpoint set to ${endpoint.slug}.\n`);
+  process.stdout.write(`Default endpoint set to ${endpoint.slug}${await profileSuffix(profile)}.\n`);
   await noteActivation([endpoint]);
 }
 
@@ -409,21 +447,21 @@ export async function cmdEndpointPick(options: { output?: string }): Promise<voi
   if (catalog.endpoints.length === 0) {
     throw new Error("you have no inference endpoints yet. Create one with `heyditto endpoints create`.");
   }
-  const stored = (await readStoredAuth())?.defaultEndpoint;
+  const stored = await readDefaultEndpoint();
   const picked = await pickEndpoint(catalog.endpoints, stored);
-  await updateStoredAuth({ defaultEndpoint: picked.slug });
+  const profile = await writeDefaultEndpoint(picked.slug);
   if (isJSON(options)) {
-    process.stdout.write(`${JSON.stringify({ defaultEndpoint: picked.slug }, null, 2)}\n`);
+    process.stdout.write(`${JSON.stringify({ defaultEndpoint: picked.slug, profile }, null, 2)}\n`);
     return;
   }
-  process.stdout.write(`Default endpoint set to ${picked.slug}.\n`);
+  process.stdout.write(`Default endpoint set to ${picked.slug}${await profileSuffix(profile)}.\n`);
   await noteActivation([picked]);
 }
 
 export async function cmdEndpointOpen(ref: string | undefined, options: { print?: boolean }): Promise<void> {
   // The developer console addresses endpoints by id; resolve the slug (or the
   // stored default) through the catalog. No target → the endpoints list.
-  const target = ref ?? (await readStoredAuth())?.defaultEndpoint;
+  const target = ref ?? (await readDefaultEndpoint());
   const id = target ? (await getEndpoint(target)).endpoint.id : undefined;
   const url = endpointURL(id);
   process.stdout.write(`${url}\n`);
@@ -771,9 +809,7 @@ export async function cmdEndpointSet(ref: string, options: EndpointSetOptions): 
   if (raisesSpend) await confirmElevated("raise the spend limit of", endpoint.slug, options.yes);
 
   const updated = await updateEndpoint(endpoint.id, patch);
-  if (updated.slug !== endpoint.slug && (await readStoredAuth())?.defaultEndpoint === endpoint.slug) {
-    await updateStoredAuth({ defaultEndpoint: updated.slug });
-  }
+  if (updated.slug !== endpoint.slug) await renameEndpointInProfiles(endpoint.slug, updated.slug);
   if (isJSON(options)) {
     process.stdout.write(`${JSON.stringify(await endpointJSON(updated), null, 2)}\n`);
     return;
@@ -838,19 +874,75 @@ export async function cmdEndpointUsage(ref: string, options: { window?: string; 
   if (t.requests === 0) process.stdout.write(`No gateway requests in this window. Point a client at ${endpoint.slug} and check back.\n`);
 }
 
-export async function cmdEndpointDelete(ref: string, options: { yes?: boolean; output?: string }): Promise<void> {
+/** What archiving does, shared by the help text and the success message. */
+const ARCHIVE_EFFECTS =
+  "it stops serving and its keys stop working while archived; threads, traces, usage and keys are kept";
+
+/** `heyditto endpoints archive` (alias `delete`): the API route is DELETE, which archives. */
+export async function cmdEndpointArchive(ref: string, options: { yes?: boolean; output?: string }): Promise<void> {
   const { endpoint } = await getEndpoint(ref);
-  await confirmElevated("delete", endpoint.slug, options.yes);
+  await confirmElevated("archive", endpoint.slug, options.yes);
   await deleteEndpoint(endpoint.id);
-  const stored = await readStoredAuth();
-  if (stored?.defaultEndpoint === endpoint.slug || stored?.defaultEndpoint === endpoint.id) {
-    await updateStoredAuth({ defaultEndpoint: undefined });
-  }
+  await forgetEndpointInProfiles([endpoint.slug, endpoint.id]);
   if (isJSON(options)) {
-    process.stdout.write(`${JSON.stringify({ deleted: endpoint.id, slug: endpoint.slug }, null, 2)}\n`);
+    // `deleted` is kept for scripts written against the old `endpoints delete`.
+    process.stdout.write(`${JSON.stringify({ archived: endpoint.id, deleted: endpoint.id, slug: endpoint.slug }, null, 2)}\n`);
     return;
   }
-  process.stdout.write(`Deleted endpoint ${endpoint.slug}. Its keys stop working immediately; threads and traces are kept.\n`);
+  process.stdout.write(
+    `Archived endpoint ${endpoint.slug}: ${ARCHIVE_EFFECTS}.\nRestore it with \`heyditto endpoints unarchive ${endpoint.slug}\`.\n`,
+  );
+}
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** Turns the unarchive route's refusals into the next step the user can take. */
+function unarchiveError(err: unknown, label: string): Error {
+  if (!(err instanceof ApiError)) return err instanceof Error ? err : new Error(String(err));
+  const code = apiErrorCode(err);
+  if (err.status === 409 || code === "endpoint_slug_taken") {
+    return new Error(
+      `cannot restore ${label}: a live endpoint now uses the slug "${label}". Archive or rename that endpoint (\`heyditto endpoints archive ${label}\`), then try again.`,
+    );
+  }
+  if (err.status === 402 || /limit/i.test(code ?? "")) {
+    return new Error(
+      `cannot restore ${label}: you have no free endpoint slot. Archive an endpoint you no longer use, or upgrade your plan, then try again.`,
+    );
+  }
+  if (err.status === 404) {
+    return new Error(`no archived endpoint "${label}" you can restore. See \`heyditto endpoints list --archived\`.`);
+  }
+  if (err.status === 403) return new Error(`cannot restore ${label}: ${err.message}`);
+  return err;
+}
+
+/** `heyditto endpoints unarchive <slug|id>`: resolves among ARCHIVED endpoints, then restores. */
+export async function cmdEndpointUnarchive(ref: string, options: { output?: string }): Promise<void> {
+  const wanted = ref.trim();
+  const archived = await listArchivedEndpoints();
+  const match = findEndpoint(archived.endpoints, wanted);
+  if (!match && !UUID_RE.test(wanted)) {
+    throw new Error(
+      `no archived endpoint named "${wanted}". Archived: ${archived.endpoints.map((e) => e.slug).join(", ") || "(none)"}`,
+    );
+  }
+  const id = match?.id ?? wanted;
+  const label = match?.slug ?? wanted;
+  let restored: InferenceEndpoint;
+  try {
+    restored = await unarchiveEndpoint(id);
+  } catch (err) {
+    throw unarchiveError(err, label);
+  }
+  if (isJSON(options)) {
+    process.stdout.write(`${JSON.stringify(await endpointJSON(restored), null, 2)}\n`);
+    return;
+  }
+  process.stdout.write(
+    `Restored endpoint ${restored.slug}. Keys that were active when it was archived work again (unless they have since expired or been revoked).\n`,
+  );
+  await noteActivation([restored]);
 }
 
 export async function cmdEndpointKeys(ref: string, options: { output?: string }): Promise<void> {
@@ -1098,25 +1190,28 @@ export function registerEndpointCommands(
     .addHelpText(
       "after",
       `
-Endpoint controls spend your Ditto credits, so delete, key revocation and
+Endpoint controls spend your Ditto credits, so archive, key revocation and
 spend-limit increases ask you to type the slug back (or pass --yes).
+Archiving keeps threads, traces, usage and keys; restore with 'unarchive'.
 'keys create' mints a key straight into a secret manager via its own CLI
 through the gh CLI; the plaintext never reaches your terminal.`,
     );
   addExamples(
-    endpoints
+    addProfileOption(endpoints
       .command("list", { isDefault: true })
       .description("list your inference endpoints (* = default)")
       .option("--set-default <slug>", "endpoint to use when --endpoint is omitted")
       .option("--clear-default", "forget the default endpoint")
+      .option("--archived", "list archived endpoints instead (restore with `endpoints unarchive`)")
       .addOption(outputOption())
-      .action(cmdEndpoints),
+      .action(cmdEndpoints)),
     `  heyditto endpoints
   heyditto endpoints --set-default my-endpoint
+  heyditto endpoints list --archived
   heyditto endpoints list --output json`,
   );
   addExamples(
-    endpoints
+    addProfileOption(endpoints
       .command("create")
       .description("create an endpoint (one click: name, slug and model are generated when omitted)")
       .option("--name <name>", "display name")
@@ -1127,10 +1222,10 @@ through the gh CLI; the plaintext never reaches your terminal.`,
       .option("--org <org>", "file it under this organization (slug or id), which owns and pays for it")
       .option("--default", "make it the default for heyditto claude / codex (automatic when you have no default yet)")
       .addOption(outputOption())
-      .action(cmdEndpointCreate),
+      .action(cmdEndpointCreate)),
     `  heyditto endpoints create
   heyditto endpoints create --name "Work laptop" --model anthropic/claude-sonnet-5 --default
-  heyditto endpoints create --org omniaura --billing-mode byok --provider-key <uuid>`,
+  heyditto endpoints create --org acme --billing-mode byok --provider-key <uuid>`,
   );
   addExamples(
     endpoints
@@ -1141,7 +1236,7 @@ through the gh CLI; the plaintext never reaches your terminal.`,
       .option("--personal", "move it back to your personal context")
       .addOption(outputOption())
       .action(cmdEndpointMove),
-    `  heyditto endpoints move my-endpoint --org omniaura
+    `  heyditto endpoints move my-endpoint --org acme
   heyditto endpoints move my-endpoint --personal`,
   );
   endpoints
@@ -1171,29 +1266,29 @@ through the gh CLI; the plaintext never reaches your terminal.`,
         for (const model of result.models) process.stdout.write(`${model.id}  ${model.name ?? ""}\n`);
       }
     });
-  endpoints
+  addProfileOption(endpoints
     .command("show")
     .description("show one endpoint's settings")
     .argument("<endpoint>", "endpoint slug or id")
     .addOption(outputOption())
-    .action(cmdEndpointShow);
-  endpoints
+    .action(cmdEndpointShow));
+  addProfileOption(endpoints
     .command("use")
     .description("make an endpoint the default for heyditto claude / codex")
     .argument("<endpoint>", "endpoint slug or id")
     .addOption(outputOption())
-    .action(cmdEndpointUse);
-  endpoints
+    .action(cmdEndpointUse));
+  addProfileOption(endpoints
     .command("pick")
     .description("choose the default endpoint interactively")
     .addOption(outputOption())
-    .action(cmdEndpointPick);
-  endpoints
+    .action(cmdEndpointPick));
+  addProfileOption(endpoints
     .command("open")
     .description("open the endpoint editor in the Ditto app (default endpoint when omitted)")
     .argument("[endpoint]", "endpoint slug or id")
     .option("--print", "print the URL without opening a browser")
-    .action(cmdEndpointOpen);
+    .action(cmdEndpointOpen));
   addExamples(
     endpoints
       .command("set")
@@ -1267,13 +1362,30 @@ through the gh CLI; the plaintext never reaches your terminal.`,
     `  heyditto endpoints usage my-endpoint
   heyditto endpoints usage my-endpoint --window 7d --output json`,
   );
-  endpoints
-    .command("delete")
-    .description("delete an endpoint (keys stop working; threads and traces are kept)")
-    .argument("<endpoint>", "endpoint slug or id")
-    .option("--yes", "skip the confirmation prompt")
-    .addOption(outputOption())
-    .action(cmdEndpointDelete);
+  addExamples(
+    endpoints
+      .command("archive")
+      .alias("delete")
+      .description(
+        "archive an endpoint: it stops serving and its keys stop working while archived; threads, traces, usage and keys are kept (restore with `endpoints unarchive`)",
+      )
+      .argument("<endpoint>", "endpoint slug or id")
+      .option("--yes", "skip the confirmation prompt")
+      .addOption(outputOption())
+      .action(cmdEndpointArchive),
+    `  heyditto endpoints archive my-endpoint
+  heyditto endpoints unarchive my-endpoint`,
+  );
+  addExamples(
+    endpoints
+      .command("unarchive")
+      .description("restore an archived endpoint; keys that were active when it was archived work again")
+      .argument("<endpoint>", "archived endpoint slug or id (see `endpoints list --archived`)")
+      .addOption(outputOption())
+      .action(cmdEndpointUnarchive),
+    `  heyditto endpoints list --archived
+  heyditto endpoints unarchive my-endpoint`,
+  );
   const keys = endpoints
     .command("keys")
     .description("list an endpoint's API keys")
@@ -1361,7 +1473,7 @@ export async function cmdSessions(options: SessionsOptions): Promise<void> {
     return;
   }
   if (shown.length === 0) {
-    process.stdout.write("No coding-agent sessions yet. Start one with `heyditto claude`, `heyditto codex`, or `heyditto grok`.\n");
+    process.stdout.write("No coding-agent sessions yet. Start one with `heyditto claude`, `heyditto codex`, `heyditto grok`, or `heyditto gemini`.\n");
     return;
   }
   for (const s of shown) {
@@ -1374,7 +1486,7 @@ export async function cmdSessions(options: SessionsOptions): Promise<void> {
   if (!options.all && records.length > shown.length) {
     process.stdout.write(`\n…and ${records.length - shown.length} more (use --all)\n`);
   }
-  process.stdout.write(`\nResume: heyditto <claude|codex|grok> --resume <id>  (claude: also a title, or no value to pick)\n`);
+  process.stdout.write(`\nResume: heyditto <claude|codex|grok|gemini> --resume <id>  (claude: also a title, or no value to pick)\n`);
 }
 
 export async function cmdSessionsRm(id: string): Promise<void> {
@@ -1383,12 +1495,23 @@ export async function cmdSessionsRm(id: string): Promise<void> {
   process.stdout.write(`Removed local session record ${id} (the Ditto thread and traces are kept).\n`);
 }
 
-/** Registers `claude` and `codex` on the program (which must have enablePositionalOptions()). */
+/** Registers `claude`, `codex`, `grok`, `gemini`, etc. on the program (which must have enablePositionalOptions()). */
 const HARNESS_LABELS: Record<Harness, string> = {
   claude: "Claude Code",
   codex: "Codex",
   grok: "Grok",
+  gemini: "Gemini CLI",
+  cursor: "Cursor CLI",
+  opencode: "OpenCode",
+  antigravity: "Antigravity",
 };
+
+/** The flag that makes a harness's headless output machine-readable. */
+function machineFlag(harness: Harness): string {
+  if (harness === "claude" || harness === "gemini" || harness === "cursor" || harness === "antigravity") return "--output-format json";
+  if (harness === "opencode") return "--format json";
+  return "--json";
+}
 
 export function registerHarnessCommands(program: Command, addExamples: (c: Command, ex: string) => Command): void {
   for (const harness of HARNESSES) {
@@ -1401,6 +1524,7 @@ export function registerHarnessCommands(program: Command, addExamples: (c: Comma
       )
       .summary(`launch ${label} through a Ditto endpoint`)
       .option("-e, --endpoint <slug>", "inference endpoint slug or id (default: saved default, or a picker)")
+      .option("--fallback-endpoint <slug>", "endpoint to use only when no --endpoint, --profile, resumed session or repository .ditto/ default names one (T3 providers pass theirs here)")
       .option("--budget <tokens>", "spend cap for this session's key, in Ditto tokens")
       .addOption(
         new Option("--expires <duration>", "server-side safety expiry for the key (revoked on exit anyway unless --keep-key)")
@@ -1416,15 +1540,15 @@ export function registerHarnessCommands(program: Command, addExamples: (c: Comma
           : "resume a local session (default: the most recent one); mints a fresh key",
       )
       .option("-c, --continue", `continue the most recent ${harness} conversation in this directory`)
-      .option("--yolo", `bypass all permission prompts (${harness === "claude" ? "--dangerously-skip-permissions" : harness === "grok" ? "--always-approve" : "--dangerously-bypass-approvals-and-sandbox"})`)
-      .option("--yellow", `auto-accept edits (${harness === "claude" ? "--permission-mode acceptEdits" : harness === "grok" ? "--permission-mode auto" : "-a on-request -s workspace-write"})`)
+      .option("--yolo", `bypass all permission prompts (${harness === "claude" || harness === "antigravity" ? "--dangerously-skip-permissions" : harness === "grok" ? "--always-approve" : harness === "gemini" ? "--yolo" : harness === "cursor" ? "--force" : harness === "opencode" ? "--auto" : "--dangerously-bypass-approvals-and-sandbox"})`)
+      .option("--yellow", `auto-accept edits (${harness === "claude" ? "--permission-mode acceptEdits" : harness === "grok" ? "--permission-mode auto" : harness === "gemini" ? "--approval-mode auto_edit" : harness === "antigravity" ? "--mode accept-edits" : harness === "cursor" || harness === "opencode" ? "not supported" : "-a on-request -s workspace-write"})`)
       // The machine-readable flag differs per harness: Claude Code takes
       // --output-format, Codex takes --json. Naming the wrong one sends people
       // to "error: unexpected argument", which is what this used to do for
       // Codex.
       .option(
         "-p, --prompt <text>",
-        `headless run (${harness === "claude" ? "claude -p" : `${label.toLowerCase().replace(/ /g, "")} -p`}); pair with ${harness === "claude" ? "--output-format json" : "--json"} for machine-readable output`,
+        `headless run (${harness === "claude" ? "claude -p" : harness === "gemini" ? "gemini -p" : harness === "cursor" ? "cursor-agent -p" : harness === "opencode" ? "opencode run" : harness === "antigravity" ? "agy -p" : `${label.toLowerCase().replace(/ /g, "")} -p`}); pair with ${machineFlag(harness)} for machine-readable output`,
       )
       .option("-m, --model <id>", `model id (default: let the endpoint route ${label}'s own model ids)`)
       .option("-w, --worktree [name]", "run inside <repo>/.worktrees/<name> (created on a branch of the same name)")
@@ -1432,18 +1556,44 @@ export function registerHarnessCommands(program: Command, addExamples: (c: Comma
       .option("--dry-run", "print the command, args and env (key masked) without minting a key")
       .option("--no-remote-control", "do not announce this session to the Ditto app (no prompts from your phone)")
       .option("--headless", "no terminal UI: run each prompt sent from the Ditto app as one turn until Ctrl+C")
-      .allowUnknownOption()
-      .passThroughOptions();
-    if (harness === "claude" || harness === "grok") cmd.option("--plan", "start in plan mode (--permission-mode plan)");
+      // Set by `heyditto host` / Ditto Desktop for a cloud session.start (v1.2).
+      .addOption(new Option("--remote-start-id <uuid>", "the cloud start request this session answers").hideHelp())
+      // Our own flags are recognised wherever they appear; anything else
+      // (unknown flags, prompt words) is forwarded to the harness in order.
+      // passThroughOptions() would stop at the first unknown arg and silently
+      // forward every Ditto flag after it, so `--verbose --endpoint x` lost
+      // the endpoint. `--` still forwards everything after it verbatim.
+      .allowUnknownOption();
+    if (harness === "antigravity") cmd.alias("agy");
+    if (harness === "claude" || harness === "codex" || harness === "antigravity") {
+      cmd.option(
+        "--cliproxy [url]",
+        harness === "antigravity"
+          ? "use a local CLIProxy for inference (detect EasyCLIProxyAPI, or CLIPROXY_BASE_URL/CLIPROXY_API_KEY); Ditto supplies MCP tools"
+          : "use a local CLIProxy for inference (detect EasyCLIProxyAPI, or CLIPROXY_BASE_URL/CLIPROXY_API_KEY); Ditto supplies tools and remote control",
+      );
+      cmd.option("--no-cliproxy", "use the normal inference mode, overriding a resumed CLIProxy session");
+    }
+    if (harness !== "codex") cmd.option("--plan", `start in plan mode (${harness === "cursor" ? "--plan" : harness === "opencode" ? "--agent plan" : harness === "antigravity" ? "--mode plan" : harness === "gemini" ? "--approval-mode plan" : "--permission-mode plan"})`);
+    // --mcp first, then --no-mcp: neither flag leaves the endpoint's
+    // <harness>_tool_surface default in charge (commander keeps it undefined).
+    cmd.option("--mcp", `attach the endpoint's tools as ${label} MCP servers, one per app (default unless the endpoint sets ${harness}_tool_surface = "router")`);
+    cmd.option("--no-mcp", "keep the endpoint's tools on the router for this session (Code Mode / injected tools)");
+    if (harness === "codex" || harness === "grok" || harness === "antigravity") {
+      cmd.option("--mcp-only", `use your native ${label} subscription for inference; Ditto supplies selected MCP tools${harness === "antigravity" ? "" : " and remote control"}`);
+      cmd.option("--no-mcp-only", "use Ditto Router inference for this launch, overriding a resumed or saved native-account default");
+    }
+    if (harness === "gemini") {
+      cmd.option("--mcp-only", "use your native Gemini CLI subscription for inference (default for gemini); Ditto supplies selected MCP tools and remote control");
+    }
     if (harness === "claude") {
-      // --mcp first, then --no-mcp: neither flag leaves the endpoint's
-      // claude_tool_surface default in charge (commander keeps it undefined).
-      cmd.option("--mcp", "attach the endpoint's tools as Claude Code MCP servers, one per app (default unless the endpoint sets claude_tool_surface = \"router\")");
-      cmd.option("--no-mcp", "keep the endpoint's tools on the router for this session (Code Mode / injected tools)");
+      cmd.option("--no-hooks", "leave out the Claude Code hooks this repository's .ditto profile declares (claude_hooks)");
+      cmd.option("--auto-mode-classifier <model>", "with --cliproxy: dedicated CLIProxy model id for Auto Mode permission checks, used only when the proxy lists it (default: DITTO_AUTO_MODE_CLASSIFIER, else Claude Code's own classifier model)");
       cmd.option("--mcp-only", "use your native Claude Code account for inference; Ditto supplies only selected MCP tools and remote control");
       cmd.option("--no-mcp-only", "use Ditto Router inference for this launch, overriding the saved native-account default");
       cmd.addOption(new Option("--remote-transport <transport>", "remote prompt delivery: CLI terminal bridge (default) or MCP Channels (native account only, research preview)").choices(["cli", "channels"]));
     }
+    addProfileOption(cmd);
     cmd.action(async (args: string[], options) => {
       await launchHarness(harness, args, options);
     });
@@ -1451,13 +1601,13 @@ export function registerHarnessCommands(program: Command, addExamples: (c: Comma
       cmd,
       `  heyditto ${harness}                       first run: sign in + pick an endpoint in the browser, then launch
   heyditto ${harness} --endpoint my-endpoint --budget 500000
-  heyditto ${harness} --yellow --worktree feature-x
-  heyditto ${harness} -p "summarize this repo" ${harness === "claude" ? "--output-format json" : "--json"}
+  heyditto ${harness} ${harness === "cursor" || harness === "opencode" ? "--yolo" : "--yellow"} --worktree feature-x
+  heyditto ${harness} -p "summarize this repo" ${machineFlag(harness)}
   heyditto ${harness} --resume              ${harness === "claude" ? "pick a session to reopen (type words to search)" : "reopen the last session in its thread"}${harness === "claude" ? `
   heyditto claude --resume "Ditto Review quality and UX"   resume by title, as claude --resume prints it` : ""}
-  heyditto ${harness} --headless               keep the session reachable from the app without a terminal UI
+${harness === "cursor" || harness === "opencode" || harness === "antigravity" ? "" : `  heyditto ${harness} --headless               keep the session reachable from the app without a terminal UI
   heyditto ${harness} --no-remote-control      keep this session local only
-  heyditto ${harness} -- --verbose             forward flags to ${harness}
+`}  heyditto ${harness} -- --verbose             forward flags to ${harness}
   (see also: heyditto ${other})`,
     );
   }
@@ -1619,29 +1769,228 @@ ${SESSION_ENV} to pin a session for one shell or script.`,
 // Chat agents: `heyditto agents`
 // ---------------------------------------------------------------------------
 
-function connectionsColumn(a: ChatAgent): string {
-  const live = (a.connections ?? []).filter((c) => !c.revokedAt);
-  return live.map((c) => `${c.kind}${c.name ? `:${c.name}` : ""}`).join(", ");
+/** One agent as the MCP list_agents tool returns it. */
+export interface MCPAgentSummary {
+  id: string;
+  name: string;
+  main_thread_id?: string;
+  status?: string;
+  thread_count?: number;
+  pinned?: boolean;
+  last_activity_at?: string | null;
 }
 
-export async function cmdAgents(options: SessionOutputOptions): Promise<void> {
-  const agents = await listChatAgents();
-  if (jsonOut(options)) {
-    process.stdout.write(`${JSON.stringify({ agents }, null, 2)}\n`);
-    return;
-  }
+/** list_agents: the Ditto agents only, never connected-chat DMs or endpoints. */
+export function printAgents(out: { agents?: MCPAgentSummary[]; space?: string }): void {
+  const agents = out.agents ?? [];
   if (agents.length === 0) {
     process.stdout.write("No agents yet.\n");
     return;
   }
-  const rows = agents.map((a) => [
-    a.id,
-    a.kind,
-    a.name,
-    String(a.threadCount ?? ""),
-    relativeAge(a.lastActivityAt ?? a.updatedAt),
-    connectionsColumn(a),
-  ]);
-  const header = ["ID", "KIND", "NAME", "THREADS", "LAST ACTIVITY", "CONNECTIONS"];
-  printTable(header, rows);
+  if (out.space) process.stdout.write(`Space: ${out.space}\n`);
+  printTable(
+    ["ID", "NAME", "THREADS", "LAST ACTIVITY"],
+    agents.map((a) => [a.id, a.name, String(a.thread_count ?? ""), relativeAge(a.last_activity_at)]),
+  );
+}
+
+/** list_agent_threads. */
+export function printAgentThreads(out: { threads?: { id: string; title?: string; kind?: string; last_activity_at?: string | null; url?: string }[] }): void {
+  const threads = out.threads ?? [];
+  if (threads.length === 0) {
+    process.stdout.write("No threads.\n");
+    return;
+  }
+  printTable(
+    ["ID", "TITLE", "KIND", "LAST ACTIVITY", "URL"],
+    threads.map((t) => [t.id, t.title ?? "", t.kind ?? "", relativeAge(t.last_activity_at), t.url ?? ""]),
+  );
+}
+
+/** send_message_to_agent / get_agent_message result. */
+export interface AgentMessageResult {
+  message_id: string;
+  status: string;
+  thread_id?: string;
+  agent_id?: string;
+  url?: string;
+  answer?: string;
+  instructions?: string;
+  failure?: { code?: string; message?: string; ref?: string };
+}
+
+/** Prints the answer, or how to collect it. Returns the exit code. */
+export function printAgentMessage(out: AgentMessageResult): number {
+  if (out.status === "completed" && out.answer) {
+    process.stdout.write(`${out.answer}\n`);
+    return 0;
+  }
+  // Completed without an answer is fine only with instructions (a Ditto Code
+  // task's job result, an answer to read in the app); otherwise it is missing.
+  if (out.status === "completed" && !out.instructions) {
+    process.stderr.write(`error: message ${out.message_id} completed but returned no answer${out.url ? `; open ${out.url}` : ""}\n`);
+    return 1;
+  }
+  if (out.status === "failed") {
+    const f = out.failure;
+    process.stderr.write(`error: the agent could not answer${f?.message ? `: ${f.message}` : ""}${f?.ref ? ` (ref ${f.ref})` : ""}\n`);
+    return 1;
+  }
+  if (out.status === "pending" || out.status === "running" || out.status === "queued") {
+    process.stdout.write(`${out.status}: message ${out.message_id}\n`);
+    process.stdout.write(`collect the answer with: heyditto agents message ${out.message_id} --wait 300\n`);
+    if (out.url) process.stdout.write(`or open: ${out.url}\n`);
+    return 0;
+  }
+  process.stdout.write(`${out.status}${out.instructions ? `: ${out.instructions}` : ""}\n`);
+  if (out.url) process.stdout.write(`${out.url}\n`);
+  return 0;
+}
+
+/** One agent's outcome from `heyditto agents archive|restore` (update_agent). */
+export interface AgentStatusChange {
+  agent: string;
+  ok: boolean;
+  name?: string;
+  status?: string;
+  note?: string;
+  error?: string;
+}
+
+/** Reads one update_agent reply: the agent's detail on success, the tool's message on error. */
+export function agentStatusChange(agent: string, isError: boolean, text: string): AgentStatusChange {
+  if (isError) return { agent, ok: false, error: text };
+  try {
+    const d = JSON.parse(text) as { id?: string; name?: string; status?: string; note?: string };
+    return { agent: d.id || agent, ok: true, name: d.name, status: d.status, note: d.note };
+  } catch {
+    return { agent, ok: true, note: text };
+  }
+}
+
+/** Text output for archive/restore: one line per agent, errors on stderr. */
+export function printAgentStatusChanges(verb: "archive" | "restore", results: AgentStatusChange[]): void {
+  const done = verb === "archive" ? "archived" : "restored";
+  for (const r of results) {
+    if (!r.ok) {
+      process.stderr.write(`error: ${r.agent}: ${r.error}\n`);
+      continue;
+    }
+    const unchanged = r.note?.includes("nothing changed");
+    process.stdout.write(`${unchanged ? "unchanged" : done}\t${r.agent}\t${r.name ?? ""}\n`);
+  }
+  const failed = results.filter((r) => !r.ok).length;
+  if (results.length > 1) {
+    process.stdout.write(`${results.length - failed} of ${results.length} ${done}${failed ? `, ${failed} failed` : ""}\n`);
+  }
+}
+
+export interface AgentMoveOptions {
+  to?: string;
+  space?: string;
+  output?: string;
+}
+
+export interface AgentMoveDeps {
+  moveChatAgent?: typeof moveChatAgent;
+  stdout?: (text: string) => void;
+}
+
+export function formatAgentMoveText(result: ChatAgentMoveResult, targetLabel: string): string {
+  const agent = result.agent;
+  const label = agent?.name && agent.name !== agent.id
+    ? `${terminalSafe(agent.name)} (${terminalSafe(agent.id)})`
+    : terminalSafe(agent?.id ?? "");
+  const dest = targetLabel === "main"
+    ? "your personal space (main)"
+    : agent?.kgId && agent.kgId !== targetLabel
+      ? `${terminalSafe(targetLabel)} (${terminalSafe(agent.kgId)})`
+      : terminalSafe(targetLabel);
+  const lines = [`Moved agent ${label} to ${dest}.`];
+  const m = result.moved;
+  if (m) {
+    const parts: string[] = [];
+    if (m.threads) parts.push(`${m.threads} thread(s)`);
+    if (m.pairs) parts.push(`${m.pairs} memory pair(s)`);
+    if (m.artifacts) parts.push(`${m.artifacts} file(s)`);
+    if (m.jobs) parts.push(`${m.jobs} job(s)`);
+    if (m.subjectsMoved) parts.push(`${m.subjectsMoved} memory subject(s)`);
+    if (m.subjectsCloned) parts.push(`${m.subjectsCloned} memory subject(s) cloned`);
+    if (m.endpoints) parts.push(`${m.endpoints} endpoint(s)`);
+    if (m.keys) parts.push(`${m.keys} key(s)`);
+    if (m.agents) parts.push(`${m.agents} agent(s)`);
+    if (parts.length > 0) {
+      lines.push(`  Moved: ${parts.join(", ")}`);
+    }
+  }
+  return `${lines.join("\n")}\n`;
+}
+
+/**
+ * `heyditto agents move <agent> --to <space> [--space <from-space>]`
+ *
+ * Resolves `<agent>` by id or name (in `--space` if given), resolves `--to`
+ * and `--space` via `list_spaces` when they are Space aliases (with `"main"` ->
+ * `""`), and calls `POST /api/v5/chat-agents/{agent_id}/move`.
+ */
+export async function cmdAgentMove(
+  rawAgent: string,
+  options: AgentMoveOptions,
+  withMcp: WithMcp,
+  deps?: AgentMoveDeps,
+): Promise<void> {
+  const agentRef = rawAgent.trim();
+  if (!agentRef) throw new Error("agents move: <agent> must not be empty");
+  if (agentRef.toLowerCase() === "main") {
+    throw new Error("agents move: the Main Agent cannot be moved");
+  }
+  const toRaw = options.to?.trim();
+  if (!toRaw) {
+    throw new Error("agents move: --to <space> is required (pass a space alias, kgId, or \"main\")");
+  }
+  if (options.space !== undefined && !options.space.trim()) {
+    throw new Error("agents move: --space must not be empty");
+  }
+  const fromRaw = options.space?.trim();
+
+  const { agentId, srcKg, targetKg, targetLabel } = await withMcp(async (call) => {
+    let cachedListSpaces: Promise<{ isError: boolean; text: string }> | undefined;
+    const cachedCall: typeof call = (name, args) => {
+      if (name === "list_spaces" && Object.keys(args).length === 0) {
+        return (cachedListSpaces ??= call(name, args));
+      }
+      return call(name, args);
+    };
+    const resolvedSrc = fromRaw ? await resolveSpaceKgId(cachedCall, { space: fromRaw }) : undefined;
+    const resolvedTarget = await resolveSpaceKgId(cachedCall, { space: toRaw });
+    const srcKgVal = resolvedSrc?.kgId ?? "";
+    const targetKgVal = resolvedTarget?.kgId ?? "";
+    if (srcKgVal === targetKgVal) {
+      throw new Error(
+        targetKgVal
+          ? `agents move: agent is already in space "${terminalSafe(resolvedTarget?.alias ?? targetKgVal)}"`
+          : "agents move: agent is already in your personal space (main)",
+      );
+    }
+    const resolvedAgent = await resolveAgentReference(cachedCall, agentRef, resolvedSrc?.agentSpace);
+    if (resolvedAgent.id.toLowerCase() === "main") {
+      throw new Error("agents move: the Main Agent cannot be moved");
+    }
+    return {
+      agentId: resolvedAgent.id,
+      srcKg: srcKgVal || undefined,
+      targetKg: targetKgVal,
+      targetLabel: resolvedTarget?.alias || (targetKgVal || "main"),
+    };
+  });
+
+  const move = deps?.moveChatAgent ?? moveChatAgent;
+  const stdout = deps?.stdout ?? ((text: string) => { process.stdout.write(text); });
+  const result = await move(agentId, targetKg, srcKg);
+
+  if (isJSON(options)) {
+    stdout(`${terminalSafeJSON(result)}\n`);
+    return;
+  }
+  stdout(formatAgentMoveText(result, targetLabel));
 }
