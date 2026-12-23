@@ -537,9 +537,19 @@ export function checkSecretLiterals(prefix: string, m: Record<string, unknown>):
     } else if (isTable(v)) {
       checkSecretLiterals(field, v);
     } else if (Array.isArray(v)) {
-      v.forEach((item, i) => {
-        if (isTable(item)) checkSecretLiterals(`${field}[${i}]`, item);
-      });
+      const inspectArray = (arr: unknown[], pathPrefix: string): void => {
+        arr.forEach((item, i) => {
+          const itemField = `${pathPrefix}[${i}]`;
+          if (isTable(item)) {
+            checkSecretLiterals(itemField, item);
+          } else if (Array.isArray(item)) {
+            inspectArray(item, itemField);
+          } else if (typeof item === "string" && !NON_SECRET_KEYS.has(k) && SECRET_KEY_RE.test(k) && !isReference(item)) {
+            throw new DittoConfigError("looks like a credential; use a secret:// reference", undefined, itemField);
+          }
+        });
+      };
+      inspectArray(v, field);
     }
   }
 }
