@@ -2043,7 +2043,11 @@ Precedence: \`--personal\` (errors with \`--endpoint\` or \`--profile\`) >
 \`default_endpoint\` > personal account (default).
 
 Server names accept both canonical names (\`ditto-googledrive\`) and short
-aliases (\`googledrive\`, \`google-drive\`, \`gmail\`, \`ditto\`).`,
+aliases (\`googledrive\`, \`google-drive\`, \`gmail\`, \`ditto\`).
+
+Note: native Ditto MCP tools on \`/mcp\` (such as memory, agents, workflows, and
+\`subnet_discord_*\`) also have first-class CLI commands like \`heyditto subnet-discord\`
+and are configured directly via \`heyditto config\`.`,
     );
 
   const serversCmd = addProfileOption(
