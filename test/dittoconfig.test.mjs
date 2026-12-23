@@ -183,6 +183,9 @@ test("secret literals and unsafe paths are rejected; references pass", async () 
     await assert.rejects(loadDittoConfig(await repo({ ".ditto/config.toml": body })), DittoConfigError, body);
   }
   await assert.rejects(loadDittoConfig(await repo({ ".ditto/config.toml": "version = 1\n", ".ditto/endpoints/bad.toml": "managed = true\nname = 'bad'\n[settings]\napiKey = 'sk-live'\n" })), /endpoints\.bad\.settings\.apiKey/);
+  await assert.rejects(loadDittoConfig(await repo({ ".ditto/config.toml": "version = 1\n", ".ditto/endpoints/bad-arr.toml": "managed = true\nname = 'bad-arr'\n[settings]\napi_keys = ['sk-ant-live-123']\n" })), /endpoints\.bad-arr\.settings\.api_keys\[0\]/);
+  const okArr = await loadDittoConfig(await repo({ ".ditto/config.toml": "version = 1\n", ".ditto/endpoints/ok-arr.toml": "managed = true\nname = 'ok-arr'\n[settings]\napi_keys = ['secret://anthropic/primary']\nkey_labels = ['primary', 'overflow']\n" }));
+  assert.ok(okArr.endpoints["ok-arr"]);
   const ok = await loadDittoConfig(await repo({ ".ditto/config.toml": "version = 1\n[environment.vars]\nAPI_TOKEN = '${API_TOKEN}'\n[environment.secrets]\nDB_PASSWORD = 'secret://db/password'\n" }));
   assert.equal(ok.config.environment.secrets.DB_PASSWORD, "secret://db/password");
 });

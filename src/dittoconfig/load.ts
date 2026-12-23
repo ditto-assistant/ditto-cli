@@ -521,13 +521,35 @@ function isReference(v: string): boolean {
   return v.startsWith(SECRET_REF_PREFIX) || (v.startsWith("${") && v.endsWith("}"));
 }
 
+/**
+ * Settings keys that contain the word "key" by domain meaning (routing strategy,
+ * vault labels, or non-secret UUIDs), never raw provider secrets.
+ */
+const NON_SECRET_KEYS = new Set(["key_strategy", "key_labels", "key_ids", "provider_key_ids"]);
+
 export function checkSecretLiterals(prefix: string, m: Record<string, unknown>): void {
   for (const [k, v] of Object.entries(m)) {
     const field = `${prefix}.${k}`;
     if (typeof v === "string") {
-      if (SECRET_KEY_RE.test(k) && !isReference(v)) throw new DittoConfigError("looks like a credential; use a secret:// reference", undefined, field);
+      if (!NON_SECRET_KEYS.has(k) && SECRET_KEY_RE.test(k) && !isReference(v)) {
+        throw new DittoConfigError("looks like a credential; use a secret:// reference", undefined, field);
+      }
     } else if (isTable(v)) {
       checkSecretLiterals(field, v);
+    } else if (Array.isArray(v)) {
+      const inspectArray = (arr: unknown[], pathPrefix: string): void => {
+        arr.forEach((item, i) => {
+          const itemField = `${pathPrefix}[${i}]`;
+          if (isTable(item)) {
+            checkSecretLiterals(itemField, item);
+          } else if (Array.isArray(item)) {
+            inspectArray(item, itemField);
+          } else if (typeof item === "string" && !NON_SECRET_KEYS.has(k) && SECRET_KEY_RE.test(k) && !isReference(item)) {
+            throw new DittoConfigError("looks like a credential; use a secret:// reference", undefined, itemField);
+          }
+        });
+      };
+      inspectArray(v, field);
     }
   }
 }

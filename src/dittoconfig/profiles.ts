@@ -19,6 +19,9 @@ import path from "node:path";
 import {
   type EndpointInput,
   type InferenceEndpoint,
+  type OpenRouterProviderPrefs,
+  type UpstreamPool,
+  type UpstreamPoolLeg,
   apiFetch,
   createEndpoint,
   listCompanies,
@@ -34,6 +37,7 @@ const SETTING_FIELDS: Record<string, keyof EndpointInput | "codeMode" | "subagen
   model_mode: "modelMode",
   routing_mode: "routingMode",
   billing_mode: "billingMode",
+  provider_key_ids: "providerKeyIds",
   stream_granularity: "streamGranularity",
   context_compaction: "contextCompaction",
   result_compression: "resultCompression",
@@ -128,6 +132,19 @@ export async function profileBody(decl: EndpointDecl, profileDir: string): Promi
     if (Object.keys(f).some(k => !["enabled", "model", "max_cost_usd"].includes(k)) || typeof f.enabled !== "boolean" || (f.model !== undefined && typeof f.model !== "string") || typeof cap !== "number" || !Number.isFinite(cap) || cap < 0 || cap > 1_000_000 || (f.enabled && cap < 0.000001)) throw new ProfileError("settings.failover needs enabled, optional model and a finite max_cost_usd (required and positive when enabled)");
     body.failover = { enabled: f.enabled, model: typeof f.model === "string" ? f.model.trim() : "", maxCostUsd: cap };
   }
+  const rawPool = settings.upstream_pool;
+  delete settings.upstream_pool;
+  if (rawPool !== undefined) {
+    body.upstreamPool = parseUpstreamPool(rawPool, decl.name);
+  }
+  if (settings.reasoning_effort !== undefined) {
+    const v = settings.reasoning_effort;
+    delete settings.reasoning_effort;
+    if (typeof v !== "string" || !["none", "minimal", "low", "medium", "high", "xhigh"].includes(v.trim().toLowerCase())) {
+      throw new ProfileError(`endpoints.${decl.name}.settings.reasoning_effort must be one of none, minimal, low, medium, high, xhigh`);
+    }
+    options.reasoning_effort = v.trim().toLowerCase();
+  }
   for (const harness of HARNESSES) {
     const raw = settings[`${harness}_prompt`];
     delete settings[`${harness}_prompt`];
@@ -187,12 +204,201 @@ export async function profileBody(decl: EndpointDecl, profileDir: string): Promi
     const field = SETTING_FIELDS[key];
     if (!field) {
       throw new ProfileError(
-        `endpoints.${decl.name}.settings.${key}: unknown setting. Known: owner, claude_prompt, codex_prompt, claude_native_tool_blocks, ${TOOL_SURFACE_SETTINGS.join(", ")}, claude_inference, claude_remote_transport, claude_hooks, ${Object.keys(SETTING_FIELDS).join(", ")}`,
+        `endpoints.${decl.name}.settings.${key}: unknown setting. Known: owner, failover, upstream_pool, reasoning_effort, claude_prompt, codex_prompt, claude_native_tool_blocks, ${TOOL_SURFACE_SETTINGS.join(", ")}, claude_inference, claude_remote_transport, claude_hooks, ${Object.keys(SETTING_FIELDS).join(", ")}`,
       );
     }
     body[field] = field === "toolDeny" ? denyRules(decl.name, value) : value;
   }
   return { body, options };
+}
+
+const POOL_KEYS = new Set(["enabled", "key_strategy", "fallback_to_ditto", "legs"]);
+const LEG_KEYS = new Set([
+  "id",
+  "provider",
+  "billing",
+  "weight",
+  "tier",
+  "fallback_only",
+  "key_strategy",
+  "key_ids",
+  "key_labels",
+  "model",
+  "models",
+  "requests_per_minute",
+  "concurrency",
+  "overflow",
+  "batch_wait_seconds",
+  "openrouter_provider",
+]);
+const OR_PROVIDER_KEYS = new Set(["order", "ignore", "sort", "allow_fallbacks"]);
+
+function isStringList(v: unknown): v is string[] {
+  return Array.isArray(v) && v.every((x) => typeof x === "string" && x.trim().length > 0);
+}
+
+function parseUpstreamPool(raw: unknown, profile: string): UpstreamPool {
+  const prefix = `endpoints.${profile}.settings.upstream_pool`;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new ProfileError(`${prefix} must be a table`);
+  }
+  const t = raw as Record<string, unknown>;
+  for (const k of Object.keys(t)) {
+    if (!POOL_KEYS.has(k)) throw new ProfileError(`${prefix}.${k}: unknown key`);
+  }
+  if (typeof t.enabled !== "boolean") {
+    throw new ProfileError(`${prefix}.enabled must be true or false`);
+  }
+  const pool: UpstreamPool = { enabled: t.enabled };
+  if (t.key_strategy !== undefined) {
+    if (t.key_strategy !== "drain" && t.key_strategy !== "weighted") {
+      throw new ProfileError(`${prefix}.key_strategy must be "drain" or "weighted"`);
+    }
+    pool.keyStrategy = t.key_strategy;
+  }
+  if (t.fallback_to_ditto !== undefined) {
+    if (typeof t.fallback_to_ditto !== "boolean") {
+      throw new ProfileError(`${prefix}.fallback_to_ditto must be true or false`);
+    }
+    pool.fallbackToDitto = t.fallback_to_ditto;
+  }
+  if (t.legs !== undefined) {
+    if (!Array.isArray(t.legs)) throw new ProfileError(`${prefix}.legs must be an array of tables`);
+    pool.legs = t.legs.map((rawLeg, i) => parseUpstreamPoolLeg(rawLeg, `${prefix}.legs[${i}]`));
+  }
+  if (pool.enabled) {
+    const legs = pool.legs ?? [];
+    if (legs.length === 0) throw new ProfileError(`${prefix}: enabled pool requires at least one leg`);
+    if (!legs.some((l) => !l.fallbackOnly && l.weight > 0)) {
+      throw new ProfileError(`${prefix}: enabled pool requires at least one primary (non-fallback_only) leg with positive weight`);
+    }
+  }
+  return pool;
+}
+
+function parseUpstreamPoolLeg(raw: unknown, prefix: string): UpstreamPoolLeg {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new ProfileError(`${prefix} must be a table`);
+  }
+  const t = raw as Record<string, unknown>;
+  for (const k of Object.keys(t)) {
+    if (!LEG_KEYS.has(k)) throw new ProfileError(`${prefix}.${k}: unknown key`);
+  }
+  if (typeof t.provider !== "string" || !t.provider.trim()) {
+    throw new ProfileError(`${prefix}.provider must be a non-empty string`);
+  }
+  const fallbackOnly = t.fallback_only === true;
+  if (t.fallback_only !== undefined && typeof t.fallback_only !== "boolean") {
+    throw new ProfileError(`${prefix}.fallback_only must be true or false`);
+  }
+  const weight = t.weight === undefined && fallbackOnly ? 0 : t.weight;
+  if (typeof weight !== "number" || !Number.isInteger(weight) || weight < 0 || (!fallbackOnly && weight < 1)) {
+    throw new ProfileError(`${prefix}.weight must be a positive integer (or 0 when fallback_only = true)`);
+  }
+  const leg: UpstreamPoolLeg = { provider: t.provider.trim().toLowerCase(), weight };
+  if (t.id !== undefined) {
+    if (typeof t.id !== "string" || !t.id.trim()) throw new ProfileError(`${prefix}.id must be a non-empty string`);
+    leg.id = t.id.trim();
+  }
+  if (t.billing !== undefined) {
+    if (t.billing !== "byok" && t.billing !== "ditto") throw new ProfileError(`${prefix}.billing must be "byok" or "ditto"`);
+    leg.billing = t.billing;
+  }
+  if (t.tier !== undefined) {
+    if (typeof t.tier !== "number" || !Number.isInteger(t.tier) || t.tier < 0 || t.tier > 100) {
+      throw new ProfileError(`${prefix}.tier must be an integer between 0 and 100`);
+    }
+    leg.tier = t.tier;
+  }
+  if (fallbackOnly) leg.fallbackOnly = true;
+  if (t.key_strategy !== undefined) {
+    if (t.key_strategy !== "drain" && t.key_strategy !== "weighted") {
+      throw new ProfileError(`${prefix}.key_strategy must be "drain" or "weighted"`);
+    }
+    leg.keyStrategy = t.key_strategy;
+  }
+  if (t.key_ids !== undefined) {
+    if (!isStringList(t.key_ids)) throw new ProfileError(`${prefix}.key_ids must be a list of non-empty strings`);
+    leg.keyIds = t.key_ids.map((s) => s.trim());
+  }
+  if (t.key_labels !== undefined) {
+    if (!isStringList(t.key_labels)) throw new ProfileError(`${prefix}.key_labels must be a list of non-empty strings`);
+    leg.keyLabels = t.key_labels.map((s) => s.trim());
+  }
+  if (t.model !== undefined) {
+    if (typeof t.model !== "string" || !t.model.trim()) throw new ProfileError(`${prefix}.model must be a non-empty string`);
+    leg.model = t.model.trim();
+  }
+  if (t.models !== undefined) {
+    if (!t.models || typeof t.models !== "object" || Array.isArray(t.models)) {
+      throw new ProfileError(`${prefix}.models must be a table of model overrides`);
+    }
+    const models: Record<string, string> = {};
+    for (const [mk, mv] of Object.entries(t.models as Record<string, unknown>)) {
+      if (typeof mv !== "string" || !mv.trim()) throw new ProfileError(`${prefix}.models.${mk} must be a non-empty string`);
+      models[mk.trim()] = mv.trim();
+    }
+    leg.models = models;
+  }
+  if (t.requests_per_minute !== undefined) {
+    if (typeof t.requests_per_minute !== "number" || !Number.isInteger(t.requests_per_minute) || t.requests_per_minute < 1 || t.requests_per_minute > 100_000) {
+      throw new ProfileError(`${prefix}.requests_per_minute must be an integer between 1 and 100000`);
+    }
+    leg.requestsPerMinute = t.requests_per_minute;
+  }
+  if (t.concurrency !== undefined) {
+    if (!t.concurrency || typeof t.concurrency !== "object" || Array.isArray(t.concurrency)) {
+      throw new ProfileError(`${prefix}.concurrency must be a table { initial, ceiling }`);
+    }
+    const c = t.concurrency as Record<string, unknown>;
+    for (const ck of Object.keys(c)) {
+      if (ck !== "initial" && ck !== "ceiling") throw new ProfileError(`${prefix}.concurrency.${ck}: unknown key`);
+    }
+    if (typeof c.initial !== "number" || !Number.isInteger(c.initial) || c.initial < 1 || c.initial > 2048 ||
+        typeof c.ceiling !== "number" || !Number.isInteger(c.ceiling) || c.ceiling < 1 || c.ceiling > 2048 ||
+        c.initial > c.ceiling) {
+      throw new ProfileError(`${prefix}.concurrency requires integer initial and ceiling in 1..2048 with initial <= ceiling`);
+    }
+    leg.concurrency = { initial: c.initial, ceiling: c.ceiling };
+  }
+  if (t.overflow !== undefined) {
+    if (typeof t.overflow !== "boolean") throw new ProfileError(`${prefix}.overflow must be true or false`);
+    if (t.overflow) leg.overflow = true;
+  }
+  if (t.batch_wait_seconds !== undefined) {
+    if (typeof t.batch_wait_seconds !== "number" || !Number.isInteger(t.batch_wait_seconds) || t.batch_wait_seconds < 30 || t.batch_wait_seconds > 300) {
+      throw new ProfileError(`${prefix}.batch_wait_seconds must be an integer between 30 and 300`);
+    }
+    leg.batchWaitSeconds = t.batch_wait_seconds;
+  }
+  if (t.openrouter_provider !== undefined) {
+    if (!t.openrouter_provider || typeof t.openrouter_provider !== "object" || Array.isArray(t.openrouter_provider)) {
+      throw new ProfileError(`${prefix}.openrouter_provider must be a table`);
+    }
+    const orp = t.openrouter_provider as Record<string, unknown>;
+    for (const ok of Object.keys(orp)) {
+      if (!OR_PROVIDER_KEYS.has(ok)) throw new ProfileError(`${prefix}.openrouter_provider.${ok}: unknown key`);
+    }
+    const prefs: OpenRouterProviderPrefs = {};
+    if (orp.order !== undefined) {
+      if (!isStringList(orp.order)) throw new ProfileError(`${prefix}.openrouter_provider.order must be a list of non-empty strings`);
+      prefs.order = orp.order.map((s) => s.trim());
+    }
+    if (orp.ignore !== undefined) {
+      if (!isStringList(orp.ignore)) throw new ProfileError(`${prefix}.openrouter_provider.ignore must be a list of non-empty strings`);
+      prefs.ignore = orp.ignore.map((s) => s.trim());
+    }
+    if (orp.sort !== undefined) {
+      if (typeof orp.sort !== "string" || !orp.sort.trim()) throw new ProfileError(`${prefix}.openrouter_provider.sort must be a non-empty string`);
+      prefs.sort = orp.sort.trim();
+    }
+    if (orp.allow_fallbacks !== undefined) {
+      if (typeof orp.allow_fallbacks !== "boolean") throw new ProfileError(`${prefix}.openrouter_provider.allow_fallbacks must be true or false`);
+      prefs.allowFallbacks = orp.allow_fallbacks;
+    }
+    leg.openRouterProvider = prefs;
+  }
+  return leg;
 }
 
 /**
@@ -243,8 +449,15 @@ function same(a: unknown, b: unknown): boolean {
 }
 
 function normalise(v: unknown): unknown {
-  if (Array.isArray(v)) return v;
-  if (v && typeof v === "object") return Object.fromEntries(Object.entries(v as Record<string, unknown>).sort(([x], [y]) => x.localeCompare(y)));
+  if (Array.isArray(v)) return v.map(normalise);
+  if (v && typeof v === "object") {
+    return Object.fromEntries(
+      Object.entries(v as Record<string, unknown>)
+        .filter(([, val]) => val !== undefined)
+        .sort(([x], [y]) => x.localeCompare(y))
+        .map(([k, val]) => [k, normalise(val)]),
+    );
+  }
   return v ?? null;
 }
 
