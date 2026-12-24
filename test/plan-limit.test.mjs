@@ -33,13 +33,15 @@ test("parsePlanLimit covers every paid refusal and nothing that clears by itself
     { error: { code: "resource_allowance_exhausted", message: "You're out of credits" }, status: 402, action: "update_settings" },
   ]) {
     assert.ok(parsePlanLimit(JSON.stringify(body), body.status), JSON.stringify(body));
+    if (body.status === 402) assert.ok(parsePlanLimit(JSON.stringify(body)), `an MCP tool error carries its own status: ${JSON.stringify(body)}`);
   }
-  assert.ok(parsePlanLimit(JSON.stringify(FUNDS)), "an MCP tool error carries its own status");
+  assert.ok(parsePlanLimit("failed to plan job: billing authorization failed: insufficient Ditto token balance"));
   assert.ok(parsePlanLimit("Ask your organization owner to activate a Pro plan.\n", 402));
   assert.ok(parsePlanLimit('model "openai/gpt-6" requires a higher plan tier (Pro) or a matching BYOK provider key, or use "ditto/auto"'));
 
   assert.equal(parsePlanLimit(JSON.stringify(RESERVED)), undefined);
   assert.equal(parsePlanLimit(JSON.stringify({ ...RESERVED, status: 429 }), 429), undefined);
+  assert.equal(parsePlanLimit(JSON.stringify({ error: { code: "x", message: "m" }, status: 402, action: "wait" })), undefined);
   assert.equal(parsePlanLimit(JSON.stringify({ code: "course_coach_limit_reached", message: "Ask your instructor.", action: "request_access" }), 402), undefined);
   assert.equal(parsePlanLimit(JSON.stringify({ code: "rate_limited", message: "slow down" }), 429), undefined);
   assert.equal(parsePlanLimit("memory not found"), undefined);
@@ -136,7 +138,28 @@ test("a turn that fails on billing after it was accepted gets the same advice", 
     once(r.stderr, /Stop retrying/g);
     assert.ok(r.stderr.includes(`add credits at ${BILLING}`), r.stderr);
   }
+  const allowance = await refused(["agents", "send", "hi"], failed("resource_allowance_exhausted"), { isError: false });
+  once(allowance.stderr, /Stop retrying/g);
   const other = await refused(["agents", "send", "hi"], failed("provider_timeout"), { isError: false });
+  assert.equal(other.status, 1);
+  assert.doesNotMatch(other.stderr, /Stop retrying/);
+});
+
+test("a coding task whose cloud target is out of credits gets the advice, and other launch failures do not", async () => {
+  const spawned = (error) => ({
+    status: "partial",
+    results: [
+      { target: "mac", status: "started", threadId: "t-1" },
+      { target: "cloud", machine: "Ditto Cloud", status: "failed", errorCode: "launch_failed", error },
+    ],
+  });
+  const args = ["code", "spawn", "fix it", "--on", "mac", "--on", "cloud"];
+  for (const output of ["text", "json"]) {
+    const r = await refused([...args, "--output", output], spawned("failed to plan job: billing authorization failed: insufficient Ditto token balance"), { isError: false });
+    assert.equal(r.status, 1, r.stderr);
+    once(r.stderr, /Stop retrying/g);
+  }
+  const other = await refused(args, spawned("could not plan the Ditto Cloud job; try again"), { isError: false });
   assert.equal(other.status, 1);
   assert.doesNotMatch(other.stderr, /Stop retrying/);
 });

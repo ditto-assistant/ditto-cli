@@ -20,7 +20,7 @@ const NOT_BILLING_ACTIONS = new Set(["retry", "wait", "sign_in", "fix_input", "r
 const PLAN_LIMIT_CODES = new Set(["storage_limit_reached"]);
 /** Plan limits that some MCP tools report as prose instead of a JSON error. */
 const PLAN_LIMIT_PROSE =
-  /^not enough credits: |^organization billing plan is required\b|^model "[^"]*" requires a higher plan tier\b|\bYou've reached your plan's (?:saved workflow limit|limit for active workflows)/;
+  /^not enough credits: |^organization billing plan is required\b|^model "[^"]*" requires a higher plan tier\b|\bYou've reached your plan's (?:saved workflow limit|limit for active workflows)|\binsufficient Ditto token balance$/;
 
 function str(value: unknown): string | undefined {
   return typeof value === "string" && value.trim() !== "" ? value : undefined;
@@ -57,9 +57,9 @@ export function parsePlanLimit(text: string, httpStatus?: number): PlanLimit | u
   }
   // The API and MCP tools send the error at the top level; the Router nests it.
   const error = top.error !== null && typeof top.error === "object" ? record(top.error) : top;
-  const action = str(error.action) ?? "";
+  const action = str(error.action) ?? str(top.action) ?? "";
   if (NOT_BILLING_ACTIONS.has(action)) return undefined;
-  const status = httpStatus ?? error.status;
+  const status = httpStatus ?? error.status ?? top.status;
   if (status !== 402 && action !== "upgrade" && action !== "add_credits" && !PLAN_LIMIT_CODES.has(str(error.code) ?? "")) return undefined;
   return {
     message: str(error.message) ?? str(top.error) ?? "",
@@ -84,17 +84,26 @@ const FAILURE_ACTIONS: Record<string, string> = {
   space_limit_reached: "upgrade",
   saved_workflow_limit_reached: "upgrade",
   active_workflow_limit_reached: "upgrade",
+  resource_allowance_exhausted: "update_settings",
   resource_payment_hold: "update_settings",
   resource_spend_limit_reached: "update_settings",
 };
 
-/** Advice for a tool result whose turn or job failed on billing (`failure` or `error` with a code), or undefined. */
+/**
+ * Advice for a tool result whose turn, job or coding-task target failed on
+ * billing, or undefined. A target that could not start reports `launch_failed`
+ * and keeps the billing refusal in its `error` text.
+ */
 export async function failedRunAdvice(result: unknown): Promise<string | undefined> {
   const out = record(result);
-  if (out.status !== "failed") return undefined;
-  const code = str(record(out.failure).code) ?? str(record(out.error).code) ?? "";
-  if (!Object.hasOwn(FAILURE_ACTIONS, code)) return undefined;
-  return planLimitAdvice({ message: "", action: FAILURE_ACTIONS[code] }, await savedClaimURL());
+  if (out.status !== "failed" && out.status !== "partial") return undefined;
+  const targets = Array.isArray(out.results) ? out.results.map(record).filter((r) => r.status === "failed") : [];
+  const codes = [record(out.failure).code, record(out.error).code, ...targets.map((r) => r.errorCode)];
+  const code = codes.map(str).find((c) => c !== undefined && Object.hasOwn(FAILURE_ACTIONS, c));
+  const limit = code
+    ? { message: "", action: FAILURE_ACTIONS[code] }
+    : targets.map((r) => parsePlanLimit(str(r.error) ?? "")).find((l) => l !== undefined);
+  return limit ? planLimitAdvice(limit, await savedClaimURL()) : undefined;
 }
 
 /** What to do about a plan limit. `claimURL` belongs to an agent account made by `heyditto init`. */
