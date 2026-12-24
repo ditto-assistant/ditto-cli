@@ -493,6 +493,7 @@ export async function runCodexApp(options: CodexAppOptions): Promise<void> {
   if (!key.key) throw new Error("key creation succeeded but no plaintext key was returned");
 
   let modelCatalog: CodexModelCatalog | undefined;
+  let catalogRaw: string | undefined;
   let wroteFiles = false;
   let authBackupKept = false;
   let configBackupKept = false;
@@ -517,6 +518,7 @@ export async function runCodexApp(options: CodexAppOptions): Promise<void> {
     const authIsOurs = record !== undefined && authKind === "api-key" && authRaw === `${JSON.stringify({ OPENAI_API_KEY: record.key }, null, 2)}\n`;
     authBackupKept = authKind !== "absent" && !authIsOurs ? await backupOnce(authPath, authBackupPath) : false;
     configBackupKept = configRaw !== undefined ? await backupOnce(configPath, configBackupPath) : false;
+    catalogRaw = await readMaybe(catalogPath);
     wroteFiles = true;
     if (modelCatalog) {
       await writeFile(catalogPath, `${JSON.stringify(modelCatalog)}\n`, { mode: 0o600 });
@@ -547,6 +549,8 @@ export async function runCodexApp(options: CodexAppOptions): Promise<void> {
     });
   } catch (err) {
     if (wroteFiles) {
+      // A config.toml from an earlier setup names this same file.
+      if (modelCatalog) await restoreFile(catalogPath, catalogRaw).catch(() => log(`could not restore ${catalogPath}; run codex-app again to rebuild it`));
       await restoreFile(configPath, configRaw).catch(() => log(`could not restore ${configPath}; the backup is at ${configBackupPath}`));
       await restoreFile(authPath, authRaw).catch(() => log(`could not restore ${authPath}; the backup is at ${authBackupPath}`));
     }

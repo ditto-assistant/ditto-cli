@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { chmodSync, mkdtempSync, readFileSync, writeFileSync, existsSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync, existsSync } from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
@@ -437,6 +437,27 @@ test("a write that fails after the key is minted restores config.toml and revoke
     stub.close();
   }
 });
+
+for (const previous of ['{"models":[{"slug":"earlier-setup"}]}\n', undefined]) {
+  test(`a failed setup puts ${previous ? "the earlier model picker back" : "no model picker behind"}`, async () => {
+    const stub = await startStub();
+    STUB_BASE = stub.base;
+    const codexDir = mkdtempSync(path.join(os.tmpdir(), "heyditto-codexapp-home-"));
+    const configDir = mkdtempSync(path.join(os.tmpdir(), "heyditto-codexapp-cfg-"));
+    const catalogPath = path.join(codexDir, "ditto-models.json");
+    if (previous) writeFileSync(catalogPath, previous);
+    // Writing auth.json, the step after the picker and config.toml, fails: its target folder does not exist.
+    symlinkSync(path.join(codexDir, "missing", "auth.json"), path.join(codexDir, "auth.json"));
+    try {
+      const result = await run(["codex-app", "--endpoint", "alpha", "--yes"], codexDir, configDir);
+      assert.equal(result.status, 1, result.stderr);
+      assert.match(result.stderr, /ENOENT/);
+      assert.equal(existsSync(catalogPath) ? readFileSync(catalogPath, "utf8") : undefined, previous);
+      assert.equal(existsSync(path.join(codexDir, "config.toml")), false);
+      assert.equal(stub.revocations().length, 1);
+    } finally { stub.close(); }
+  });
+}
 
 test("codex-app --dry-run says a current model is kept only if the picker lists it", async () => {
   const stub = await startStub();
