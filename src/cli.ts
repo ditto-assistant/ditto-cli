@@ -21,6 +21,8 @@ import { clearStoredKey, readStoredAuth, saveLogin, writeStoredAuth } from "./st
 import {
   printAgents,
   printAgentThreads,
+  printAgentThread,
+  type AgentThreadResult,
   printAgentMessage,
   agentStatusChange,
   printAgentStatusChanges,
@@ -1330,24 +1332,24 @@ async function cmdGraphsList(options: CommonOptions): Promise<void> {
 
 async function cmdGraphsSubscribers(options: CommonOptions): Promise<void> {
   await callAndPrint(
-    "list_space_subscribers",
-    {},
+    "list_space_subscriptions",
+    { include: "subscribers" },
     parseOutputFormat(options.output),
   );
 }
 
 async function cmdGraphsAdd(username: string, options: CommonOptions): Promise<void> {
   await callAndPrint(
-    "subscribe_to_space",
-    { username },
+    "set_space_subscription",
+    { username, subscribed: true },
     parseOutputFormat(options.output),
   );
 }
 
 async function cmdGraphsRemove(username: string, options: CommonOptions): Promise<void> {
   await callAndPrint(
-    "unsubscribe_from_space",
-    { username },
+    "set_space_subscription",
+    { username, subscribed: false },
     parseOutputFormat(options.output),
   );
 }
@@ -1928,6 +1930,25 @@ your own space or an app space.`,
         await callToolRendered("list_agent_threads", agentChatArgs({ ...options, agent }), parseOutputFormat(options.output), printAgentThreads);
       }),
     `  heyditto agents threads agent-research`,
+  );
+  addExamples(
+    agents
+      .command("read [thread]")
+      .description("read recent exchanges in an agent's thread, newest first (default: Main Agent)")
+      .option("--agent <id>", "agent id from heyditto agents")
+      .option("--limit <n>", "exchanges to return (default 10, max 20)")
+      .option("--cursor <cursor>", "cursor printed by the previous page, to read further back")
+      .addOption(spaceOption())
+      .addOption(outputOption())
+      .action(async (thread: string | undefined, options: AgentChatOptions & { limit?: string; cursor?: string }) => {
+        const args = agentChatArgs({ ...options, thread });
+        const limit = parseIntegerOption(options.limit, "--limit");
+        if (limit !== undefined) args.limit = limit;
+        if (options.cursor) args.cursor = options.cursor;
+        await callToolRendered<AgentThreadResult>("get_agent_thread", args, parseOutputFormat(options.output), printAgentThread);
+      }),
+    `  heyditto agents read --limit 5
+  heyditto agents read <thread-id> --agent agent-research`,
   );
   addExamples(
     agents

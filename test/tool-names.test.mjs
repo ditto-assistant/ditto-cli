@@ -15,6 +15,7 @@ const LEGACY_TOOLS = new Set([
   "subscribe_knowledge_graph", "unsubscribe_knowledge_graph",
   "list_knowledge_graph_subscriptions", "list_knowledge_graph_subscribers",
   "create_dedicated_graph",
+  "subscribe_to_space", "unsubscribe_from_space", "list_space_subscribers",
 ]);
 const LEGACY_ARGS = ["kg", "kgs", "kg_scope"];
 
@@ -67,12 +68,12 @@ test("commands call current MCP tool and argument names", async () => {
     [["spaces", "list"], "list_space_subscriptions"],
     [["spaces"], "list_space_subscriptions"],
     [["graphs", "list"], "list_space_subscriptions"],
-    [["spaces", "subscribers"], "list_space_subscribers"],
-    [["graphs", "subscribers"], "list_space_subscribers"],
-    [["spaces", "add", "@peyton"], "subscribe_to_space"],
-    [["graphs", "add", "@peyton"], "subscribe_to_space"],
-    [["spaces", "remove", "@peyton"], "unsubscribe_from_space"],
-    [["graphs", "remove", "@peyton"], "unsubscribe_from_space"],
+    [["spaces", "subscribers"], "list_space_subscriptions", { include: "subscribers" }],
+    [["graphs", "subscribers"], "list_space_subscriptions", { include: "subscribers" }],
+    [["spaces", "add", "@peyton"], "set_space_subscription", { username: "@peyton", subscribed: true }],
+    [["graphs", "add", "@peyton"], "set_space_subscription", { username: "@peyton", subscribed: true }],
+    [["spaces", "remove", "@peyton"], "set_space_subscription", { username: "@peyton", subscribed: false }],
+    [["graphs", "remove", "@peyton"], "set_space_subscription", { username: "@peyton", subscribed: false }],
     [["save", "Case note", "--space", "denham-trial-prep"], "save_memory", { space: "denham-trial-prep" }],
     [["search", "denham", "--space", "denham-trial-prep"], "search_memories", { space: "denham-trial-prep" }],
     [["fetch", "mem-1", "--space", "denham-trial-prep"], "fetch_memories", { space: "denham-trial-prep" }],
