@@ -605,6 +605,32 @@ function printRun(detail: ReviewDetail, options: ScopeOptions): void {
   if (r.error) process.stdout.write(`Error: ${r.error}\n`);
 }
 
+interface ReviewQueue {
+  queue: { id: string; kind: string; status: string; fullName: string; prNumber: number; headSha: string; createdAt: string; source: string }[];
+  truncated: boolean;
+  securityVisible: boolean;
+  automaticIntervalSeconds: number;
+}
+
+export async function cmdReviewQueue(fullName: string | undefined, options: ScopeOptions): Promise<void> {
+  const company = await resolveScope(options);
+  const query = new URLSearchParams(scopeQuery(company));
+  query.set("queue", "true");
+  if (fullName) query.set("repository", fullName.trim());
+  const out = await apiFetch<ReviewQueue>(`/api/v5/review?${query}`);
+  if (!Array.isArray(out.queue)) throw new Error("This server does not support the review queue yet.");
+  if (isJSON(options)) return writeJSON(out);
+  process.stdout.write(`Automatic code review starts at most once every ${out.automaticIntervalSeconds}s per repository.\n`);
+  if (!out.securityVisible) process.stdout.write("Security Review is unavailable in this workspace.\n");
+  if (!out.queue.length) process.stdout.write("No queued or active reviews.\n");
+  for (const r of out.queue) {
+    const seconds = Math.max(0, Math.floor((Date.now() - Date.parse(r.createdAt)) / 1000));
+    const target = r.prNumber ? `${r.fullName} #${r.prNumber}` : r.fullName;
+    process.stdout.write(`${r.kind}  ${r.status}  ${target}  ${r.headSha.slice(0, 7)}  ${seconds}s old  ${r.source}  ${r.id}\n`);
+  }
+  if (out.truncated) process.stdout.write("Showing the oldest 500 entries. Filter by repository for a narrower view.\n");
+}
+
 export async function cmdReviewRuns(fullName: string | undefined, options: ScopeOptions): Promise<void> {
   const company = await resolveScope(options);
   const out = await apiFetch<ReviewList>(`/api/v5/review${scopeQuery(company)}`);
@@ -1068,6 +1094,8 @@ export function registerReviewCommands(
   const watched = (command: Command): Command => command
     .option("--interval <seconds>", "poll interval (1-60 seconds)", "10")
     .option("--timeout <seconds>", "stop waiting after this many seconds (review continues)", "3600");
+  scoped(review.command("queue").description("show queued and active code reviews and visible Security Review runs")
+    .argument("[repository]", "filter by owner/name")).action(cmdReviewQueue);
   scoped(review.command("runs").description("list recent review runs in this workspace")
     .argument("[repository]", "filter by owner/name")).action(cmdReviewRuns);
   scoped(review.command("pulls").description("list open pull requests available to review")
