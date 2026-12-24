@@ -16,6 +16,7 @@ import {
   packageVersion,
   resolveApiKey,
 } from "./config.js";
+import { describePlanLimit, failedRunAdvice } from "./plan-limit.js";
 import { clearStoredKey, readStoredAuth, saveLogin, writeStoredAuth } from "./store.js";
 import {
   printAgents,
@@ -394,7 +395,15 @@ async function callAndPrint(
   const client = await getClient();
   try {
     const result = await client.callTool({ name, arguments: args });
-    if (failOnError && result.isError) throw new Error(formatToolResult(result, "text"));
+    if (result.isError) {
+      const limit = await describePlanLimit(extractTextBlock(result));
+      if (limit !== undefined) {
+        // Machine formats keep the server's own error on stdout.
+        if (format === "json" || format === "raw") process.stdout.write(`${formatToolResult(result, format)}\n`);
+        throw new Error(limit);
+      }
+      if (failOnError) throw new Error(formatToolResult(result, "text"));
+    }
     process.stdout.write(`${formatToolResult(result, format)}\n`);
   } finally {
     await client.close();
@@ -442,7 +451,7 @@ async function callToolRendered<T>(
     await client.close();
   }
   if (result.isError) {
-    process.stderr.write(`error: ${formatToolResult(result, "text")}\n`);
+    process.stderr.write(`error: ${(await describePlanLimit(extractTextBlock(result))) ?? formatToolResult(result, "text")}\n`);
     process.exit(1);
   }
   const text = extractTextBlock(result);
@@ -459,9 +468,14 @@ async function callToolRendered<T>(
   // A failed agent turn fails the command in every output format; so does a
   // fan-out where only some targets started (start_coding_task "partial").
   const overall = (parsed as { status?: unknown } | undefined)?.status;
-  if ((overall === "failed" || overall === "partial") && format !== "text") process.exit(1);
+  const advice = await failedRunAdvice(parsed);
+  if ((overall === "failed" || overall === "partial") && format !== "text") {
+    if (advice) process.stderr.write(`${advice}\n`);
+    process.exit(1);
+  }
   if (format !== "text" || parsed === undefined) return;
   const code = render(parsed);
+  if (advice) process.stderr.write(`${advice}\n`);
   if (typeof code === "number" && code !== 0) process.exit(code);
 }
 
@@ -475,7 +489,8 @@ const withMcp: WithMcp = async (fn) => {
   try {
     return await fn(async (name, args) => {
       const result = await client.callTool({ name, arguments: args }, undefined, { timeout: 120_000 });
-      return { isError: result.isError === true, text: extractTextBlock(result) ?? JSON.stringify(result) };
+      const text = extractTextBlock(result) ?? JSON.stringify(result);
+      return { isError: result.isError === true, text: (result.isError ? await describePlanLimit(text) : undefined) ?? text };
     });
   } finally {
     await client.close();

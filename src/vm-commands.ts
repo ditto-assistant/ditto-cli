@@ -3,6 +3,7 @@ import { type Command, Option } from "commander";
 import { ApiError, NO_KEY_MESSAGE, apiBase, apiFetch, noteUpgradeNotice, resolveCompany } from "./api.js";
 import { printTable } from "./commands.js";
 import { clientHeaders, packageName, packageVersion, resolveApiKey } from "./config.js";
+import { planLimitSuffix } from "./plan-limit.js";
 import { startLocalPortForward } from "./vm-forward.js";
 import { buildCleanTarGz, listGitSyncFiles } from "./vm-tar.js";
 
@@ -366,7 +367,7 @@ export async function streamVMExec(
         /* raw */
       }
       throw new ApiError(
-        `POST ${pathUrl} failed: HTTP ${response.status}${detail ? ` - ${detail.slice(0, 300)}` : ""}`,
+        `POST ${pathUrl} failed: HTTP ${response.status}${detail ? ` - ${detail.slice(0, 300)}` : ""}${await planLimitSuffix(text, response.status)}`,
         response.status,
         text,
       );
@@ -504,7 +505,7 @@ async function uploadSyncArchive(
       /* raw */
     }
     throw new ApiError(
-      `POST ${pathUrl} failed: HTTP ${response.status}${detail ? ` - ${detail.slice(0, 300)}` : ""}`,
+      `POST ${pathUrl} failed: HTTP ${response.status}${detail ? ` - ${detail.slice(0, 300)}` : ""}${await planLimitSuffix(text, response.status)}`,
       response.status,
       text,
     );

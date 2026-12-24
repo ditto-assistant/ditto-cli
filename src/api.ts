@@ -1,5 +1,6 @@
 import os from "node:os";
 import { clientHeaders, packageName, packageVersion, resolveApiKey } from "./config.js";
+import { planLimitSuffix } from "./plan-limit.js";
 
 /** Minimal authenticated REST client for the Ditto management API. */
 
@@ -100,7 +101,7 @@ export async function apiFetch<T>(
           ? " (your account or key is not allowed to perform this action)"
           : "";
     throw new ApiError(
-      `${init.method ?? "GET"} ${path} failed: HTTP ${response.status}${detail ? ` - ${detail.slice(0, 300)}` : ""}${hint}`,
+      `${init.method ?? "GET"} ${path} failed: HTTP ${response.status}${detail ? ` - ${detail.slice(0, 300)}` : ""}${hint}${await planLimitSuffix(text, response.status)}`,
       response.status,
       text,
     );

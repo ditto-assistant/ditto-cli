@@ -48,6 +48,7 @@ import {
 } from "./api.js";
 import { type WithMcp } from "./dittoconfig/commands.js";
 import { resolveAgentReference, resolveSpaceKgId } from "./subnet-discord-commands.js";
+import { planLimitSuffix } from "./plan-limit.js";
 import { terminalSafe, terminalSafeJSON } from "./terminal-text.js";
 import { openInBrowser } from "./browser.js";
 import { endpointURL } from "./config.js";
@@ -897,7 +898,7 @@ export async function cmdEndpointArchive(ref: string, options: { yes?: boolean; 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /** Turns the unarchive route's refusals into the next step the user can take. */
-function unarchiveError(err: unknown, label: string): Error {
+async function unarchiveError(err: unknown, label: string): Promise<Error> {
   if (!(err instanceof ApiError)) return err instanceof Error ? err : new Error(String(err));
   const code = apiErrorCode(err);
   if (err.status === 409 || code === "endpoint_slug_taken") {
@@ -907,7 +908,7 @@ function unarchiveError(err: unknown, label: string): Error {
   }
   if (err.status === 402 || /limit/i.test(code ?? "")) {
     return new Error(
-      `cannot restore ${label}: you have no free endpoint slot. Archive an endpoint you no longer use, or upgrade your plan, then try again.`,
+      `cannot restore ${label}: you have no free endpoint slot. Archive an endpoint you no longer use, or upgrade your plan, then try again.${await planLimitSuffix(err.body, err.status)}`,
     );
   }
   if (err.status === 404) {
@@ -933,7 +934,7 @@ export async function cmdEndpointUnarchive(ref: string, options: { output?: stri
   try {
     restored = await unarchiveEndpoint(id);
   } catch (err) {
-    throw unarchiveError(err, label);
+    throw await unarchiveError(err, label);
   }
   if (isJSON(options)) {
     process.stdout.write(`${JSON.stringify(await endpointJSON(restored), null, 2)}\n`);

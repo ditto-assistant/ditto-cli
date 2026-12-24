@@ -30,6 +30,7 @@ import {
   mcpUnavailableLines,
 } from "./agents/claude-mcp.js";
 import { clientHeaders, packageName, packageVersion, resolveApiKey } from "./config.js";
+import { describePlanLimit } from "./plan-limit.js";
 import { ProfileError, findProfileEndpoint, repoDefaultProfile } from "./dittoconfig/profiles.js";
 import { SESSION_ID_PATTERN, resolveActiveSession } from "./mcp-session.js";
 import { cmdMCPRefresh } from "./mcp-refresh-command.js";
@@ -1747,7 +1748,9 @@ export async function cmdToolsCall(
       );
       if (callResult.isError) {
         const message = formatCallOutput(callResult, "text");
-        throw new Error(message || `tool "${toolName}" returned an error`);
+        // A connected third-party server's own limits are not Ditto's to explain.
+        const limit = resolved.server.name === "ditto" ? await describePlanLimit(message) : undefined;
+        throw new Error(limit ?? (message || `tool "${toolName}" returned an error`));
       }
       if (options.download !== undefined) {
         const rawTarget = extractDownloadTarget(callResult);
