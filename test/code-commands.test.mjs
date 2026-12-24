@@ -162,6 +162,15 @@ test("heyditto code subcommands invoke the matching Ditto Code MCP tools", async
   assert.equal(calls[11].args.refresh, true);
 });
 
+test("code resume refuses --space instead of ignoring it", async () => {
+  const calls = [];
+  const program = makeProgram(calls);
+  const resume = program.commands.find((c) => c.name() === "code").commands.find((c) => c.name() === "resume");
+  resume.exitOverride().configureOutput({ writeErr: () => {} });
+  await assert.rejects(program.parseAsync(["node", "heyditto", "code", "resume", "job-1", "--space", "acme/eng"]), /unknown option '--space'/);
+  assert.deepEqual(calls, []);
+});
+
 test("heyditto code machines, spawn and tasks call the coding task MCP tools", async () => {
   const calls = [];
   const program = makeProgram(calls);

@@ -459,6 +459,16 @@ export function registerCodeCommands(
 
   const addOwn = (c: Command): Command => c.addOption(outputOption()).addOption(jsonAlias());
 
+  // No --space: resume_agent_job finds the job by id alone, and the run stays in that job's space.
+  addOwn(
+    code
+      .command("resume <jobId> [prompt...]")
+      .description("continue a failed or cancelled job from its saved checkpoint, after you approve it in Ditto"),
+  ).action(async (jobId: string, parts: string[] = [], options: CodeOutputOptions) => {
+    const prompt = parts.join(" ").trim();
+    await callRendered<JobProposalOutput>("resume_agent_job", buildResumeArgs(jobId, prompt), resolveOutput(options), printJobProposal);
+  });
+
   addOwn(
     code
       .command("machines")
@@ -525,15 +535,6 @@ export function registerCodeCommands(
     if (options.status) args.status = options.status;
     if (options.space) args.space = options.space;
     await callRendered<{ jobs?: AgentJobSummary[]; total?: number }>("list_agent_jobs", args, resolveOutput(options), printJobList);
-  });
-
-  addCommon(
-    code
-      .command("resume <jobId> [prompt...]")
-      .description("continue a failed or cancelled job from its saved checkpoint, after you approve it in Ditto"),
-  ).action(async (jobId: string, parts: string[] = [], options: CodeOutputOptions) => {
-    const prompt = parts.join(" ").trim();
-    await callRendered<JobProposalOutput>("resume_agent_job", buildResumeArgs(jobId, prompt), resolveOutput(options), printJobProposal);
   });
 
   addCommon(
