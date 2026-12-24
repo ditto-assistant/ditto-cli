@@ -368,6 +368,8 @@ heyditto review local-cancel <run-id> --org acme
 heyditto review repos --org acme
 heyditto review pulls owner/repo --org acme
 heyditto review start owner/repo <pr> --org acme --watch
+heyditto review queue --org acme
+heyditto review queue owner/repo --org acme --output json
 heyditto review runs owner/repo --org acme --output json
 heyditto review status|watch|retry|cancel <run-id> --org acme
 heyditto review set owner/repo --max-minutes 20 --skip-rules-file rules.json --org acme

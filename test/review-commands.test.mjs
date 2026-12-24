@@ -48,6 +48,8 @@ function startStub({ statuses = ["completed"], refusal, detailDelay = 0, skipEch
       res.setHeader("content-type", "application/json");
       const json = (status, payload) => { res.statusCode = status; res.end(JSON.stringify(payload)); };
       if (req.url === "/api/v5/companies") return json(200, { companies: [COMPANY] });
+      if (req.url === `/api/v5/review?company=${COMPANY.id}&queue=true&repository=ditto-assistant%2Fconsole` && req.method === "GET")
+        return json(200, { queue: ["review","security"].map(kind => ({kind, id: RUN.id, status: "queued", fullName: REPO.fullName, prNumber: 88, headSha: RUN.headSha, source: "poll", createdAt: new Date().toISOString()})), truncated: true, automaticIntervalSeconds: 12, securityVisible: true });
       if (req.url === `/api/v5/review?company=${COMPANY.id}` && req.method === "GET") return json(200, { repositories: [REPO], runs: [RUN] });
       if (req.url === `/api/v5/review/repositories?company=${COMPANY.id}` && req.method === "PUT") {
         const saved = { ...REPO, ...JSON.parse(body), revision: 8 };
@@ -635,4 +637,19 @@ test("review gate reports READY/WAITING/BLOCKED with matching exit codes and jso
   } finally {
     stub.close();
   }
+});
+
+test("review queue scopes both lanes, reports truncation", async () => {
+  const stub = await startStub();
+  try {
+    const args = ["review", "queue", REPO.fullName, "--org", COMPANY.slug];
+    const text = await run(stub.base, args);
+    assert.equal(text.status, 0, text.stderr);
+    assert.match(text.stdout, /review  queued.*#88/);
+    assert.match(text.stdout, /security  queued.*#88/);
+    assert.match(text.stdout, /oldest 500/);
+    const out = await run(stub.base, [...args, "--output", "json"]);
+    assert.equal(JSON.parse(out.stdout).queue.length, 2);
+    assert.ok(stub.calls.every(c => c.method === "GET"));
+  } finally { stub.close(); }
 });
