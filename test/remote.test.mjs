@@ -40,7 +40,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 /** A git repo with a Claude command + skill and a Codex prompt fixture set. */
 function makeRepo() {
-  const dir = realpathSync(tmp("heyditto-remote-repo-"));
+  const dir = realpathSync.native(tmp("heyditto-remote-repo-")); // native also expands Windows short names
   spawnSync("git", ["init", "-q", dir]);
   mkdirSync(path.join(dir, ".claude", "commands"), { recursive: true });
   writeFileSync(
@@ -75,8 +75,10 @@ function makeHomes() {
 }
 
 function baseEnv(stub, fakes, homes, extra = {}) {
+  // Windows spells it "Path"; passing both spellings would let the original win.
+  const inherited = Object.fromEntries(Object.entries(process.env).filter(([k]) => k.toUpperCase() !== "PATH"));
   return {
-    ...process.env,
+    ...inherited,
     ...fakes.env(),
     DITTO_API_BASE: stub.base,
     DITTO_API_KEY: "ditto_mcp_test",
@@ -94,7 +96,10 @@ function spawnTui(args, { cwd, env }) {
   const child = nodePty.spawn(process.execPath, [cliPath, ...args], { name: "xterm-256color", cols: 100, rows: 30, cwd, env });
   let output = "";
   child.onData((d) => (output += d));
-  const exit = new Promise((resolve) => child.onExit(({ exitCode }) => resolve(exitCode)));
+  const exit = new Promise((resolve) => child.onExit(({ exitCode }) => {
+    if (exitCode) console.error(`cli exited ${exitCode}: ${JSON.stringify(output)}`);
+    resolve(exitCode);
+  }));
   return { child, exit, output: () => output, write: (s) => child.write(s) };
 }
 
@@ -429,6 +434,7 @@ test("headless: one codex exec per turn, resumed thread, catalog rules, clean Ct
 
     run.child.kill("SIGINT");
     const code = await run.exit;
+    if (process.platform === "win32") return; // kill() terminates there; it cannot deliver Ctrl+C
     assert.equal(code, 0, run.stderr());
     assert.ok(stub.frames.some((f) => f.type === "session.closed" && f.sessionId === announce.sessionId));
     assert.ok(stub.calls.some((c) => c.method === "DELETE" && c.url.includes("/keys/key-2")), "session key revoked on Ctrl+C");
@@ -461,7 +467,8 @@ test("headless: claude turns resume the session id after the first one and -p se
     assert.ok(runs[1].args.includes("stream-json"));
     assert.equal(runs[1].prompt, "next");
     run.child.kill("SIGINT");
-    assert.equal(await run.exit, 0);
+    const code = await run.exit;
+    if (process.platform !== "win32") assert.equal(code, 0); // kill() terminates on Windows
   } finally {
     run.child.kill();
     await Promise.race([run.exit, sleep(5000)]);
