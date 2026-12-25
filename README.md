@@ -158,6 +158,8 @@ heyditto harnesses [--json] [--project <dir>]  # harnesses, sign-ins, inference 
 heyditto host --project <dir> [--project …]    # let HeyDitto start coding sessions here (until Ctrl+C)
 ```
 
+`heyditto codex-app` connects Codex Desktop (ChatGPT.app) to a Router endpoint. It saves a key and loads the full model picker, with no change to the endpoint's settings, so organization members can run it too. Quit Desktop first, then reopen it and pick a model. The picker is a local snapshot: run the command again to refresh it. It shares `~/.codex` with the Codex CLI, so a bare `codex` run uses the same endpoint. `--dry-run` previews the changes and `--unset` restores the previous login and settings.
+
 Cloud agents and workflows can list your machines, see what each can run (`heyditto harnesses --json`), and start a session on one with a chosen harness, model and inference route: HeyDitto Router (credits), a local CLIProxy, or the harness's own sign-in. Run `heyditto host` on a machine to allow that; HeyDitto Desktop does the same with its bundled heyditto when you turn it on. See [docs/remote-session-start.md](docs/remote-session-start.md).
 
 Repositories can commit `.ditto/config.toml`, `.ditto/endpoints/<name>.toml` (schema in `src/dittoconfig/schema.json`) and `.ditto/workflows/<slug>.toml` (see [Workflows](#workflows-workflows-and-dittoworkflows)) to pin default Router endpoints, prompt files, `[review]` defaults, and `claude_hooks`. See [docs/t3-code.md](docs/t3-code.md), [docs/claude-hooks.md](docs/claude-hooks.md), [docs/claude-channel-approval.md](docs/claude-channel-approval.md), and [docs/claude-remote-input.md](docs/claude-remote-input.md).
