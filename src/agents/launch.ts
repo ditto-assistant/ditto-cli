@@ -1362,8 +1362,12 @@ export async function launchHarness(harness: Harness, rawArgs: string[], options
   process.exitCode = exitCode ?? 1;
   // node-pty on Windows leaves a worker thread and an input handle open after
   // the harness exits, which would keep this process alive for good. The key is
-  // revoked and the session is saved by now, so nothing is cut short.
-  if (process.platform === "win32") process.exit();
+  // revoked and the session is saved by now, so nothing else is pending.
+  if (process.platform === "win32") {
+    // Piped output is asynchronous on Windows; let it drain first.
+    await Promise.all([process.stdout, process.stderr].map((stream) => new Promise<void>((resolve) => stream.write("", () => resolve()))));
+    process.exit();
+  }
 }
 
 // ---------------------------------------------------------------------------
