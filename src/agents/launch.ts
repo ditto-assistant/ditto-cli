@@ -47,6 +47,7 @@ import { createCursorChat, planCursor, writeCursorPlugin } from "./cursor.js";
 import { GEMINI_SYSTEM_SETTINGS_ENV, planGemini, removeGeminiSettings, writeGeminiSettings } from "./gemini.js";
 import { findOpencodeSession, planOpencode } from "./opencode.js";
 import { AUTO_MODE_CLASSIFIER_ENV, cliProxyClassifierModel, cliProxyModel, resolveCliProxy } from "./cliproxy.js";
+import { resolveInvocation } from "./executable.js";
 import { readHarnessVersion } from "./harness-headers.js";
 import { ensureGrokHome, planGrok } from "./grok.js";
 import { type SessionRecord, latestSession, readSession, sessionForHarnessId, writeSession } from "./sessions.js";
@@ -1401,9 +1402,11 @@ function hookArgs(harness: Harness, hooks: HookServer): string[] {
 
 /** Plain launch: the harness owns the terminal directly. */
 async function runInTerminal(plan: HarnessPlan, cwd: string): Promise<number | null> {
-  const child = spawn(plan.command, plan.args, {
+  const env = childEnv(plan, process.env);
+  const target = resolveInvocation(plan.command, plan.args, env);
+  const child = spawn(target.command, target.args, {
     stdio: "inherit",
-    env: childEnv(plan, process.env),
+    env,
     cwd,
   });
   const restore = forwardSignals(child);

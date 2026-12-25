@@ -18,6 +18,7 @@ import type { HarnessInventory, HarnessName, HostInventory, InferenceRoute } fro
 import { INVENTORY_HARNESSES, STARTABLE_HARNESSES, supportedRoutes } from "../remote/start.js";
 import { isAntigravityCliProxyModel, resolveCliProxy } from "./cliproxy.js";
 import { offerFleet, type FleetGrant } from "../remote/fleet.js";
+import { resolveInvocation, whichSync } from "./executable.js";
 import { readHarnessVersion } from "./harness-headers.js";
 
 const LABELS: Record<HarnessName, string> = {
@@ -77,26 +78,11 @@ export interface InventoryOptions {
   source?: "cli" | "desktop";
 }
 
-export function whichSync(command: string, env: NodeJS.ProcessEnv = process.env): string | undefined {
-  const dirs = (env.PATH ?? env.Path ?? "").split(path.delimiter).filter(Boolean);
-  const exts = process.platform === "win32" ? (env.PATHEXT ?? ".EXE;.CMD;.BAT").split(";") : [""];
-  for (const dir of dirs) {
-    for (const ext of exts) {
-      const candidate = path.join(dir, command + ext.toLowerCase());
-      try {
-        if (statSync(candidate).isFile()) return candidate;
-      } catch {
-        // not here
-      }
-    }
-  }
-  return undefined;
-}
-
 function claudeAuthStatus(command: string, env: NodeJS.ProcessEnv): Promise<boolean | undefined> {
   return new Promise((resolve) => {
     try {
-      execFile(command, ["auth", "status"], { env, encoding: "utf8", timeout: 5000, windowsHide: true }, (err, stdout) => {
+      const target = resolveInvocation(command, ["auth", "status"], env);
+      execFile(target.command, target.args, { env, encoding: "utf8", timeout: 5000, windowsHide: true }, (err, stdout) => {
         try {
           const parsed = JSON.parse(stdout) as { loggedIn?: unknown };
           return resolve(typeof parsed.loggedIn === "boolean" ? parsed.loggedIn : undefined);

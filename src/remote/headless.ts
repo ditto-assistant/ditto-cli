@@ -1,6 +1,7 @@
 import { type ChildProcess, spawn } from "node:child_process";
 import { planClaude } from "../agents/claude.js";
 import { planCodex } from "../agents/codex.js";
+import { resolveInvocation } from "../agents/executable.js";
 import { planGemini } from "../agents/gemini.js";
 import { planGrok } from "../agents/grok.js";
 import { type Harness, type PlanInput, childEnv } from "../agents/types.js";
@@ -141,9 +142,11 @@ export function startHeadlessTurn(input: HeadlessTurnInput): HeadlessTurn {
     : input.harness === "gemini" ? planGemini(planInput, input.geminiSettingsPath)
     : planCodex(planInput);
   const args = withHookArgs(input.harness, plan.args, input.extraArgs ?? []);
-  const child = spawn(plan.command, args, {
+  const env = childEnv(plan, input.base.env);
+  const target = resolveInvocation(plan.command, args, env);
+  const child = spawn(target.command, target.args, {
     cwd: input.cwd,
-    env: childEnv(plan, input.base.env),
+    env,
     stdio: ["ignore", "pipe", "pipe"],
   });
   // Only final assistant output belongs on the receipt. Never forward progress,
