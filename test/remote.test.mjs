@@ -10,6 +10,7 @@ import { fileURLToPath } from "node:url";
 
 import { discoverCommands, commandInvocation, parseFrontmatter } from "../dist/remote/catalog.js";
 import { buildPrompt, safeAttachmentName } from "../dist/remote/attachments.js";
+import { moveJsonPaths } from "../dist/remote/fork.js";
 import { withHookArgs } from "../dist/remote/hooks.js";
 import { createFakeHarnesses } from "./helpers/fake-harness.mjs";
 import { startHostStub } from "./helpers/host-stub.mjs";
@@ -40,7 +41,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 /** A git repo with a Claude command + skill and a Codex prompt fixture set. */
 function makeRepo() {
-  const dir = realpathSync(tmp("heyditto-remote-repo-"));
+  const dir = realpathSync.native(tmp("heyditto-remote-repo-")); // native also expands Windows short names
   spawnSync("git", ["init", "-q", dir]);
   mkdirSync(path.join(dir, ".claude", "commands"), { recursive: true });
   writeFileSync(
@@ -75,8 +76,10 @@ function makeHomes() {
 }
 
 function baseEnv(stub, fakes, homes, extra = {}) {
+  // Windows spells it "Path"; passing both spellings would let the original win.
+  const inherited = Object.fromEntries(Object.entries(process.env).filter(([k]) => k.toUpperCase() !== "PATH"));
   return {
-    ...process.env,
+    ...inherited,
     ...fakes.env(),
     DITTO_API_BASE: stub.base,
     DITTO_API_KEY: "ditto_mcp_test",
@@ -94,7 +97,10 @@ function spawnTui(args, { cwd, env }) {
   const child = nodePty.spawn(process.execPath, [cliPath, ...args], { name: "xterm-256color", cols: 100, rows: 30, cwd, env });
   let output = "";
   child.onData((d) => (output += d));
-  const exit = new Promise((resolve) => child.onExit(({ exitCode }) => resolve(exitCode)));
+  const exit = new Promise((resolve) => child.onExit(({ exitCode }) => {
+    if (exitCode) console.error(`cli exited ${exitCode}: ${JSON.stringify(output)}`);
+    resolve(exitCode);
+  }));
   return { child, exit, output: () => output, write: (s) => child.write(s) };
 }
 
@@ -429,6 +435,7 @@ test("headless: one codex exec per turn, resumed thread, catalog rules, clean Ct
 
     run.child.kill("SIGINT");
     const code = await run.exit;
+    if (process.platform === "win32") return; // kill() terminates there; it cannot deliver Ctrl+C
     assert.equal(code, 0, run.stderr());
     assert.ok(stub.frames.some((f) => f.type === "session.closed" && f.sessionId === announce.sessionId));
     assert.ok(stub.calls.some((c) => c.method === "DELETE" && c.url.includes("/keys/key-2")), "session key revoked on Ctrl+C");
@@ -461,7 +468,8 @@ test("headless: claude turns resume the session id after the first one and -p se
     assert.ok(runs[1].args.includes("stream-json"));
     assert.equal(runs[1].prompt, "next");
     run.child.kill("SIGINT");
-    assert.equal(await run.exit, 0);
+    const code = await run.exit;
+    if (process.platform !== "win32") assert.equal(code, 0); // kill() terminates on Windows
   } finally {
     run.child.kill();
     await Promise.race([run.exit, sleep(5000)]);
@@ -477,7 +485,7 @@ test("fork: copies a Claude transcript under a new session id and records the ne
   const homes = makeHomes();
   const cfg = tmp("heyditto-fork-cfg-");
   const repo = makeRepo();
-  const canonical = spawnSync("realpath", [repo], { encoding: "utf8" }).stdout.trim() || repo;
+  const canonical = realpathSync.native(repo);
   const slug = Array.from(canonical, (ch) => (/[A-Za-z0-9]/.test(ch) ? ch : "-")).join("");
   const oldId = "11111111-2222-4333-8444-555555555555";
   const projectDir = path.join(homes.claudeHome, "projects", slug);
@@ -517,6 +525,17 @@ test("fork: copies a Claude transcript under a new session id and records the ne
   assert.match(missing.stderr, /no local session/);
 });
 
+test("fork: transcript paths move once, in canonical, symlinked and Windows spellings", () => {
+  const move = (cwd, moves) => JSON.parse(moveJsonPaths(JSON.stringify({ cwd }), moves)).cwd;
+  const same = [["/r", "/r/.worktrees/b"], ["/r", "/r/.worktrees/b"]];
+  assert.equal(move("/r/src", same), "/r/.worktrees/b/src");
+  const linked = [["/private/tmp/r", "/private/tmp/r/.worktrees/b"], ["/tmp/r", "/tmp/r/.worktrees/b"]];
+  assert.equal(move("/private/tmp/r", linked), "/private/tmp/r/.worktrees/b");
+  assert.equal(move("/tmp/r", linked), "/tmp/r/.worktrees/b");
+  const win = [["C:\\Users\\me\\r", "C:\\Users\\me\\r\\.worktrees\\b"]];
+  assert.equal(move("C:\\Users\\me\\r", win), "C:\\Users\\me\\r\\.worktrees\\b");
+});
+
 test("fork: --worktree puts the copy on a fresh branch and moves the transcript to the worktree's project", async () => {
   const homes = makeHomes();
   const cfg = tmp("heyditto-fork-cfg-");
@@ -524,7 +543,7 @@ test("fork: --worktree puts the copy on a fresh branch and moves the transcript 
   writeFileSync(path.join(repo, "README.md"), "hi\n");
   spawnSync("git", ["-C", repo, "add", "."]);
   spawnSync("git", ["-C", repo, "-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-qm", "init"]);
-  const canonical = spawnSync("realpath", [repo], { encoding: "utf8" }).stdout.trim() || repo;
+  const canonical = realpathSync.native(repo);
   const slug = Array.from(canonical, (ch) => (/[A-Za-z0-9]/.test(ch) ? ch : "-")).join("");
   const oldId = "aaaaaaaa-2222-4333-8444-555555555555";
   const projectDir = path.join(homes.claudeHome, "projects", slug);
@@ -543,9 +562,9 @@ test("fork: --worktree puts the copy on a fresh branch and moves the transcript 
   assert.equal(out.session.cwd, repo);
   const branches = spawnSync("git", ["-C", repo, "branch", "--list", "try-b"], { encoding: "utf8" }).stdout;
   assert.match(branches, /try-b/);
-  const wtCanonical = spawnSync("realpath", [out.session.worktree], { encoding: "utf8" }).stdout.trim();
+  const wtCanonical = realpathSync.native(out.session.worktree);
   assert.ok(out.transcript.includes(Array.from(wtCanonical, (ch) => (/[A-Za-z0-9]/.test(ch) ? ch : "-")).join("")), "transcript lives under the worktree's project slug");
-  assert.ok(readFileSync(out.transcript, "utf8").includes(wtCanonical), "cwd fields point at the worktree");
+  assert.equal(JSON.parse(readFileSync(out.transcript, "utf8").split("\n")[0]).cwd, wtCanonical, "cwd fields point at the worktree");
 });
 
 test("tui: status notes never reach the harness's screen; they go to the notes log (DITTO-249)", { skip: ptySkip }, async () => {

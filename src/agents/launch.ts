@@ -47,6 +47,7 @@ import { createCursorChat, planCursor, writeCursorPlugin } from "./cursor.js";
 import { GEMINI_SYSTEM_SETTINGS_ENV, planGemini, removeGeminiSettings, writeGeminiSettings } from "./gemini.js";
 import { findOpencodeSession, planOpencode } from "./opencode.js";
 import { AUTO_MODE_CLASSIFIER_ENV, cliProxyClassifierModel, cliProxyModel, resolveCliProxy } from "./cliproxy.js";
+import { resolveInvocation } from "./executable.js";
 import { readHarnessVersion } from "./harness-headers.js";
 import { ensureGrokHome, planGrok } from "./grok.js";
 import { type SessionRecord, latestSession, readSession, sessionForHarnessId, writeSession } from "./sessions.js";
@@ -1359,6 +1360,14 @@ export async function launchHarness(harness: Harness, rawArgs: string[], options
     await writeSession({ ...nextRecord, endedAt: new Date().toISOString(), exitCode });
   }
   process.exitCode = exitCode ?? 1;
+  // node-pty on Windows leaves a worker thread and an input handle open after
+  // the harness exits, which would keep this process alive for good. The key is
+  // revoked and the session is saved by now, so nothing else is pending.
+  if (process.platform === "win32") {
+    // Piped output is asynchronous on Windows; let it drain first.
+    await Promise.all([process.stdout, process.stderr].map((stream) => new Promise<void>((resolve) => stream.write("", () => resolve()))));
+    process.exit();
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1401,9 +1410,11 @@ function hookArgs(harness: Harness, hooks: HookServer): string[] {
 
 /** Plain launch: the harness owns the terminal directly. */
 async function runInTerminal(plan: HarnessPlan, cwd: string): Promise<number | null> {
-  const child = spawn(plan.command, plan.args, {
+  const env = childEnv(plan, process.env);
+  const target = resolveInvocation(plan.command, plan.args, env);
+  const child = spawn(target.command, target.args, {
     stdio: "inherit",
-    env: childEnv(plan, process.env),
+    env,
     cwd,
   });
   const restore = forwardSignals(child);

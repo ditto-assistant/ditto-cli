@@ -1,6 +1,7 @@
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 
 /**
  * Fake `claude` and `codex` binaries for Remote Control tests. They behave
@@ -43,7 +44,7 @@ function claudeHooks() {
     const settings = JSON.parse(args[i + 1]);
     const out = {};
     for (const [event, groups] of Object.entries(settings.hooks ?? {})) {
-      out[event] = groups.flatMap((g) => g.hooks.map((h) => h.command));
+      out[event] = groups.flatMap((g) => g.hooks);
     }
     return out;
   } catch {
@@ -67,9 +68,11 @@ function codexNotify() {
 function runClaudeHook(hooks, event, payload) {
   return Promise.all(
     (hooks[event] ?? []).map(
-      (command) =>
+      (hook) =>
         new Promise((resolve) => {
-          const child = spawn("sh", ["-c", command], { stdio: ["pipe", "ignore", "ignore"] });
+          // Like Claude Code: with args the command is started directly, without a shell.
+          const [file, argv] = hook.args ? [hook.command, hook.args] : ["sh", ["-c", hook.command]];
+          const child = spawn(file, argv, { stdio: ["pipe", "ignore", "ignore"] });
           child.on("exit", resolve);
           child.on("error", resolve);
           child.stdin.end(JSON.stringify({ hook_event_name: event, session_id: "11111111-1111-4111-8111-111111111111", ...payload }));
@@ -231,6 +234,12 @@ export function createFakeHarnesses() {
   const impl = path.join(dir, "fake-harness.mjs");
   writeFileSync(impl, FAKE);
   for (const name of ["claude", "codex"]) {
+    if (process.platform === "win32") {
+      // The shim npm writes for a global install.
+      writeFileSync(path.join(bin, `${name}.mjs`), `process.argv.splice(1, 1, ${JSON.stringify(impl)}, ${JSON.stringify(name)});\nawait import(${JSON.stringify(pathToFileURL(impl).href)});\n`);
+      writeFileSync(path.join(bin, `${name}.cmd`), `@ECHO off\r\nSETLOCAL\r\nSET dp0=%~dp0\r\n"${process.execPath}"  "%dp0%\\${name}.mjs" %*\r\n`);
+      continue;
+    }
     const file = path.join(bin, name);
     writeFileSync(file, `#!/bin/sh\nexec "${process.execPath}" "${impl}" "${name}" "$@"\n`);
     chmodSync(file, 0o755);

@@ -12,9 +12,9 @@ import type { Harness } from "../agents/types.js";
  * Turn boundaries come from the harnesses themselves, not from parsing their
  * screens: Claude Code runs its `UserPromptSubmit` and `Stop` hooks, Codex runs
  * its `notify` command when a turn ends. Both are pointed at a tiny script
- * (dist/remote/hook.js) that writes one JSON line to a Unix socket this
- * process listens on. Nothing in the hook can stall the harness: the script
- * exits 0 whatever happens.
+ * (dist/remote/hook.js) that writes one JSON line to a local socket this
+ * process listens on (a Unix socket, or a named pipe on Windows). Nothing in
+ * the hook can stall the harness: the script exits 0 whatever happens.
  */
 
 export interface HookEvent {
@@ -35,8 +35,14 @@ export function hookScriptPath(): string {
   return fileURLToPath(new URL("./hook.js", import.meta.url));
 }
 
+/** Where the hook server listens. Windows refuses a socket on a file path (EACCES) and needs a named pipe. */
+export function hookSocketPath(platform: NodeJS.Platform = process.platform): string {
+  const name = `heyditto-hook-${process.pid}-${randomBytes(4).toString("hex")}`;
+  return platform === "win32" ? `\\\\.\\pipe\\${name}` : path.join(os.tmpdir(), `${name}.sock`);
+}
+
 export async function startHookServer(): Promise<HookServer> {
-  const socketPath = path.join(os.tmpdir(), `heyditto-hook-${process.pid}-${randomBytes(4).toString("hex")}.sock`);
+  const socketPath = hookSocketPath();
   const events = new EventEmitter();
   const server = net.createServer((conn) => {
     let buf = "";
@@ -68,7 +74,8 @@ export async function startHookServer(): Promise<HookServer> {
     events,
     close: async () => {
       await new Promise<void>((resolve) => server.close(() => resolve()));
-      await rm(socketPath, { force: true }).catch(() => undefined);
+      // A named pipe disappears with its server; only a Unix socket leaves a file.
+      if (process.platform !== "win32") await rm(socketPath, { force: true }).catch(() => undefined);
     },
   };
 }
@@ -87,20 +94,25 @@ function shellQuote(s: string): string {
 }
 
 /** The `--settings <json>` value that makes Claude Code report turn boundaries to `socketPath`. */
-export function claudeHookSettings(socketPath: string, script = hookScriptPath(), node = process.execPath): string {
-  const command = (event: string) => `${shellQuote(node)} ${shellQuote(script)} ${shellQuote(socketPath)} claude ${event}`;
+export function claudeHookSettings(socketPath: string, script = hookScriptPath(), node = process.execPath, platform: NodeJS.Platform = process.platform): string {
+  // Windows runs a command string in Git Bash or, without it, in PowerShell,
+  // which prints a quoted program path instead of running it. `args` makes
+  // Claude Code start node directly, with no shell to agree with.
+  const hook = (event: string) => platform === "win32"
+    ? { type: "command", command: node, args: [script, socketPath, "claude", event], timeout: 5 }
+    : { type: "command", command: `${shellQuote(node)} ${shellQuote(script)} ${shellQuote(socketPath)} claude ${event}`, timeout: 5 };
   const settings = {
     hooks: {
-      UserPromptSubmit: [{ hooks: [{ type: "command", command: command("UserPromptSubmit"), timeout: 5 }] }],
-      Stop: [{ hooks: [{ type: "command", command: command("Stop"), timeout: 5 }] }],
+      UserPromptSubmit: [{ hooks: [hook("UserPromptSubmit")] }],
+      Stop: [{ hooks: [hook("Stop")] }],
       // Permission dialogs arrive as notification_type "permission_prompt".
-      Notification: [{ hooks: [{ type: "command", command: command("Notification"), timeout: 5 }] }],
+      Notification: [{ hooks: [hook("Notification")] }],
       // Exact tool IDs fence terminal answers from stale predecessor events.
-      PreToolUse: [{ hooks: [{ type: "command", command: command("PreToolUse"), timeout: 5 }] }],
-      PermissionRequest: [{ hooks: [{ type: "command", command: command("PermissionRequest"), timeout: 5 }] }],
-      PostToolUse: [{ hooks: [{ type: "command", command: command("PostToolUse"), timeout: 5 }] }],
-      PostToolUseFailure: [{ hooks: [{ type: "command", command: command("PostToolUseFailure"), timeout: 5 }] }],
-      PermissionDenied: [{ hooks: [{ type: "command", command: command("PermissionDenied"), timeout: 5 }] }],
+      PreToolUse: [{ hooks: [hook("PreToolUse")] }],
+      PermissionRequest: [{ hooks: [hook("PermissionRequest")] }],
+      PostToolUse: [{ hooks: [hook("PostToolUse")] }],
+      PostToolUseFailure: [{ hooks: [hook("PostToolUseFailure")] }],
+      PermissionDenied: [{ hooks: [hook("PermissionDenied")] }],
     },
   };
   return JSON.stringify(settings);
