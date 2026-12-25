@@ -10,6 +10,7 @@ import { fileURLToPath } from "node:url";
 
 import { discoverCommands, commandInvocation, parseFrontmatter } from "../dist/remote/catalog.js";
 import { buildPrompt, safeAttachmentName } from "../dist/remote/attachments.js";
+import { moveJsonPaths } from "../dist/remote/fork.js";
 import { withHookArgs } from "../dist/remote/hooks.js";
 import { createFakeHarnesses } from "./helpers/fake-harness.mjs";
 import { startHostStub } from "./helpers/host-stub.mjs";
@@ -484,7 +485,7 @@ test("fork: copies a Claude transcript under a new session id and records the ne
   const homes = makeHomes();
   const cfg = tmp("heyditto-fork-cfg-");
   const repo = makeRepo();
-  const canonical = spawnSync("realpath", [repo], { encoding: "utf8" }).stdout.trim() || repo;
+  const canonical = realpathSync.native(repo);
   const slug = Array.from(canonical, (ch) => (/[A-Za-z0-9]/.test(ch) ? ch : "-")).join("");
   const oldId = "11111111-2222-4333-8444-555555555555";
   const projectDir = path.join(homes.claudeHome, "projects", slug);
@@ -524,6 +525,17 @@ test("fork: copies a Claude transcript under a new session id and records the ne
   assert.match(missing.stderr, /no local session/);
 });
 
+test("fork: transcript paths move once, in canonical, symlinked and Windows spellings", () => {
+  const move = (cwd, moves) => JSON.parse(moveJsonPaths(JSON.stringify({ cwd }), moves)).cwd;
+  const same = [["/r", "/r/.worktrees/b"], ["/r", "/r/.worktrees/b"]];
+  assert.equal(move("/r/src", same), "/r/.worktrees/b/src");
+  const linked = [["/private/tmp/r", "/private/tmp/r/.worktrees/b"], ["/tmp/r", "/tmp/r/.worktrees/b"]];
+  assert.equal(move("/private/tmp/r", linked), "/private/tmp/r/.worktrees/b");
+  assert.equal(move("/tmp/r", linked), "/tmp/r/.worktrees/b");
+  const win = [["C:\\Users\\me\\r", "C:\\Users\\me\\r\\.worktrees\\b"]];
+  assert.equal(move("C:\\Users\\me\\r", win), "C:\\Users\\me\\r\\.worktrees\\b");
+});
+
 test("fork: --worktree puts the copy on a fresh branch and moves the transcript to the worktree's project", async () => {
   const homes = makeHomes();
   const cfg = tmp("heyditto-fork-cfg-");
@@ -531,7 +543,7 @@ test("fork: --worktree puts the copy on a fresh branch and moves the transcript 
   writeFileSync(path.join(repo, "README.md"), "hi\n");
   spawnSync("git", ["-C", repo, "add", "."]);
   spawnSync("git", ["-C", repo, "-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-qm", "init"]);
-  const canonical = spawnSync("realpath", [repo], { encoding: "utf8" }).stdout.trim() || repo;
+  const canonical = realpathSync.native(repo);
   const slug = Array.from(canonical, (ch) => (/[A-Za-z0-9]/.test(ch) ? ch : "-")).join("");
   const oldId = "aaaaaaaa-2222-4333-8444-555555555555";
   const projectDir = path.join(homes.claudeHome, "projects", slug);
@@ -550,9 +562,9 @@ test("fork: --worktree puts the copy on a fresh branch and moves the transcript 
   assert.equal(out.session.cwd, repo);
   const branches = spawnSync("git", ["-C", repo, "branch", "--list", "try-b"], { encoding: "utf8" }).stdout;
   assert.match(branches, /try-b/);
-  const wtCanonical = spawnSync("realpath", [out.session.worktree], { encoding: "utf8" }).stdout.trim();
+  const wtCanonical = realpathSync.native(out.session.worktree);
   assert.ok(out.transcript.includes(Array.from(wtCanonical, (ch) => (/[A-Za-z0-9]/.test(ch) ? ch : "-")).join("")), "transcript lives under the worktree's project slug");
-  assert.ok(readFileSync(out.transcript, "utf8").includes(wtCanonical), "cwd fields point at the worktree");
+  assert.equal(JSON.parse(readFileSync(out.transcript, "utf8").split("\n")[0]).cwd, wtCanonical, "cwd fields point at the worktree");
 });
 
 test("tui: status notes never reach the harness's screen; they go to the notes log (DITTO-249)", { skip: ptySkip }, async () => {
