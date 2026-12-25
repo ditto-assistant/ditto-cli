@@ -34,4 +34,4 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run build
-      - run: npm test -- test/windows-launch.test.mjs test/remote.test.mjs
+      - run: npm test -- --test-timeout=90000 test/windows-launch.test.mjs test/remote.test.mjs

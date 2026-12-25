@@ -1360,6 +1360,10 @@ export async function launchHarness(harness: Harness, rawArgs: string[], options
     await writeSession({ ...nextRecord, endedAt: new Date().toISOString(), exitCode });
   }
   process.exitCode = exitCode ?? 1;
+  // node-pty on Windows leaves a worker thread and an input handle open after
+  // the harness exits, which would keep this process alive for good. The key is
+  // revoked and the session is saved by now, so nothing is cut short.
+  if (process.platform === "win32") process.exit();
 }
 
 // ---------------------------------------------------------------------------
