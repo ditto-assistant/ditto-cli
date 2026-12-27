@@ -1845,7 +1845,7 @@ export interface AgentMessageResult {
 /** Prints the answer, or how to collect it. Returns the exit code. */
 export function printAgentMessage(out: AgentMessageResult): number {
   if (out.status === "completed" && out.structured) {
-    process.stdout.write(`${JSON.stringify(out.structured, null, 2)}\n`);
+    process.stdout.write(`${terminalSafeJSON(out.structured)}\n`);
     return 0;
   }
   // The words go to stderr: a script reading stdout as JSON must get none.

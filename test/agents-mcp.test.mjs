@@ -38,7 +38,7 @@ const replies = {
     : args.output_schema && args.message === "prose"
       ? { message_id: "m-3", status: "completed", answer: "I could not check.", structured_error: "the answer holds no JSON object" }
     : args.output_schema
-      ? { message_id: "m-4", status: "completed", answer: "```json\n{\"n\":1}\n```", structured: { n: 1 } }
+      ? { message_id: "m-4", status: "completed", answer: "```json\n{\"n\":1}\n```", structured: { n: 1, note: "a\u009b2J\u202eb" } }
     : args.wait_seconds === 0
       ? { message_id: "m-1", status: "pending", url: "https://app.heyditto.ai/chat/agent-triage" }
       : { message_id: "m-1", status: "completed", answer: "ditto-app#2137 has the most reporters." },
@@ -125,7 +125,8 @@ test("agents commands call the MCP agent-chat tools", async () => {
       r = await run(["agents", "send", "--output-schema", value, "count"], base, dir);
       assert.equal(r.code, 0, r.stderr);
       assert.deepEqual(last().arguments, { message: "count", output_schema: schema });
-      assert.deepEqual(JSON.parse(r.stdout), { n: 1 });
+      assert.deepEqual(JSON.parse(r.stdout), { n: 1, note: "a\u009b2J\u202eb" });
+      assert.doesNotMatch(r.stdout, /[\u0080-\u009f\u202a-\u202e]/, "control characters are escaped for the terminal");
     }
     r = await run(["agents", "send", "--output-schema", schemaFile, "prose"], base, dir);
     assert.equal(r.code, 1);
