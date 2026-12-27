@@ -693,3 +693,37 @@ test("attachToken: HostClient sends startRequestId and attachToken in hello when
   plain.close();
   await plain.waitForPendingWrites();
 });
+
+test("a credential file left empty by signing out does not count as signed in", async (t) => {
+  const { root, app } = tempProjects(t);
+  const home = path.join(root, "home");
+  mkdirSync(path.join(home, ".grok"), { recursive: true });
+  mkdirSync(path.join(home, ".codex"), { recursive: true });
+  const grokAuth = path.join(home, ".grok", "auth.json");
+  const read = async (env) => {
+    const inv = await collectInventory({ projects: [app] }, fakeDeps({ home, ...(env ? { env } : {}) }));
+    return { inv, ...Object.fromEntries(inv.harnesses.map((h) => [h.id, h])) };
+  };
+
+  // What `grok logout` (or an expired sign-in) leaves behind.
+  for (const signedOut of ["{}", "", '{"session":{"token":null}}']) {
+    writeFileSync(grokAuth, signedOut);
+    const { inv, grok } = await read();
+    assert.equal(grok.signedIn, false, JSON.stringify(signedOut));
+    assert.deepEqual(grok.inference, ["router"]);
+    assert.throws(
+      () => planSessionStart(frame({ harness: "grok", inference: "native" }), inv, SESSION),
+      (err) => err.code === "not_signed_in",
+    );
+  }
+
+  writeFileSync(path.join(home, ".codex", "auth.json"), '{"OPENAI_API_KEY":null,"tokens":null}');
+  assert.equal((await read()).codex.signedIn, false);
+
+  writeFileSync(grokAuth, '{"session":{"token":"present"}}');
+  assert.equal((await read()).grok.signedIn, true);
+  writeFileSync(grokAuth, "{not json");
+  assert.equal((await read()).grok.signedIn, null, "an unreadable file is unknown, not signed out");
+  writeFileSync(grokAuth, "{}");
+  assert.equal((await read({ PATH: "/fake/bin", XAI_API_KEY: "present" })).grok.signedIn, true);
+});

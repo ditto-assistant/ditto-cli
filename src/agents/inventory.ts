@@ -9,7 +9,7 @@
  */
 
 import { execFile } from "node:child_process";
-import { existsSync, realpathSync, statSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { packageVersion, resolveApiKey } from "../config.js";
@@ -96,9 +96,31 @@ function claudeAuthStatus(command: string, env: NodeJS.ProcessEnv): Promise<bool
   });
 }
 
+/** Whether a parsed credential value holds anything: null, "", {} and [] do not. */
+function holdsValue(value: unknown): boolean {
+  if (value === null || value === undefined || value === "") return false;
+  if (typeof value === "object") return Object.values(value).some(holdsValue);
+  return true;
+}
+
+/**
+ * Sign-in state of one credential file. Signing out can leave the file behind
+ * with nothing in it (Grok writes `{}`), so existing is not enough. Only
+ * whether it holds a value is read; null when it cannot be read or parsed.
+ */
+function credentialFileSignIn(file: string): boolean | null {
+  try {
+    const raw = readFileSync(file, "utf8").trim();
+    return raw ? holdsValue(JSON.parse(raw)) : false;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "ENOENT" ? false : null;
+  }
+}
+
 /** Sign-in state from the files each CLI keeps (or non-secret env presence); null when it cannot tell. */
 function fileSignIn(id: HarnessName, env: NodeJS.ProcessEnv, home: string): boolean | null {
   if (id === "gemini" && Boolean(env.GEMINI_API_KEY?.trim())) return true;
+  if (id === "grok" && Boolean(env.XAI_API_KEY?.trim())) return true;
   const xdgData = env.XDG_DATA_HOME || path.join(home, ".local", "share");
   const files: Partial<Record<HarnessName, string[]>> = {
     codex: [path.join(env.CODEX_HOME || path.join(home, ".codex"), "auth.json")],
@@ -109,7 +131,8 @@ function fileSignIn(id: HarnessName, env: NodeJS.ProcessEnv, home: string): bool
   };
   const candidates = files[id];
   if (!candidates) return null;
-  return candidates.some((file) => existsSync(file)) ? true : false;
+  const states = candidates.map(credentialFileSignIn);
+  return states.includes(true) ? true : states.includes(null) ? null : false;
 }
 
 function project(dir: string): HostInventory["projects"][number] | undefined {
