@@ -118,12 +118,19 @@ export function registerWorkflowControls(
     .action((parts: string[], o) => {
       const request = parts.join(" ").trim();
       const buildId = typeof o.buildId === "string" ? o.buildId.trim() : "";
+      if (o.buildId !== undefined && !buildId) {
+        throw new Error("workflows create: --build-id must not be empty");
+      }
       if (!request && !buildId) {
         throw new Error("workflows create: provide a plain-language request or --build-id");
       }
       const args: Args = {};
       if (request) args.request = request;
-      if (o.model) args.model = o.model;
+      if (o.model !== undefined) {
+        const model = String(o.model).trim();
+        if (!model) throw new Error("workflows create: --model must not be empty");
+        args.model = model;
+      }
       const schedule = object(o.scheduleJson);
       if (schedule) args.schedule = schedule;
       const defaultInputs = object(o.defaultInputsJson);
@@ -149,9 +156,24 @@ export function registerWorkflowControls(
     .action((id: string, o) => {
       const args: Args = { ...ref(id) };
       let changed = false;
-      if (o.change !== undefined) { args.change = o.change; changed = true; }
-      if (o.newName !== undefined) { args.new_name = o.newName; changed = true; }
-      if (o.model !== undefined) { args.model = o.model; changed = true; }
+      if (o.change !== undefined) {
+        const change = String(o.change).trim();
+        if (!change) throw new Error("workflows update: --change must not be empty");
+        args.change = change;
+        changed = true;
+      }
+      if (o.newName !== undefined) {
+        const newName = String(o.newName).trim();
+        if (!newName) throw new Error("workflows update: --new-name must not be empty");
+        args.new_name = newName;
+        changed = true;
+      }
+      if (o.model !== undefined) {
+        const model = String(o.model).trim();
+        if (!model) throw new Error("workflows update: --model must not be empty");
+        args.model = model;
+        changed = true;
+      }
       const schedule = object(o.scheduleJson);
       if (schedule) { args.schedule = schedule; changed = true; }
       const defaultInputs = object(o.defaultInputsJson);
@@ -160,7 +182,12 @@ export function registerWorkflowControls(
       if (stepAgents) { args.step_agents = stepAgents; changed = true; }
       const unattended = csvList(o.allowUnattended, "--allow-unattended");
       if (unattended) { args.allow_unattended_tools = unattended; changed = true; }
-      if (o.buildId !== undefined) { args.build_id = o.buildId; changed = true; }
+      if (o.buildId !== undefined) {
+        const buildId = String(o.buildId).trim();
+        if (!buildId) throw new Error("workflows update: --build-id must not be empty");
+        args.build_id = buildId;
+        changed = true;
+      }
       if (!changed) {
         throw new Error(
           "workflows update: provide at least one of --change, --new-name, --model, --schedule-json, --default-inputs-json, --step-agents-json, --allow-unattended, or --build-id",

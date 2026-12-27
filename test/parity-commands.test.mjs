@@ -540,7 +540,12 @@ test("workflow lifecycle, authoring, model catalog, and code quota commands call
     const invalidCases = [
       [["workflows", "delete", wfId], /required option '--confirm'/],
       [["workflows", "create"], /provide a plain-language request or --build-id/],
+      [["workflows", "create", "--build-id", "   "], /--build-id must not be empty/],
       [["workflows", "update", wfId], /provide at least one/],
+      [["workflows", "update", wfId, "--build-id", ""], /--build-id must not be empty/],
+      [["workflows", "update", wfId, "--build-id", "   "], /--build-id must not be empty/],
+      [["workflows", "update", wfId, "--new-name", "   "], /--new-name must not be empty/],
+      [["workflows", "update", wfId, "--change", "   "], /--change must not be empty/],
       [["workflows", "models", "--limit", "99"], /between 1 and 50/],
     ];
     for (const [args, pattern] of invalidCases) {
