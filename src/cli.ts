@@ -515,6 +515,20 @@ interface AgentChatOptions extends CommonOptions {
   thread?: string;
   wait?: string;
   clientMessageId?: string;
+  outputSchema?: string;
+}
+
+/** --output-schema: a JSON Schema object written inline, or a file holding one. */
+async function readOutputSchema(value: string): Promise<Record<string, unknown>> {
+  const text = value.trimStart().startsWith("{") ? value : await readFile(value, "utf8");
+  let schema: unknown;
+  try {
+    schema = JSON.parse(text);
+  } catch {
+    throw new Error("--output-schema is not valid JSON");
+  }
+  if (typeof schema !== "object" || schema === null || Array.isArray(schema)) throw new Error("--output-schema must be a JSON Schema object");
+  return schema as Record<string, unknown>;
 }
 
 /** --wait for the agent tools: whole seconds, 0 (return at once) to 300. */
@@ -1959,14 +1973,17 @@ your own space or an app space.`,
       .addOption(spaceOption())
       .option("--wait <seconds>", "how long to wait for the answer (default 45, max 300; 0 returns at once)")
       .option("--client-message-id <id>", "idempotency key: re-sending the same id does not queue a second message")
+      .option("--output-schema <json|file>", "ask for the answer as JSON matching this JSON Schema object, and print that JSON")
       .addOption(outputOption())
       .action(async (parts: string[], options: AgentChatOptions) => {
         const args = { ...agentChatArgs(options), message: parts.join(" ") };
+        if (options.outputSchema !== undefined) Object.assign(args, { output_schema: await readOutputSchema(options.outputSchema) });
         if (options.clientMessageId) Object.assign(args, { client_message_id: options.clientMessageId });
         await callToolRendered<AgentMessageResult>("send_message_to_agent", args, parseOutputFormat(options.output), printAgentMessage);
       }),
     `  heyditto agents send "what should I work on today?"
-  heyditto agents send --space acme/research --wait 300 "what changed this week?"`,
+  heyditto agents send --space acme/research --wait 300 "what changed this week?"
+  heyditto agents send --agent agent-seo --output-schema seo.schema.json "keywords for our launch post?"`,
   );
   addExamples(
     agents
