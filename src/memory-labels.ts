@@ -18,10 +18,10 @@ function parseImportance(value: string, name: string, min: number): number {
   return n;
 }
 
-function parseKind(value: string): string {
+function parseKind(value: string, name = "--kind"): string {
   const kind = value.trim().toLowerCase().replaceAll("-", "_");
   if (!(MEMORY_KINDS as readonly string[]).includes(kind)) {
-    throw new Error(`--kind must be one of ${MEMORY_KINDS.join(", ")}`);
+    throw new Error(`${name} must be one of ${MEMORY_KINDS.join(", ")}`);
   }
   return kind;
 }
@@ -40,6 +40,37 @@ export function memoryLabelArgs(options: {
   if (options.clearRepos) args.repos = [];
   else if (options.repo?.length) args.repos = options.repo;
   return args;
+}
+
+/**
+ * Labels a repository hook returned, checked like the flags so a mistake names
+ * the hook. A label the hook left out is not returned.
+ */
+export function checkHookLabels(
+  hook: string,
+  patch: { importance?: unknown; kind?: unknown; repos?: unknown; authorAgent?: unknown },
+): MemoryLabels & { authorAgent?: string } {
+  const out: MemoryLabels & { authorAgent?: string } = {};
+  if (patch.importance !== undefined) {
+    if (typeof patch.importance !== "number") throw new Error(`${hook} hook: importance must be a number`);
+    out.importance = parseImportance(String(patch.importance), `${hook} hook: importance`, 0);
+  }
+  if (patch.kind !== undefined) {
+    if (typeof patch.kind !== "string") throw new Error(`${hook} hook: kind must be a string`);
+    // "" clears the kind.
+    out.kind = patch.kind === "" ? "" : parseKind(patch.kind, `${hook} hook: kind`);
+  }
+  if (patch.repos !== undefined) {
+    if (!Array.isArray(patch.repos) || patch.repos.some((repo) => typeof repo !== "string")) {
+      throw new Error(`${hook} hook: repos must be a string[]`);
+    }
+    out.repos = patch.repos;
+  }
+  if (patch.authorAgent !== undefined) {
+    if (typeof patch.authorAgent !== "string") throw new Error(`${hook} hook: authorAgent must be a string`);
+    out.authorAgent = patch.authorAgent;
+  }
+  return out;
 }
 
 /** Arguments list_memories filters labeled memories by. */

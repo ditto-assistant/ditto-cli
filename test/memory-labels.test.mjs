@@ -50,6 +50,10 @@ test("hooks can read and change the labels", () => {
   const save = { content: "c", source: "cli", importance: 3, repos: ["o/a"], authorAgent: "Codex" };
   assert.deepEqual(applyBeforeSaveResult(save, { importance: 9, kind: "decision" }).input, { ...save, importance: 9, kind: "decision" });
   assert.deepEqual(applyBeforeUpdateResult({ memoryId: "m" }, { repos: [], importance: 0 }).input, { memoryId: "m", repos: [], importance: 0 });
+  assert.throws(() => applyBeforeSaveResult(save, { importance: 11 }), /before_save hook: importance must be a whole number/);
+  assert.throws(() => applyBeforeSaveResult(save, { importance: "9" }), /before_save hook: importance must be a number/);
+  assert.throws(() => applyBeforeUpdateResult({ memoryId: "m" }, { kind: "urgent" }), /before_update hook: kind must be one of/);
+  assert.throws(() => applyBeforeSaveResult(save, { repos: "o/a" }), /before_save hook: repos must be a string\[\]/);
   const types = generateMemoryHookTypes();
   for (const line of ["  importance?: number;", "  kind?: string;", "  repos?: string[];", "  authorAgent?: string;"]) {
     assert.equal(types.split(line).length - 1, 2, line);
