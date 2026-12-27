@@ -19,6 +19,27 @@ function object(raw?: string): Args | undefined {
   return v as Args;
 }
 
+function collect(value: string, prev: string[] = []): string[] {
+  return [...prev, value];
+}
+
+function csvList(values: string[] | undefined, flag: string): string[] | undefined {
+  if (!values || values.length === 0) return undefined;
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of values) {
+    for (const part of raw.split(",")) {
+      const item = part.trim();
+      if (item && !seen.has(item)) {
+        seen.add(item);
+        out.push(item);
+      }
+    }
+  }
+  if (out.length === 0) throw new Error(`${flag} must list at least one value`);
+  return out;
+}
+
 // These are CLI controls for an authenticated operator. They never enter the
 // catalog of tools a script can grant itself.
 export function registerWorkflowControls(
@@ -76,5 +97,93 @@ export function registerWorkflowControls(
         throw new Error("Use --mode or pair --agent with --role or --revoke");
       }
       return send("set_workflow_access", o, { workflow_id, agent_access: o.mode, agent_id: o.agent, role: o.role, revoke: o.revoke });
+    });
+
+  control("archive <workflow>", "archive a saved workflow (reversible; pauses schedules and hides from list)")
+    .action((id, o) => send("set_workflow_archived", o, { ...ref(id), archived: true }));
+  control("restore <workflow>", "restore an archived workflow (schedules stay paused until resumed)")
+    .action((id, o) => send("set_workflow_archived", o, { ...ref(id), archived: false }));
+  control("delete <workflow>", "permanently delete a saved workflow and its schedules, triggers, and run history")
+    .requiredOption("--confirm", "confirm permanent deletion")
+    .action((id, o) => send("delete_workflow", o, ref(id)));
+
+  control("create [request...]", "compile and save a workflow from a plain-language request (or collect --build-id)")
+    .option("--model <slug>", "default model slug from 'heyditto workflows models'")
+    .option("--schedule-json <object>", "schedule JSON object (omit for manual)")
+    .option("--default-inputs-json <object>", "default inputs JSON object")
+    .option("--step-agents-json <object>", "step-to-agent map JSON object")
+    .option("--allow-unattended <tools>", "pre-authorized unattended tool names (comma-separated or repeatable)", collect)
+    .option("--duplicate-confirmed", "allow creating a workflow with a duplicate name")
+    .option("--build-id <id>", "collect a prior compile that returned status building")
+    .action((parts: string[], o) => {
+      const request = parts.join(" ").trim();
+      const buildId = typeof o.buildId === "string" ? o.buildId.trim() : "";
+      if (!request && !buildId) {
+        throw new Error("workflows create: provide a plain-language request or --build-id");
+      }
+      const args: Args = {};
+      if (request) args.request = request;
+      if (o.model) args.model = o.model;
+      const schedule = object(o.scheduleJson);
+      if (schedule) args.schedule = schedule;
+      const defaultInputs = object(o.defaultInputsJson);
+      if (defaultInputs) args.default_inputs = defaultInputs;
+      const stepAgents = object(o.stepAgentsJson);
+      if (stepAgents) args.step_agents = stepAgents;
+      const unattended = csvList(o.allowUnattended, "--allow-unattended");
+      if (unattended) args.allow_unattended_tools = unattended;
+      if (o.duplicateConfirmed) args.duplicate_confirmed = true;
+      if (buildId) args.build_id = buildId;
+      return send("create_workflow", o, args);
+    });
+
+  control("update <workflow>", "edit a saved workflow's steps, name, schedule, model, default inputs, or step agents")
+    .option("--change <text>", "plain-language step edit")
+    .option("--new-name <name>", "new workflow name")
+    .option("--model <slug>", "new model slug from 'heyditto workflows models'")
+    .option("--schedule-json <object>", 'new schedule JSON object (or {"runMode":"manual"} to remove)')
+    .option("--default-inputs-json <object>", "new default inputs JSON object")
+    .option("--step-agents-json <object>", "new step-to-agent map JSON object")
+    .option("--allow-unattended <tools>", "pre-authorized unattended tool names (comma-separated or repeatable)", collect)
+    .option("--build-id <id>", "collect a prior update compile that returned status building")
+    .action((id: string, o) => {
+      const args: Args = { ...ref(id) };
+      let changed = false;
+      if (o.change !== undefined) { args.change = o.change; changed = true; }
+      if (o.newName !== undefined) { args.new_name = o.newName; changed = true; }
+      if (o.model !== undefined) { args.model = o.model; changed = true; }
+      const schedule = object(o.scheduleJson);
+      if (schedule) { args.schedule = schedule; changed = true; }
+      const defaultInputs = object(o.defaultInputsJson);
+      if (defaultInputs) { args.default_inputs = defaultInputs; changed = true; }
+      const stepAgents = object(o.stepAgentsJson);
+      if (stepAgents) { args.step_agents = stepAgents; changed = true; }
+      const unattended = csvList(o.allowUnattended, "--allow-unattended");
+      if (unattended) { args.allow_unattended_tools = unattended; changed = true; }
+      if (o.buildId !== undefined) { args.build_id = o.buildId; changed = true; }
+      if (!changed) {
+        throw new Error(
+          "workflows update: provide at least one of --change, --new-name, --model, --schedule-json, --default-inputs-json, --step-agents-json, --allow-unattended, or --build-id",
+        );
+      }
+      return send("update_workflow", o, args);
+    });
+
+  workflows.command("models [query...]")
+    .description("search Ditto's model catalog for agent and workflow model slugs")
+    .option("--provider <name>", "filter by provider (e.g. anthropic, openai, google)")
+    .option("--all", "include non-tool-capable models (default: tool-capable only)")
+    .option("--limit <n>", "max results, 1-50 (default 20)", (v) => integer(v, 1, 50))
+    .addOption(outputOption())
+    .action((parts: string[], o) => {
+      const args: Args = {};
+      const query = parts.join(" ").trim();
+      if (query) args.query = query;
+      if (o.provider) args.provider = o.provider;
+      if (o.all) args.tools_only = false;
+      if (o.limit !== undefined) args.limit = o.limit;
+      return call("search_models", args, o.output, (value) => {
+        process.stdout.write(JSON.stringify(value, null, 2) + "\n");
+      });
     });
 }

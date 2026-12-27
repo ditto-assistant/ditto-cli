@@ -69,6 +69,8 @@ import { registerSubnetDiscordCommands } from "./subnet-discord-commands.js";
 import { registerGammaCommands, addChatOptions, checkChatOptions } from "./gamma/commands.js";
 import { registerAccountCommands, cmdApproveLoginCode, cmdHotkeyLogin, revokeAllSessions, type HotkeyLoginOptions } from "./gamma/account-commands.js";
 import { registerLocalSlackCommands } from "./local-slack/commands.js";
+import { registerSpaceManagementCommands } from "./space-commands.js";
+import { registerAgentManageCommands } from "./agent-manage-commands.js";
 import { apiKeyOnlyMessage, resolveCredential } from "./gamma/credential.js";
 import { addProfileOption, installProfileHook, registerProfileCommands, selectedProfile } from "./profiles.js";
 import { installNodeWarningFilter } from "./node-warnings.js";
@@ -84,10 +86,16 @@ interface CommonOptions {
 }
 
 interface SaveOptions extends CommonOptions {
+  contentFile?: string;
   source?: string;
   sourceContext?: string;
   response?: string;
   vendorId?: string;
+  routing?: string;
+  topic?: string;
+  metadata?: string;
+  metadataFile?: string;
+  related?: string[];
   space?: string;
 }
 
@@ -95,6 +103,7 @@ interface SearchOptions extends CommonOptions {
   includePublic?: boolean;
   filterUsername?: string;
   limit?: string;
+  minSimilarity?: string;
   since?: string;
   until?: string;
   timezone?: string;
@@ -132,6 +141,8 @@ interface UpdateOptions extends CommonOptions {
   content?: string;
   contentFile?: string;
   title?: string;
+  metadata?: string;
+  metadataFile?: string;
   sourceContext?: string;
   editsJson?: string;
   editsFile?: string;
@@ -142,6 +153,8 @@ interface UpdateOptions extends CommonOptions {
 interface PublishOptions extends CommonOptions {
   title?: string;
   privacyMode?: string;
+  visibility?: string;
+  sharedWith?: string[];
 }
 
 interface UnpublishOptions extends CommonOptions {
@@ -313,6 +326,28 @@ function parseJSONOption(value: string, name: string): unknown {
   } catch (err) {
     throw new Error(`${name} must be valid JSON: ${err instanceof Error ? err.message : String(err)}`);
   }
+}
+
+async function parseMetadataOption(
+  json: string | undefined,
+  file: string | undefined,
+  command: string,
+): Promise<Record<string, unknown> | undefined> {
+  if (json !== undefined && file !== undefined) {
+    throw new Error(`${command}: use either --metadata or --metadata-file, not both`);
+  }
+  if (json === undefined && file === undefined) return undefined;
+  const flag = json !== undefined ? "--metadata" : "--metadata-file";
+  const raw = json ?? (await readTextFile(file!, "--metadata-file"));
+  const parsed = parseJSONOption(raw, flag);
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error(`${command}: ${flag} must be a JSON object`);
+  }
+  return parsed as Record<string, unknown>;
+}
+
+function collectOption(value: string, prev: string[] = []): string[] {
+  return [...prev, value];
 }
 
 async function readTextFile(path: string, name: string): Promise<string> {
@@ -891,15 +926,33 @@ async function cmdLogout(options: CommonOptions & { allSessions?: boolean }): Pr
 
 async function cmdSave(content: string[], options: SaveOptions): Promise<void> {
   const format = parseOutputFormat(options.output);
+  if (content.length > 0 && options.contentFile !== undefined) {
+    throw new Error("save: use positional content or --content-file, not both");
+  }
+  if (content.length === 0 && options.contentFile === undefined) {
+    throw new Error("save: provide memory content or --content-file");
+  }
+  const text =
+    options.contentFile !== undefined
+      ? await readTextFile(options.contentFile, "--content-file")
+      : content.join(" ");
+  if (!text.trim()) {
+    throw new Error("save: memory content must not be empty");
+  }
+  const metadata = await parseMetadataOption(options.metadata, options.metadataFile, "save");
+  const space = resolveSpaceOption(options, "save");
   if ((await resolveCredential()).kind === "hotkey") throw new Error(apiKeyOnlyMessage("`heyditto save`"));
   const args: Record<string, unknown> = {
-    content: content.join(" "),
+    content: text,
     source: options.source ?? "cli",
     sourceContext: options.sourceContext,
   };
   if (options.response) args.response = options.response;
   if (options.vendorId) args.vendorId = options.vendorId;
-  const space = resolveSpaceOption(options, "save");
+  if (options.routing) args.routing = options.routing;
+  if (options.topic) args.topic = options.topic;
+  if (metadata !== undefined) args.metadata = metadata;
+  if (options.related && options.related.length > 0) args.relatedMemories = options.related;
   if (space) args.space = space;
   await callAndPrint("save_memory", args, format);
 }
@@ -911,6 +964,13 @@ async function cmdSearch(queries: string[], options: SearchOptions): Promise<voi
   if (options.filterUsername) args.filterUsername = options.filterUsername;
   const limit = parseIntegerOption(options.limit, "--limit");
   if (limit !== undefined) args.limit = limit;
+  const minSimilarity = parseNumberOption(options.minSimilarity, "--min-similarity");
+  if (minSimilarity !== undefined) {
+    if (minSimilarity < 0 || minSimilarity > 1) {
+      throw new Error("search: --min-similarity must be between 0 and 1");
+    }
+    args.minSimilarity = minSimilarity;
+  }
   if (options.since) args.since = options.since;
   if (options.until) args.until = options.until;
   if (options.timezone) args.timezone = options.timezone;
@@ -993,6 +1053,8 @@ async function cmdUpdate(id: string, options: UpdateOptions): Promise<void> {
   if (options.content) args.content = options.content;
   if (options.contentFile) args.content = await readTextFile(options.contentFile, "--content-file");
   if (options.title !== undefined) args.title = options.title;
+  const metadata = await parseMetadataOption(options.metadata, options.metadataFile, "update");
+  if (metadata !== undefined) args.metadata = metadata;
   if (options.sourceContext !== undefined) args.sourceContext = options.sourceContext;
   const space = resolveSpaceOption(options, "update");
   if (space) args.space = space;
@@ -1015,9 +1077,19 @@ async function cmdUpdate(id: string, options: UpdateOptions): Promise<void> {
 
 async function cmdPublish(id: string, options: PublishOptions): Promise<void> {
   const format = parseOutputFormat(options.output);
+  if (
+    options.sharedWith &&
+    options.sharedWith.length > 0 &&
+    options.visibility !== undefined &&
+    options.visibility !== "shared"
+  ) {
+    throw new Error("publish: --shared-with requires --visibility shared (or omit --visibility)");
+  }
   const args: Record<string, unknown> = { memoryId: id };
   if (options.title !== undefined) args.title = options.title;
   if (options.privacyMode !== undefined) args.privacyMode = options.privacyMode;
+  if (options.visibility !== undefined) args.visibility = options.visibility;
+  if (options.sharedWith && options.sharedWith.length > 0) args.sharedWith = options.sharedWith;
   await callAndPrint("publish_memory", args, format);
 }
 
@@ -1400,7 +1472,8 @@ Coding agents:
       .command("save")
       .description("save a memory")
       .summary("save a memory")
-      .argument("<content...>", "memory content")
+      .argument("[content...]", "memory content (or use --content-file)")
+      .option("--content-file <path>", "read memory content from a UTF-8 file")
       .option("--source <source>", "memory source", "cli")
       .option("--source-context <context>", "source context, such as a filename")
       .option(
@@ -1411,11 +1484,21 @@ Coding agents:
         "--vendor-id <id>",
         "caller-stable id for deduplication (e.g. session::turn-id)",
       )
+      .addOption(
+        new Option("--routing <mode>", "optional destination routing mode").choices([
+          "auto",
+          "manual",
+        ]),
+      )
+      .option("--topic <topic>", "optional short project/topic routing hint")
+      .option("--metadata <json>", "caller JSON metadata object (max 16 KiB)")
+      .option("--metadata-file <path>", "read caller JSON metadata object from a file")
+      .option("--related <id>", "related memory id (repeatable)", collectOption)
       .addOption(spaceAliasOption())
       .addOption(outputOption())
       .action(cmdSave),
     `  heyditto save "Project X uses Bun + SolidJS"
-  heyditto save "$(cat note.md)" --source document --source-context note.md --space work`,
+  heyditto save --content-file note.md --source document --metadata '{"kind":"spec","repo":"backend"}' --space work`,
   );
 
   addExamples(
@@ -1427,6 +1510,7 @@ Coding agents:
       .option("--include-public", "include public DittoHub memories")
       .option("--filter-username <username>", "scope public results to a username")
       .option("--limit <number>", "maximum memories to return per query (default 5, max 50)")
+      .option("--min-similarity <number>", "minimum semantic similarity threshold from 0 to 1")
       .option("--since <expression>", 'time lower bound, e.g. "last week", "30d", "2026-03"')
       .option("--until <expression>", 'time upper bound, e.g. "2026-04"')
       .option("--timezone <iana>", 'IANA timezone, e.g. "America/New_York"')
@@ -1508,6 +1592,8 @@ Coding agents:
     .option("--content <text>", "replacement memory content")
     .option("--content-file <path>", "path to replacement memory content")
     .option("--title <title>", "memory title")
+    .option("--metadata <json>", "replacement caller JSON metadata object ({} clears)")
+    .option("--metadata-file <path>", "read replacement caller JSON metadata object from a file")
     .option("--source-context <context>", "source context")
     .option("--edits-json <json>", "structured block edits as JSON")
     .option("--edits-file <path>", "path to structured block edits JSON")
@@ -1519,6 +1605,7 @@ Coding agents:
       `
 Examples:
   heyditto update <memory-id> --content-file revised.md --output json
+  heyditto update <memory-id> --metadata '{"status":"verified"}' --output json
   heyditto update <memory-id> --edits-file edits.json --base-revision 3 --output json`,
     )
     .action(cmdUpdate);
@@ -1532,6 +1619,18 @@ Examples:
     .option(
       "--privacy-mode <mode>",
       "privacy mode: scan_and_block, scan_and_warn, or scan_and_redact",
+    )
+    .addOption(
+      new Option("--visibility <visibility>", "share visibility").choices([
+        "public",
+        "friends",
+        "shared",
+      ]),
+    )
+    .option(
+      "--shared-with <username>",
+      "share with specific Ditto username (repeatable; implies --visibility shared)",
+      collectOption,
     )
     .addOption(outputOption())
     .action(cmdPublish);
@@ -1741,6 +1840,10 @@ your own space or an app space.`,
     .option("--description <description>", "subscribable space description")
     .addOption(outputOption())
     .action(cmdGraphSharing);
+
+  const callToolChecked = (name: string, args: Record<string, unknown>, output: string | undefined) =>
+    callAndPrint(name, args, parseOutputFormat(output), true);
+  registerSpaceManagementCommands(spaces, addExamples, outputOption, callToolChecked);
 
   program
     .command("init")
@@ -2030,6 +2133,7 @@ your own space or an app space.`,
         : `  heyditto agents restore agent-research`,
     );
   }
+  registerAgentManageCommands(agents, addExamples, spaceOption, outputOption, callToolChecked);
 
   const sessions = program
     .command("sessions")
