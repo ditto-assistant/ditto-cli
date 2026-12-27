@@ -220,7 +220,41 @@ max_turns = 30
 
 Unknown keys fail. `goal_file` is relative to `.ditto/` and must resolve (symlinks included) inside it; its contents are sent as the step's `goal`. `auto_approve_tools` in the reviewed file is the consent for unattended runs. Credential-named keys and token-shaped text in goals and scripts are refused.
 
-`[schedule]` takes `cron` (with an optional `timezone`), `event = true` (the workflow runs when a signed webhook or GitHub event arrives), or `manual = true`. Any step can carry `condition = { key = "...", op = "...", value = "..." }` to run only when it holds; `otherwise = "stop"` ends the run instead of skipping the step.
+`[schedule]` takes `cron` (with an optional `timezone`), `event = true` (the workflow runs when a signed webhook or GitHub event arrives), `memory_hooks = [...]` (see below), or `manual = true`. Any step can carry `condition = { key = "...", op = "...", value = "..." }` to run only when it holds; `otherwise = "stop"` ends the run instead of skipping the step.
+
+#### Memory hooks (`memory_hooks`)
+
+A workflow can run when a memory is saved, updated or searched in its space. Ditto runs it on the server, so it applies to every client that uses the space: this CLI, Ditto MCP and Ditto chat. Only an owner or admin of the space can apply one.
+
+```toml
+name = "Tag saves"
+space = "acme/research"
+
+[schedule]
+memory_hooks = ["before_save"]     # before_ or after_ save, update, search
+
+[[steps]]
+key = "tag"
+name = "Tag"
+kind = "script"
+script_file = "hooks/tag.ts"
+```
+
+```ts
+// .ditto/hooks/tag.ts
+export default function tag(context: { event: { input: { content: string } } }) {
+  const { input } = context.event;
+  if (input.content.trim() === "test") return { skip: true, reason: "test note" };
+  const { text } = tools.ai_infer({ instruction: "Name the topic in one word.", data: input.content });
+  return { metadata: { topic: text } };
+}
+```
+
+- `before_*` hooks run while the caller waits. The workflow is one script step of at most 10 seconds that can only use tools that read. It returns nothing, the input fields to change, or `{ skip: true, reason }`. If a `before_save` or `before_update` hook fails, nothing is written. If a `before_search` hook fails, the search runs as asked.
+- `after_*` hooks start a normal run of the workflow, with any steps. They get ids (`context.event.result.memoryId`), not the memory's text, and cannot change the result.
+- Memory calls a hook makes do not start hooks.
+- What a hook's script fails with is shown only to the hook's owner. To tell other members why a save was stopped, return `{ skip: true, reason }`.
+- Hooks under `[memory.hooks]` in `.ditto/config.toml` are separate: they run on your machine, for this CLI only, and before these. Field names and return values are the same.
 
 #### Decision steps (`kind = "decision"`)
 

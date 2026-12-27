@@ -197,7 +197,9 @@ Workflow file (.ditto/workflows/<slug>.toml; snake_case, unknown keys fail):
 
   [schedule]                      # omit the table for manual-only
   cron = "0 9 * * 1"              # required in [schedule]; OR event = true (runs on a
-  timezone = "UTC"                # signed webhook / GitHub event); OR manual = true
+  timezone = "UTC"                # signed webhook / GitHub event); OR manual = true; OR
+                                  # memory_hooks = ["before_save"] (runs on memory events
+                                  # in the space: before_ or after_ save, update, search)
 
   [[steps]]                       # 1-20 steps, run in order (unless [[edges]] is set)
   key = "digest"                  # ^[a-z0-9_-]{1,40}$, unique; also the step's output key

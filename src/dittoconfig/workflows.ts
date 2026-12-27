@@ -30,7 +30,11 @@ const MAX_STEPS = 20;
 const MAX_GOAL_BYTES = 32 * 1024;
 
 const WORKFLOW_KEYS = new Set(["managed", "name", "slug", "description", "space", "enabled", "schedule", "steps", "edges", "billing"]);
-const SCHEDULE_KEYS = new Set(["cron", "timezone", "manual", "event"]);
+const SCHEDULE_KEYS = new Set(["cron", "timezone", "manual", "event", "memory_hooks"]);
+/** Memory events a workflow can run on (`[schedule] memory_hooks`), in the server's order. */
+export const MEMORY_HOOK_EVENTS = ["before_save", "after_save", "before_update", "after_update", "before_search", "after_search"] as const;
+/** The longest a before_* hook may take: someone is waiting for it. */
+const MAX_INLINE_HOOK_SECONDS = 10;
 const STEP_KEYS = new Set([
   "key", "name", "kind", "goal", "goal_file", "script", "script_file", "model", "allowed_tools", "auto_approve_tools",
   "output_schema", "condition", "timeout_seconds", "max_tool_calls", "max_turns", "budget_millicents",
@@ -115,7 +119,14 @@ export async function parseWorkflowFile(file: string, dittoDir: string | undefin
     if (sched.manual !== undefined && sched.manual !== true) fail("schedule.manual", "may only be true; omit [schedule] for a manual workflow");
     if (sched.event !== undefined && sched.event !== true) fail("schedule.event", "may only be true; omit it for a cron schedule");
     if (sched.manual === true && sched.event === true) fail("schedule", "set manual = true or event = true, not both");
-    if (sched.manual === true || sched.event === true) {
+    if (sched.memory_hooks !== undefined) {
+      const events = sched.memory_hooks;
+      if (!Array.isArray(events) || events.length === 0) fail("schedule.memory_hooks", `must list at least one of ${MEMORY_HOOK_EVENTS.join(", ")}`);
+      for (const e of events as unknown[]) {
+        if (!(MEMORY_HOOK_EVENTS as readonly unknown[]).includes(e)) fail("schedule.memory_hooks", `${JSON.stringify(e)} is not a memory event (known: ${MEMORY_HOOK_EVENTS.join(", ")})`);
+      }
+      if (["manual", "event", "cron", "timezone"].some((k) => sched[k] !== undefined)) fail("schedule", "memory_hooks takes no manual, event, cron or timezone");
+    } else if (sched.manual === true || sched.event === true) {
       if (sched.cron !== undefined || sched.timezone !== undefined) fail("schedule", `${sched.manual === true ? "manual" : "event"} = true takes no cron or timezone`);
     } else {
       if (typeof sched.cron !== "string" || !sched.cron.trim()) fail("schedule.cron", "required: a cron expression such as \"0 * * * *\" (omit [schedule] for a manual-only workflow)");
@@ -187,6 +198,16 @@ export async function parseWorkflowFile(file: string, dittoDir: string | undefin
     await resolveBilling(decl, file, dittoDir);
   }
   if (decl.edges !== undefined) checkEdges(decl, fail);
+  // A before_* hook runs while the caller waits: one short script that only reads.
+  const inline = decl.schedule?.memory_hooks?.find((e) => e.startsWith("before_"));
+  if (inline) {
+    const [step] = decl.steps;
+    if (decl.steps.length !== 1 || step.kind !== "script" || step.condition !== undefined) {
+      fail("steps", `a ${inline} hook must be exactly one script step with no condition; put longer work in a separate after_* workflow`);
+    }
+    if (step.auto_approve_tools?.length) fail(`steps[${step.key}].auto_approve_tools`, `a ${inline} hook may only read; put actions in a separate after_* workflow`);
+    if ((step.timeout_seconds ?? 0) > MAX_INLINE_HOOK_SECONDS) fail(`steps[${step.key}].timeout_seconds`, `a ${inline} hook may take at most ${MAX_INLINE_HOOK_SECONDS} seconds`);
+  }
   if (decl.name) checkSecretText(file, "name", decl.name);
   if (decl.description) checkSecretText(file, "description", decl.description);
   // Credential-named keys anywhere in the file (a step's `key` is its id, and a
@@ -410,6 +431,8 @@ export async function workflowApplyArgs(decl: WorkflowDecl, file: string, dittoD
       ? { manual: true }
       : decl.schedule.event
         ? { event: true }
+        : decl.schedule.memory_hooks
+        ? { memory_hooks: decl.schedule.memory_hooks }
         : { cron: decl.schedule.cron, ...(decl.schedule.timezone !== undefined ? { timezone: decl.schedule.timezone } : {}) };
   }
   // Only an explicit `enabled` is sent: a file that does not manage it must not

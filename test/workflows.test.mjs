@@ -1065,6 +1065,62 @@ const decisionInvalid = [
   ["token in a condition value", (w) => w.replace('op = "equals", value = true }', 'op = "contains", value = "sk-ant-abcdefghijklmnopqrstuvwxyz" }'), /steps\[file\]\.condition\.value: contains what looks like a credential/],
 ];
 
+const HOOK_WORKFLOW = `name = "Tag saves"
+space = "acme/research"
+
+[schedule]
+memory_hooks = ["before_save", "after_search"]
+
+[[steps]]
+key = "tag"
+name = "Tag"
+kind = "script"
+script = "return null"
+`;
+
+test("a memory hook workflow is sent with its events, and repo show names them", async () => {
+  const { r, calls, dir } = await planArgs({ ".ditto/workflows/tag-saves.toml": HOOK_WORKFLOW });
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(calls[0].arguments.schedule, { memory_hooks: ["before_save", "after_search"] });
+  const stub = await startStub();
+  try {
+    const show = await run(["repo", "show"], stub.base, dir);
+    assert.match(show.stdout, /1 step\(s\), schedule on before_save, after_search/, show.stderr);
+  } finally {
+    stub.close();
+  }
+});
+
+test("an after_* hook may have any steps", async () => {
+  const dir = await repo(baseFiles({ ".ditto/workflows/w.toml": HOOK_WORKFLOW
+    .replace('"before_save", "after_search"', '"after_save"')
+    .replace('kind = "script"\nscript = "return null"', 'goal = "Tell me about it"\ntimeout_seconds = 600') }));
+  await loadDittoConfig(dir);
+});
+
+const hookInvalid = [
+  ["unknown event", (w) => w.replace("after_search", "before_delete"), /schedule\.memory_hooks: "before_delete" is not a memory event/],
+  ["no events", (w) => w.replace('"before_save", "after_search"', ""), /schedule\.memory_hooks: must list at least one/],
+  ["events and cron", (w) => w.replace("[[steps]]", 'cron = "0 * * * *"\n\n[[steps]]'), /schedule: memory_hooks takes no manual, event, cron/],
+  ["before hook with an AI step", (w) => w.replace('kind = "script"\nscript = "return null"', 'goal = "Tidy it"'), /steps: a before_save hook must be exactly one script step/],
+  ["before hook with two steps", (w) => `${w}\n[[steps]]\nkey = "b"\nname = "B"\nkind = "script"\nscript = "return 1"\n`, /steps: a before_save hook must be exactly one script step/],
+  ["before hook that acts", (w) => `${w}allowed_tools = ["notify_me"]\nauto_approve_tools = ["notify_me"]\n`, /steps\[tag\]\.auto_approve_tools: a before_save hook may only read/],
+  ["slow before hook", (w) => `${w}timeout_seconds = 60\n`, /steps\[tag\]\.timeout_seconds: a before_save hook may take at most 10 seconds/],
+];
+
+for (const [label, edit, want] of hookInvalid) {
+  test(`invalid memory hook workflow: ${label}`, async () => {
+    const body = edit(HOOK_WORKFLOW);
+    assert.notEqual(body, HOOK_WORKFLOW, "the edit must change the file");
+    const dir = await repo(baseFiles({ ".ditto/workflows/w.toml": body }));
+    await assert.rejects(loadDittoConfig(dir), (e) => {
+      assert.ok(e instanceof DittoConfigError, e.message);
+      assert.match(e.message, want);
+      return true;
+    });
+  });
+}
+
 for (const [label, edit, want] of decisionInvalid) {
   test(`invalid decision workflow: ${label}`, async () => {
     const body = edit(DECISION_WORKFLOW);
