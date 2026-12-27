@@ -20,6 +20,7 @@ import { isAntigravityCliProxyModel, resolveCliProxy } from "./cliproxy.js";
 import { offerFleet, type FleetGrant } from "../remote/fleet.js";
 import { resolveInvocation, whichSync } from "./executable.js";
 import { readHarnessVersion } from "./harness-headers.js";
+import { probeT3, type T3Status } from "../t3/client.js";
 
 const LABELS: Record<HarnessName, string> = {
   "claude-code": "Claude Code",
@@ -30,6 +31,7 @@ const LABELS: Record<HarnessName, string> = {
   opencode: "OpenCode",
   antigravity: "Antigravity",
   pi: "Pi",
+  t3code: "T3 Code",
 };
 
 const BINARIES: Record<HarnessName, string> = {
@@ -41,6 +43,7 @@ const BINARIES: Record<HarnessName, string> = {
   opencode: "opencode",
   antigravity: "agy",
   pi: "pi",
+  t3code: "t3",
 };
 
 /** Which CLIProxy model ids each harness can use (matches the launch planners). */
@@ -69,6 +72,8 @@ export interface InventoryDeps {
   cliproxy?: () => Promise<{ models: string[]; baseUrl?: string }>;
   profile?: () => Promise<{ name: string; inference: "router" | "cliproxy"; endpoint?: string }>;
   dittoSignedIn?: () => Promise<boolean>;
+  /** Whether T3 Code is running here; reads its public descriptor only. */
+  t3?: () => Promise<T3Status>;
   now?: () => Date;
 }
 
@@ -170,6 +175,22 @@ export function inventoryProjects(dirs: string[]): HostInventory["projects"] {
   return out;
 }
 
+/** T3 Code signs its agents in itself, so sign-in is unknown here; it must be running to take a session. */
+function t3Inventory(t3: T3Status): HarnessInventory {
+  const ready = t3.running && t3.compatible;
+  return {
+    id: "t3code",
+    name: LABELS.t3code,
+    installed: t3.installed,
+    ...(t3.version ? { version: t3.version } : {}),
+    signedIn: t3.installed ? null : false,
+    startable: ready,
+    inference: ready ? ["native"] : [],
+    models: {},
+    ...(t3.detail ? { detail: t3.detail } : {}),
+  };
+}
+
 export async function collectInventory(options: InventoryOptions = {}, deps: InventoryDeps = {}): Promise<HostInventory> {
   const env = deps.env ?? process.env;
   const home = deps.home ?? os.homedir();
@@ -195,6 +216,7 @@ export async function collectInventory(options: InventoryOptions = {}, deps: Inv
 
   const harnesses = await Promise.all(
     INVENTORY_HARNESSES.map(async (id): Promise<HarnessInventory> => {
+      if (id === "t3code") return t3Inventory(await (deps.t3 ?? (() => probeT3(env, home, which)))());
       const binary = which(BINARIES[id], env);
       const installed = Boolean(binary);
       const [ver, signIn] = installed

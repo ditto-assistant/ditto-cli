@@ -10,7 +10,7 @@ export const PROTOCOL_VERSION = "1.2";
 export type HostKind = "cli" | "desktop";
 export type SessionMode = "tui" | "headless";
 export type SessionStatus = "idle" | "running";
-export type HarnessName = "claude-code" | "codex" | "grok" | "gemini" | "cursor" | "opencode" | "antigravity" | "pi";
+export type HarnessName = "claude-code" | "codex" | "grok" | "gemini" | "cursor" | "opencode" | "antigravity" | "pi" | "t3code";
 
 /**
  * How a session's model calls are paid for (v1.2): Ditto Router endpoint

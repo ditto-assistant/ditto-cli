@@ -6,6 +6,7 @@ import { planGemini } from "../agents/gemini.js";
 import { planGrok } from "../agents/grok.js";
 import { type Harness, type PlanInput, childEnv } from "../agents/types.js";
 import { withHookArgs } from "./hooks.js";
+import type { PromptKind } from "./protocol.js";
 
 /**
  * Headless Remote Control: no terminal UI. Each delivered turn runs one
@@ -41,10 +42,22 @@ export interface HeadlessTurnInput {
 }
 
 export interface HeadlessTurn {
-  child: ChildProcess;
+  /** Absent when the turn runs in another app's process (T3 Code). */
+  child?: ChildProcess;
   exit: Promise<number | null>;
   readonly response?: string;
+  /** Why the turn failed, when the runner knows. */
+  readonly error?: string;
   interrupt(): void;
+}
+
+/** A question a headless turn is blocked on, answered from the app. */
+export interface HeadlessPrompt {
+  kind: PromptKind;
+  text: string;
+  options?: Array<{ id: string; label: string }>;
+  /** Receives an option id, or free text when there are no options. */
+  answer: (value: string) => void;
 }
 
 /** One line of progress from Claude's stream-json output, or undefined when the event is not worth showing. */

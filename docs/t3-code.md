@@ -269,3 +269,33 @@ retains the original Router-inference behavior described above.
   subscription when Router setup or inference fails.
 
 Upstream reference: [T3 Code's Claude provider guide](https://github.com/pingdotgg/t3code/blob/main/docs/user/providers-claude.md).
+
+## Start T3 Code threads from Ditto
+
+While T3 Code runs on a machine that accepts sessions from Ditto (Ditto Desktop
+or `heyditto host`), Ditto's Code page offers "T3 Code" as a coding tool. A
+session there is a normal T3 thread: open it in T3 Code at any time, and it
+stays there when the Ditto session ends.
+
+- The thread runs in a project you shared with Ditto. A folder T3 does not have
+  yet is added to it.
+- The model is `<provider>/<model>`, such as `claudeAgent/claude-opus-5-6`.
+  Without one, T3's project default, then its general default, then the first
+  signed-in agent is used.
+- Permission modes map to T3's: ask first is `approval-required`, accept edits
+  is `auto-accept-edits`, and bypass is `full-access`. The mode is always sent,
+  because T3's own default is full access. The machine's `--max-permission`
+  still applies.
+- Approvals and questions from the thread appear in Ditto. Ditto can allow an
+  action once or decline it. Standing approvals are made in T3 Code.
+- Stop in Ditto interrupts the turn in T3.
+
+heyditto connects to T3 over loopback. It signs in with
+`t3 auth session issue`, limited to `orchestration:read` and
+`orchestration:operate`, keeps the token in memory and revokes it when the
+session ends. A session killed before it can revoke leaves the token to expire
+after 12 hours; `t3 auth session list` shows it as "Ditto".
+`heyditto harnesses` only reads T3's public descriptor and signs in to nothing.
+
+T3 Code must speak orchestration protocol 2. With another version the machine
+does not offer T3 Code.

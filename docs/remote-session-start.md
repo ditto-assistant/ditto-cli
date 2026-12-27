@@ -91,6 +91,10 @@ Supported BYOS (`native` / `--mcp-only`) harnesses for headless remote starts:
 - `grok` (`["router", "native"]`) — Grok CLI sign-in (`~/.grok/auth.json` or `XAI_API_KEY`)
 - `gemini` (`["native"]`) — Gemini CLI (`@google/gemini-cli`, binary `gemini`): Google OAuth (`~/.gemini/oauth_creds.json`) or `GEMINI_API_KEY`
 
+`t3code` is the T3 Code app already running on the machine. Its only route is
+`native`: T3 runs the agent with its own sign-in, models and tools, so the
+request needs a project but no Ditto endpoint. See [T3 Code](t3-code.md).
+
 A host sends its inventory in `hello.capabilities.inventory` and again in a
 `host.inventory` frame whenever it changes (sign-in, CLIProxy start/stop,
 project list). The backend keeps the latest one per host (also while offline,
@@ -136,7 +140,7 @@ Server → host:
 interface SessionStartFrame {
   type: "session.start"
   requestId: string                       // UUID; idempotent per host
-  harness: "claude-code" | "codex" | "grok" | "gemini" | "cursor" | "opencode" | "antigravity" | "pi"
+  harness: "claude-code" | "codex" | "grok" | "gemini" | "cursor" | "opencode" | "antigravity" | "pi" | "t3code"
   project?: string                        // project name/path from inventory, "__ditto_chat__", or omitted when sessionMode is "chat"
   sessionMode?: "code" | "chat"           // default "code"; "chat" allows omitting project (built-in chat workspace) or pairing with a real project (hybrid)
   model?: string

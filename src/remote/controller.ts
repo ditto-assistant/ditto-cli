@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { Harness } from "../agents/types.js";
 import { buildPrompt, downloadAttachments } from "./attachments.js";
 import { commandInvocation, discoverCommands, watchCatalog } from "./catalog.js";
-import type { HeadlessTurn } from "./headless.js";
+import type { HeadlessPrompt, HeadlessTurn } from "./headless.js";
 import { HostClient, type HostClientOptions } from "./host.js";
 import type { HookEvent, HookServer } from "./hooks.js";
 import type { PtySession } from "./pty.js";
@@ -27,8 +27,11 @@ import type {
  * queue, since the running turn is what is waiting for them.
  */
 
+/** What a session runs on: a CLI heyditto launches, or the T3 Code app already running here. */
+export type SessionHarness = Harness | "t3code";
+
 export interface RemoteSessionContext {
-  harness: Harness;
+  harness: SessionHarness;
   sessionId: string;
   cwd: string;
   mode: SessionMode;
@@ -46,7 +49,7 @@ export interface RemoteSessionContext {
   announce?: RemoteAnnounceExtras;
 }
 
-export function harnessName(harness: Harness): HarnessName {
+export function harnessName(harness: SessionHarness): HarnessName {
   return harness === "claude" ? "claude-code" : harness;
 }
 
@@ -54,6 +57,8 @@ interface PendingPrompt extends Omit<PromptRequestFrame, "type"> {
   inputOrigin?: object;
   /** Keystrokes per option id, when they differ from the id itself. */
   keys?: Record<string, string>;
+  /** Headless: takes the answer directly instead of typing it into a terminal. */
+  respond?: (value: string) => void;
 }
 
 type PromptAnswerResult = "answered" | "stale" | "refused" | "changed";
@@ -123,11 +128,11 @@ export class RemoteSession {
       baseUrl: ctx.baseUrl,
       apiKey: ctx.apiKey,
       capabilities: {
-        harnesses: ["claude-code", "codex", "grok", "gemini"],
+        harnesses: ctx.harness === "t3code" ? ["t3code"] : ["claude-code", "codex", "grok", "gemini"],
         attachments: true,
         headless: true,
         teleport: Boolean(ctx.checkpoint),
-        promptDelivery: { queue: true, steer: ctx.harness === "claude" && ctx.mode === "tui", interrupt: true, promptResolution: ctx.harness === "claude" && ctx.mode === "tui" },
+        promptDelivery: { queue: true, steer: ctx.harness === "claude" && ctx.mode === "tui", interrupt: true, promptResolution: ctx.harness === "t3code" || (ctx.harness === "claude" && ctx.mode === "tui") },
       },
       log: ctx.log,
       handlers: {
@@ -141,12 +146,26 @@ export class RemoteSession {
     hooks?.events.on("hook", (event: HookEvent) => this.onHook(event));
   }
 
+  /** The harness for terminal-only paths, which T3 Code sessions never reach. */
+  private get cliHarness(): Harness {
+    return this.ctx.harness as Harness;
+  }
+
   attachTui(pty: PtySession): void {
     this.pty = pty;
   }
 
   attachHeadless(run: (prompt: string) => HeadlessTurn): void {
     this.runHeadless = run;
+  }
+
+  /** Shows a headless turn's question in the app. Returns a function that withdraws it. */
+  askHeadless(prompt: HeadlessPrompt): () => void {
+    this.requestPrompt({ kind: prompt.kind, text: prompt.text, ...(prompt.options ? { options: prompt.options } : {}), respond: prompt.answer });
+    const id = this.pending?.promptId;
+    return () => {
+      if (id && this.pending?.promptId === id) this.clearPending();
+    };
   }
 
   /** The catalog last announced (tests and diagnostics). */
@@ -166,7 +185,7 @@ export class RemoteSession {
       status: "idle",
     });
     await this.refreshCatalog();
-    this.stopWatching = watchCatalog(this.ctx.harness, this.ctx.cwd, () => void this.refreshCatalog());
+    if (this.ctx.harness !== "t3code") this.stopWatching = watchCatalog(this.ctx.harness, this.ctx.cwd, () => void this.refreshCatalog());
     return ok;
   }
 
@@ -191,6 +210,8 @@ export class RemoteSession {
   }
 
   async refreshCatalog(): Promise<void> {
+    // T3 Code resolves its own commands and skills.
+    if (this.ctx.harness === "t3code") return;
     try {
       this.catalog = await discoverCommands(this.ctx.harness, this.ctx.cwd);
     } catch (err) {
@@ -286,7 +307,7 @@ export class RemoteSession {
     // An uncertain editor refuses every future remote paste, so there is no
     // remote successor to target. Explicit Stop still interrupts this PTY.
     if (!current && this.pty?.inputBlockReason?.()) {
-      this.pty.interrupt(this.ctx.harness);
+      this.pty.interrupt(this.cliHarness);
       return;
     }
     if (!current || (current.turnId !== turnId && !(current.superseded?.turnId === turnId && !current.submitted))) {
@@ -294,7 +315,7 @@ export class RemoteSession {
       if (pending) {
         pending.abort();
         if (current) this.onInterrupt(current.turnId);
-        else if (this.nativeBusy) this.pty?.interrupt(this.ctx.harness);
+        else if (this.nativeBusy) this.pty?.interrupt(this.cliHarness);
       } else {
         this.pruneCanceledSteers();
         if (turnId.length > 0 && turnId.length <= 256) {
@@ -308,7 +329,7 @@ export class RemoteSession {
     if (current.interrupted) {
       // An uncertain turn remains the only target until this session exits.
       // Keep explicit repeated Stop available even if a prior Escape failed.
-      if (this.uncertainCompletion?.turnId === turnId) current.pty?.interrupt(this.ctx.harness);
+      if (this.uncertainCompletion?.turnId === turnId) current.pty?.interrupt(this.cliHarness);
       return;
     }
     current.interrupted = true;
@@ -318,7 +339,7 @@ export class RemoteSession {
       current.superseded.done();
     }
     if (current.headless) current.headless.interrupt();
-    else current.pty?.interrupt(this.ctx.harness);
+    else current.pty?.interrupt(this.cliHarness);
   }
 
   private pruneCanceledSteers(): void {
@@ -512,7 +533,7 @@ export class RemoteSession {
     this.promptGeneration++;
     const pending: PendingPrompt = { promptId: randomUUID(), sessionId: this.ctx.sessionId, ...prompt };
     this.pending = pending;
-    const { keys: _keys, inputOrigin: _origin, ...frame } = pending;
+    const { keys: _keys, inputOrigin: _origin, respond: _respond, ...frame } = pending;
     this.host.send({ type: "prompt.request", ...frame });
   }
 
@@ -527,6 +548,15 @@ export class RemoteSession {
   private answerPrompt(answer: PromptAnswerFrame): PromptAnswerResult {
     const pending = this.pending;
     if (!pending || pending.promptId !== answer.promptId) return "stale";
+    if (pending.respond) {
+      const choice = pending.options?.find((o) => o.id === answer.value) ?? pending.options?.find((o) => o.label.toLowerCase() === answer.value.trim().toLowerCase());
+      if (pending.options && !choice) return "refused";
+      if (!answer.value.trim()) return "refused";
+      // Clear first: the answer may immediately raise the next question.
+      this.clearPending();
+      pending.respond(choice?.id ?? answer.value);
+      return "answered";
+    }
     if (!this.pty) return "refused";
     const option = pending.options?.find((o) => o.id === answer.value || o.label.toLowerCase() === answer.value.trim().toLowerCase());
     const claudePermission = this.ctx.harness === "claude" && pending.kind === "permission";
@@ -559,7 +589,7 @@ export class RemoteSession {
   /** `turn.deliver {kind: "answer"}`: same as a `prompt.answer`, reported as an instant turn. */
   private deliverAnswer(frame: TurnDeliverFrame): void {
     if (!frame.answer) return this.finish(frame.turnId, { error: "answer turn without an answer" });
-    if (!this.pty) return this.finish(frame.turnId, { exitCode: 0, unsupported: "headless sessions cannot answer harness prompts" });
+    if (!this.pty && this.ctx.harness !== "t3code") return this.finish(frame.turnId, { exitCode: 0, unsupported: "headless sessions cannot answer harness prompts" });
     if (!this.pending) return this.finish(frame.turnId, { error: "no prompt is pending" });
     const result = this.answerPrompt({ type: "prompt.answer", ...frame.answer });
     if (result !== "answered") return this.finish(frame.turnId, { error: result === "refused" ? "Choose one of the offered permission options." : result === "changed" ? "The prompt changed on the device. Review it in the terminal before answering." : `prompt ${frame.answer.promptId} is not pending` });
@@ -614,7 +644,7 @@ export class RemoteSession {
     if (!name) return { unsupported: "command turn without a command name" };
     const entry = this.lookupCommand(name);
     const args = frame.command?.args ?? (frame.command ? undefined : frame.text.trim().split(/\s+/).slice(1).join(" "));
-    const invocation = commandInvocation(this.ctx.harness, entry, entry?.name ?? name, args);
+    const invocation = commandInvocation(this.cliHarness, entry, entry?.name ?? name, args);
     if (this.ctx.mode === "headless") {
       const headlessOk = entry ? entry.headless : false;
       if (!headlessOk) {
@@ -728,7 +758,13 @@ export class RemoteSession {
         const exitCode = await turn.exit;
         this.finish(turnId, {
           exitCode,
-          ...(active.interrupted ? { interrupted: true } : exitCode === 0 && turn.response ? { response: turn.response } : {}),
+          ...(active.interrupted || (this.ctx.harness === "t3code" && exitCode === 130)
+            ? { interrupted: true }
+            : exitCode === 0 && turn.response
+              ? { response: turn.response }
+              : exitCode !== 0 && turn.error
+                ? { error: turn.error }
+                : {}),
         });
       } else {
         this.finish(turnId, { error: "no harness attached" });
