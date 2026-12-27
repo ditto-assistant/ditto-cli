@@ -20,6 +20,7 @@ import {
 } from "./types.js";
 import { billingConfig } from "./workflow-billing.js";
 import { checkSecretText, loadWorkflows } from "./workflows.js";
+import { type MemoryConfig, mergeMemoryConfig, parseMemoryTable, validateMemoryHooks } from "./memory.js";
 
 /** A single, user-fixable problem in a `.ditto/` document. Mirrors Go's ValidationError. */
 export class DittoConfigError extends Error {
@@ -57,7 +58,7 @@ const TOP_LEVEL = new Set(["repository", "teleport", "environment", "tasks", "po
  * config (or its digest): `[review]` is read by Ditto Review from the default
  * branch on GitHub.
  */
-const SERVER_TABLES = new Set(["review", "pentest", "workflow", "vault"]);
+const SERVER_TABLES = new Set(["review", "pentest", "workflow", "vault", "memory"]);
 
 /** `[review] updates`: "live" (default) or "final_only" (FB-133). */
 export const REVIEW_UPDATES = new Set(["live", "final_only"]);
@@ -123,6 +124,7 @@ export async function loadDittoConfig(repoDir: string, opts: LoadOptions = {}): 
   layers.push({ layer: "repo", dir: repoDir, file: CONFIG_FILE }, { layer: "local", dir: repoDir, file: LOCAL_FILE });
 
   const merged: Table = {};
+  let memory: MemoryConfig | undefined;
   const contributing: Layer[] = [];
   const warnings: string[] = [];
   let found = false;
@@ -148,6 +150,18 @@ export async function loadDittoConfig(repoDir: string, opts: LoadOptions = {}): 
       billingConfig(doc, file, checkSecretText);
       delete doc.workflow;
       delete doc.vault;
+    }
+    if ("memory" in doc) {
+      const parsed = parseMemoryTable(
+        doc.memory,
+        (field, msg) => {
+          throw new DittoConfigError(msg, file, field);
+        },
+        (prefix, m) => checkSecretLiterals(prefix, m),
+      );
+      memory = mergeMemoryConfig(memory, parsed);
+      sources.memory = { layer: l.layer, path: file };
+      delete doc.memory;
     }
     if (l.layer !== "local") {
       if (!("version" in doc)) throw new DittoConfigError("missing; set version = 1", file, "version");
@@ -177,7 +191,13 @@ export async function loadDittoConfig(repoDir: string, opts: LoadOptions = {}): 
   const endpoints = await loadEndpoints(repoDir, sources);
   const workflows = await loadWorkflows(repoDir, sources);
   const misePath = await resolveMise(repoDir, config.environment.miseConfig);
-  const eff: EffectiveConfig = { config, endpoints, workflows, misePath, sources, layers: contributing, warnings };
+  if (memory) {
+    const memFile = sources.memory?.path;
+    await validateMemoryHooks(path.join(repoDir, DITTO_DIR), memory, (field, msg) => {
+      throw new DittoConfigError(msg, memFile, field);
+    });
+  }
+  const eff: EffectiveConfig = { config, endpoints, workflows, ...(memory ? { memory } : {}), misePath, sources, layers: contributing, warnings };
   validateEffective(eff);
   if (!config.repository.name) config.repository.name = slugify(path.basename(path.resolve(repoDir)));
   return eff;
@@ -206,7 +226,7 @@ export function summarize(eff: EffectiveConfig): DittoConfigSummary {
 function checkKnownKeys(file: string, doc: Table): void {
   for (const k of Object.keys(doc)) {
     if (k !== "version" && !TOP_LEVEL.has(k) && !SERVER_TABLES.has(k)) {
-      throw new DittoConfigError("unknown top-level table (known: repository, teleport, environment, tasks, policy, review, pentest, workflow, vault)", file, k);
+      throw new DittoConfigError("unknown top-level table (known: repository, teleport, environment, tasks, policy, review, pentest, workflow, vault, memory)", file, k);
     }
   }
   const check = (prefix: string, schemaKey: string, table: unknown): void => {
