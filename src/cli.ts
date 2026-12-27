@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { readFile } from "node:fs/promises";
+import { detectAgent, MEMORY_KINDS, memoryLabelArgs, memoryLabelFilterArgs } from "./memory-labels.js";
 import { createInterface } from "node:readline/promises";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
@@ -115,6 +116,10 @@ interface SaveOptions extends CommonOptions {
   metadata?: string;
   metadataFile?: string;
   related?: string[];
+  importance?: string;
+  kind?: string;
+  repo?: string[];
+  agent?: string;
   space?: string;
   hooks?: boolean;
 }
@@ -156,6 +161,10 @@ interface ListOptions extends CommonOptions {
   archived?: boolean;
   includeArchived?: boolean;
   space?: string;
+  minImportance?: string;
+  kind?: string;
+  repo?: string[];
+  onlyRepos?: boolean;
 }
 
 interface UpdateOptions extends CommonOptions {
@@ -170,6 +179,11 @@ interface UpdateOptions extends CommonOptions {
   baseRevision?: string;
   space?: string;
   hooks?: boolean;
+  importance?: string;
+  kind?: string;
+  repo?: string[];
+  clearRepos?: boolean;
+  agent?: string;
 }
 
 interface PublishOptions extends CommonOptions {
@@ -981,6 +995,7 @@ async function cmdSave(content: string[], options: SaveOptions): Promise<void> {
       ? { ...(repoCtx?.memory.metadata ?? {}), ...(cliMeta ?? {}) }
       : undefined;
 
+  const agent = options.agent ?? detectAgent(process.env);
   let input: MemorySaveInput = {
     content: text,
     source: options.source ?? repoCtx?.memory.defaultSource ?? "cli",
@@ -992,6 +1007,9 @@ async function cmdSave(content: string[], options: SaveOptions): Promise<void> {
     ...(options.routing ? { routing: options.routing } : {}),
     ...(options.topic ? { topic: options.topic } : {}),
     ...(options.related && options.related.length > 0 ? { relatedMemories: options.related } : {}),
+    ...memoryLabelArgs(options),
+    // Agents sign what they save. The signed-in person is recorded by the server.
+    ...(agent ? { authorAgent: agent } : {}),
     ...(space ? { space } : {}),
     ...(mergedMeta ? { metadata: mergedMeta } : {}),
   };
@@ -1207,6 +1225,7 @@ async function cmdList(options: ListOptions): Promise<void> {
   if (options.source) args.source = options.source;
   const archived = archiveListFilter(options, "list");
   if (archived) args.archived = archived;
+  Object.assign(args, memoryLabelFilterArgs(options));
   const space = await resolveSpaceWithRepoDefault(options, "list");
   if (space) args.space = space;
   await callAndPrint("list_memories", args, format);
@@ -1250,6 +1269,8 @@ async function cmdUpdate(id: string, options: UpdateOptions): Promise<void> {
     ...(options.contentFile ? { content: await readTextFile(options.contentFile, "--content-file") } : {}),
     ...(options.title !== undefined ? { title: options.title } : {}),
     ...(metadata !== undefined ? { metadata } : {}),
+    ...memoryLabelArgs(options),
+    ...(options.agent !== undefined ? { authorAgent: options.agent } : {}),
     ...(options.sourceContext !== undefined ? { sourceContext: options.sourceContext } : {}),
     ...(space ? { space } : {}),
   };
@@ -1755,11 +1776,16 @@ Coding agents:
       .option("--metadata <json>", "structured caller metadata as a JSON object (merged with [memory].metadata)")
       .option("--metadata-file <path>", "read structured caller metadata JSON object from a file")
       .option("--related <id>", "related memory id (repeatable)", collectOption)
+      .option("--importance <1-10>", "how much this matters; 8 or more on a decision, constraint or standing_rule flags it to agents")
+      .option("--kind <kind>", `what this is: ${MEMORY_KINDS.join(", ")}`)
+      .option("--repo <owner/name>", "GitHub repository this is about (repeatable)", collectOption)
+      .option("--agent <name>", "agent that wrote this (detected in Claude Code, Codex and Cursor)")
       .option("--no-hooks", "skip repository [memory.hooks] for this invocation")
       .addOption(spaceAliasOption())
       .addOption(outputOption())
       .action(cmdSave),
     `  heyditto save "Project X uses Bun + SolidJS"
+  heyditto save "Keep the Report message button: Google Play requires it" --kind decision --importance 10 --repo acme/app
   heyditto save --content-file note.md --source document --metadata '{"kind":"spec","repo":"backend"}' --space work`,
   );
 
@@ -1829,6 +1855,10 @@ Coding agents:
     .option("--source <source>", "filter by memory source")
     .option("--archived", "list only archived memories")
     .option("--include-archived", "include archived memories")
+    .option("--min-importance <1-10>", "only labeled memories at least this important, most important first")
+    .option("--kind <kind>", `only this kind: ${MEMORY_KINDS.join(", ")}`)
+    .option("--repo <owner/name>", "only memories tagged with this repository (repeatable)", collectOption)
+    .option("--only-repos", "with --repo: leave out memories also tagged with another repository")
     .addOption(spaceAliasOption())
     .addOption(outputOption())
     .action(cmdList);
@@ -1855,6 +1885,11 @@ Coding agents:
     .option("--content <text>", "replacement memory content")
     .option("--content-file <path>", "path to replacement memory content")
     .option("--title <title>", "memory title")
+    .option("--importance <0-10>", "how much this matters, 1-10; 0 clears it")
+    .option("--kind <kind>", `what this is: ${MEMORY_KINDS.join(", ")}`)
+    .option("--repo <owner/name>", "replace the repositories this is about (repeatable)", collectOption)
+    .option("--clear-repos", "remove every repository tag")
+    .option("--agent <name>", "agent that wrote this")
     .option("--metadata <json>", "replacement caller JSON metadata object ({} clears)")
     .option("--metadata-file <path>", "read replacement caller JSON metadata object from a file")
     .option("--source-context <context>", "source context")

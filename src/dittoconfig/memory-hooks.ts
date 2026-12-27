@@ -28,6 +28,11 @@ export interface MemorySaveInput {
   relatedMemories?: string[];
   space?: string;
   metadata?: Record<string, unknown>;
+  importance?: number;
+  kind?: string;
+  repos?: string[];
+  /** Self-reported agent name. The person is recorded by the server. */
+  authorAgent?: string;
 }
 
 export type MemorySaveHookResult =
@@ -51,6 +56,11 @@ export interface MemoryUpdateInput {
   edits?: unknown;
   baseRevision?: number;
   space?: string;
+  importance?: number;
+  kind?: string;
+  repos?: string[];
+  /** Self-reported agent name. The person is recorded by the server. */
+  authorAgent?: string;
 }
 
 export type MemoryUpdateHookResult =
@@ -378,6 +388,10 @@ export function applyBeforeSaveResult(
   if (patch.topic !== undefined) next.topic = patch.topic;
   if (patch.relatedMemories !== undefined) next.relatedMemories = patch.relatedMemories;
   if (patch.space !== undefined) next.space = patch.space;
+  if (patch.importance !== undefined) next.importance = patch.importance;
+  if (patch.kind !== undefined) next.kind = patch.kind;
+  if (patch.repos !== undefined) next.repos = patch.repos;
+  if (patch.authorAgent !== undefined) next.authorAgent = patch.authorAgent;
   if (patch.metadata !== undefined) {
     if (typeof patch.metadata !== "object" || patch.metadata === null || Array.isArray(patch.metadata)) {
       throw new Error("before_save hook: metadata must be a plain object");
@@ -413,6 +427,10 @@ export function applyBeforeUpdateResult(
   if (patch.edits !== undefined) next.edits = patch.edits;
   if (patch.baseRevision !== undefined) next.baseRevision = patch.baseRevision;
   if (patch.space !== undefined) next.space = patch.space;
+  if (patch.importance !== undefined) next.importance = patch.importance;
+  if (patch.kind !== undefined) next.kind = patch.kind;
+  if (patch.repos !== undefined) next.repos = patch.repos;
+  if (patch.authorAgent !== undefined) next.authorAgent = patch.authorAgent;
   return { skipped: false, input: next };
 }
 
