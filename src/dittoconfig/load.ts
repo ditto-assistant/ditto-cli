@@ -125,6 +125,7 @@ export async function loadDittoConfig(repoDir: string, opts: LoadOptions = {}): 
 
   const merged: Table = {};
   let memory: MemoryConfig | undefined;
+  const memoryHookSources: Record<string, string> = {};
   const contributing: Layer[] = [];
   const warnings: string[] = [];
   let found = false;
@@ -159,6 +160,19 @@ export async function loadDittoConfig(repoDir: string, opts: LoadOptions = {}): 
         },
         (prefix, m) => checkSecretLiterals(prefix, m),
       );
+      if (parsed.hooks) {
+        const hookFields: Array<[keyof NonNullable<MemoryConfig["hooks"]>, string]> = [
+          ["beforeSave", "memory.hooks.before_save"],
+          ["afterSave", "memory.hooks.after_save"],
+          ["beforeUpdate", "memory.hooks.before_update"],
+          ["afterUpdate", "memory.hooks.after_update"],
+          ["beforeSearch", "memory.hooks.before_search"],
+          ["afterSearch", "memory.hooks.after_search"],
+        ];
+        for (const [prop, fieldName] of hookFields) {
+          if (parsed.hooks[prop] !== undefined) memoryHookSources[fieldName] = file;
+        }
+      }
       memory = mergeMemoryConfig(memory, parsed);
       sources.memory = { layer: l.layer, path: file };
       delete doc.memory;
@@ -194,7 +208,7 @@ export async function loadDittoConfig(repoDir: string, opts: LoadOptions = {}): 
   if (memory) {
     const memFile = sources.memory?.path;
     await validateMemoryHooks(path.join(repoDir, DITTO_DIR), memory, (field, msg) => {
-      throw new DittoConfigError(msg, memFile, field);
+      throw new DittoConfigError(msg, memoryHookSources[field] ?? memFile, field);
     });
   }
   const eff: EffectiveConfig = { config, endpoints, workflows, ...(memory ? { memory } : {}), misePath, sources, layers: contributing, warnings };

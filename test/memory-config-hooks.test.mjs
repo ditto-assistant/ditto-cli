@@ -198,6 +198,20 @@ test("[memory] rejects unknown keys, secret literals, symlink escape, and bad TS
     ),
     (e) => e instanceof DittoConfigError && e.field === "memory.hooks.before_save",
   );
+
+  // Layered config attributes invalid hook errors to the layer that defined the hook, not a later layer
+  const layeredDir = await makeRepo({
+    ".ditto/config.toml": 'version = 1\n[memory.hooks]\nbefore_save = "hooks/missing.ts"\n',
+    ".ditto/local.toml": "[memory]\ndefault_limit = 12\n",
+    ".ditto/.gitignore": "local.toml\n",
+  });
+  await assert.rejects(
+    loadDittoConfig(layeredDir),
+    (e) =>
+      e instanceof DittoConfigError &&
+      e.field === "memory.hooks.before_save" &&
+      e.file === path.join(layeredDir, ".ditto/config.toml"),
+  );
 });
 
 test("runMemoryHook executes TS hooks with timeout enforcement and result transforms", async () => {
@@ -224,10 +238,23 @@ timeout_ms = 150
   await ctx.callTool("notify_me", { message: "late-call" });
 }
 `,
+    ".ditto/hooks/js-hook.mjs": `export default function jsHook(input) {
+  return { content: "[js] " + input.content };
+}
+`,
   });
 
   const repoCtx = await repoMemoryConfig(dir);
   assert.ok(repoCtx);
+
+  const jsRes = await runMemoryHook(
+    "before_save",
+    "hooks/js-hook.mjs",
+    repoCtx,
+    { content: "from-js", source: "cli" },
+    { space: "omniaura/ditto", callTool: async () => ({}), trusted: true },
+  );
+  assert.deepEqual(jsRes, { content: "[js] from-js" });
 
   // Untrusted hook is skipped by default
   const untrustedRes = await runMemoryHook(

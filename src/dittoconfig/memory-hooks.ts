@@ -2,7 +2,6 @@ import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdir, readFile, realpath, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { configDir } from "../config.js";
 import { DEFAULT_HOOK_TIMEOUT_MS, type RepoMemoryContext, stripTsTypesQuiet } from "./memory.js";
@@ -123,21 +122,21 @@ async function readGitInfo(repoDir: string): Promise<MemoryHookGitInfo> {
 }
 
 /**
- * Loads a local hook module (`.ts`, `.mts`, `.js`, `.mjs`). TypeScript files
- * are type-stripped in memory with Node's built-in `stripTypeScriptTypes` and
- * imported via a data URL so execution is zero-build and leaves no temp files.
+ * Loads a local hook module (`.ts`, `.mts`, `.js`, `.mjs`) directly from an
+ * already-verified byte snapshot so execution cannot race with disk changes
+ * after the SHA-256 trust check. TypeScript files are type-stripped in memory
+ * with Node's built-in `stripTypeScriptTypes` and all extensions are imported
+ * via a data URL so execution is zero-build and leaves no temp files.
  */
-async function loadHookFn(file: string): Promise<(payload: unknown, ctx: MemoryHookContext) => unknown> {
+async function loadHookFnFromBytes(
+  file: string,
+  bytes: Buffer,
+): Promise<(payload: unknown, ctx: MemoryHookContext) => unknown> {
   const ext = path.extname(file).toLowerCase();
-  let mod: Record<string, unknown>;
-  if (ext === ".ts" || ext === ".mts") {
-    const src = await readFile(file, "utf8");
-    const js = stripTsTypesQuiet(src);
-    const dataUrl = `data:text/javascript;base64,${Buffer.from(js, "utf8").toString("base64")}`;
-    mod = (await import(dataUrl)) as Record<string, unknown>;
-  } else {
-    mod = (await import(pathToFileURL(file).href)) as Record<string, unknown>;
-  }
+  const src = bytes.toString("utf8");
+  const js = ext === ".ts" || ext === ".mts" ? stripTsTypesQuiet(src) : src;
+  const dataUrl = `data:text/javascript;base64,${Buffer.from(js, "utf8").toString("base64")}`;
+  const mod = (await import(dataUrl)) as Record<string, unknown>;
   if (typeof mod.default !== "function") {
     throw new Error(`memory hook ${path.basename(file)} must default-export a function`);
   }
@@ -162,9 +161,12 @@ async function canonicalRepoDir(repoDir: string): Promise<string> {
   }
 }
 
-export async function hashHookFile(file: string): Promise<string> {
-  const bytes = await readFile(file);
+export function hashHookBytes(bytes: Buffer): string {
   return createHash("sha256").update(bytes).digest("hex");
+}
+
+export async function hashHookFile(file: string): Promise<string> {
+  return hashHookBytes(await readFile(file));
 }
 
 async function readTrustedHooksStore(): Promise<TrustedHooksStore> {
@@ -189,6 +191,24 @@ async function writeTrustedHooksStore(store: TrustedHooksStore): Promise<void> {
 }
 
 /**
+ * Returns true only when `digest` for `repoDir` + `relPath` has been approved
+ * locally (or `DITTO_TRUST_MEMORY_HOOKS=1` is set).
+ */
+export async function isMemoryHookDigestTrusted(
+  repoDir: string,
+  relPath: string,
+  digest: string,
+): Promise<boolean> {
+  if (process.env.DITTO_TRUST_MEMORY_HOOKS === "1") return true;
+  const [canonDir, store] = await Promise.all([
+    canonicalRepoDir(repoDir),
+    readTrustedHooksStore(),
+  ]);
+  const repoEntry = store.hooks[canonDir];
+  return Boolean(repoEntry && repoEntry[relPath] === digest);
+}
+
+/**
  * Returns true only when the exact hook file digest for `repoDir` + `relPath`
  * has been approved locally (or `DITTO_TRUST_MEMORY_HOOKS=1` is set).
  */
@@ -198,13 +218,8 @@ export async function isMemoryHookTrusted(
   filePath: string,
 ): Promise<boolean> {
   if (process.env.DITTO_TRUST_MEMORY_HOOKS === "1") return true;
-  const [canonDir, digest, store] = await Promise.all([
-    canonicalRepoDir(repoDir),
-    hashHookFile(filePath),
-    readTrustedHooksStore(),
-  ]);
-  const repoEntry = store.hooks[canonDir];
-  return Boolean(repoEntry && repoEntry[relPath] === digest);
+  const digest = await hashHookFile(filePath);
+  return isMemoryHookDigestTrusted(repoDir, relPath, digest);
 }
 
 /**
@@ -277,14 +292,18 @@ export async function runMemoryHook<TPayload, TResult>(
   if ("problem" in resolved) {
     throw new Error(`memory hook ${hook} (${relPath}): cannot load (${resolved.problem.kind})`);
   }
-  const trusted = opts.trusted ?? (await isMemoryHookTrusted(repoCtx.repoDir, relPath, resolved.file));
+  // Read the hook once, verify trust against that exact byte snapshot, and
+  // execute code derived from the same snapshot to prevent TOCTOU races.
+  const bytes = await readFile(resolved.file);
+  const digest = hashHookBytes(bytes);
+  const trusted = opts.trusted ?? (await isMemoryHookDigestTrusted(repoCtx.repoDir, relPath, digest));
   if (!trusted) {
     process.stderr.write(
       `warning: skipping untrusted memory hook ${hook} (${relPath}); run 'heyditto memory trust' to approve this repository's hooks\n`,
     );
     return undefined as TResult;
   }
-  const fn = await loadHookFn(resolved.file);
+  const fn = await loadHookFnFromBytes(resolved.file, bytes);
   const git = await readGitInfo(repoCtx.repoDir);
   let timedOut = false;
   const guardedCallTool: HookToolCaller = async (name, toolArgs) => {
