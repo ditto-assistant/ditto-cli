@@ -40,7 +40,8 @@ export function registerConfigCommands(program: Command, addExamples: (c: Comman
       try {
         const eff = await loadDittoConfig(dir, { workspaceDir: options.workspace });
         for (const w of eff.warnings) err(`warning: ${w}`);
-        out(`ok: ${path.join(DITTO_DIR, CONFIG_FILE)} is valid (schema v${eff.config.version}, ${Object.keys(eff.endpoints).length} endpoint(s), ${Object.keys(eff.workflows).length} workflow(s), mise: ${eff.misePath || "none"}, digest ${summarize(eff).digest.slice(0, 12)})`);
+        const memNote = eff.memory?.defaultSpace ? `, memory space: ${eff.memory.defaultSpace}` : "";
+        out(`ok: ${path.join(DITTO_DIR, CONFIG_FILE)} is valid (schema v${eff.config.version}, ${Object.keys(eff.endpoints).length} endpoint(s), ${Object.keys(eff.workflows).length} workflow(s)${memNote}, mise: ${eff.misePath || "none"}, digest ${summarize(eff).digest.slice(0, 12)})`);
       } catch (e) {
         if (e instanceof DittoConfigNotFound) {
           err(`no ${DITTO_DIR}/${CONFIG_FILE} in ${dir}; run \`heyditto repo init\` to create one`);
@@ -85,6 +86,21 @@ apply_workflow tool; see \`heyditto workflows apply --help\` for the schema.`,
           out(`  ${table.padEnd(24)} ${src.layer}${src.path ? `  (${path.relative(dir, src.path)})` : ""}`);
         }
         out(`  mise: ${eff.misePath || "none"}`);
+        if (eff.memory) {
+          const hooks = eff.memory.hooks
+            ? Object.entries({
+                before_save: eff.memory.hooks.beforeSave,
+                after_save: eff.memory.hooks.afterSave,
+                before_update: eff.memory.hooks.beforeUpdate,
+                after_update: eff.memory.hooks.afterUpdate,
+                before_search: eff.memory.hooks.beforeSearch,
+                after_search: eff.memory.hooks.afterSearch,
+              })
+                .filter(([, v]) => Boolean(v))
+                .map(([k, v]) => `${k}=${v}`)
+            : [];
+          out(`  memory: space=${eff.memory.defaultSpace ?? "main"}${eff.memory.defaultSource ? `, source=${eff.memory.defaultSource}` : ""}${hooks.length ? `, hooks=[${hooks.join(", ")}]` : ""}`);
+        }
         for (const [slug, w] of Object.entries(eff.workflows)) {
           const sched = !w.schedule || w.schedule.manual
             ? "manual"

@@ -164,6 +164,8 @@ export interface WorkflowDecl {
   edges?: WorkflowEdgeDecl[];
 }
 
+import type { MemoryConfig } from "./memory.js";
+
 export type Layer = "default" | "workspace" | "repo" | "local" | "override";
 
 export interface Source {
@@ -176,6 +178,8 @@ export interface EffectiveConfig {
   endpoints: Record<string, EndpointDecl>;
   /** `.ditto/workflows/*.toml` by slug. Deliberately outside digest(). */
   workflows: Record<string, WorkflowDecl>;
+  /** `[memory]` defaults and hooks from `.ditto/config.toml` / `.ditto/local.toml`. Deliberately outside digest(). */
+  memory?: MemoryConfig;
   misePath: string;
   sources: Record<string, Source>;
   layers: Layer[];
