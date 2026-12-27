@@ -1047,6 +1047,13 @@ async function cmdSearch(queries: string[], options: SearchOptions): Promise<voi
     return sharedClient;
   };
   const callTool: HookToolCaller = async (name, toolArgs) => {
+    const credential = await resolveCredential();
+    if (credential.kind === "hotkey") {
+      const { storedHotkeyClient } = await import("./gamma/credential.js");
+      const { callRouterTool } = await import("./gamma/client.js");
+      const client = await storedHotkeyClient(credential.stored);
+      return callRouterTool(client, name, toolArgs ?? {});
+    }
     const c = await getSharedClient();
     return c.callTool({ name, arguments: toolArgs ?? {} });
   };

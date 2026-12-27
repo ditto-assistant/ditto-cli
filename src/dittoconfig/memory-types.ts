@@ -4,6 +4,7 @@ import type { Command } from "commander";
 import { schemaToTs, type WorkflowToolInfo, type WorkflowToolsResult } from "../workflow-types.js";
 import type { WithMcp } from "./commands.js";
 import { repoMemoryConfig } from "./memory.js";
+import { trustRepoMemoryHooks, untrustRepoMemoryHooks } from "./memory-hooks.js";
 
 const INDENT = "  ";
 
@@ -232,5 +233,43 @@ export function registerMemoryCommands(
         if (m.hooks.afterSearch) process.stdout.write(`  hook after_search:      ${m.hooks.afterSearch}\n`);
         if (m.hooks.timeoutMs !== undefined) process.stdout.write(`  hook timeout_ms:        ${m.hooks.timeoutMs}\n`);
       }
+    });
+
+  mem
+    .command("trust")
+    .description("approve this repository's configured [memory.hooks] files by SHA-256 digest")
+    .option("--json", "machine-readable output")
+    .action(async (options: { json?: boolean }) => {
+      const repoCtx = await repoMemoryConfig(process.cwd());
+      if (!repoCtx) {
+        throw new Error("No [memory] section found in any enclosing .ditto/config.toml.");
+      }
+      const approved = await trustRepoMemoryHooks(repoCtx);
+      if (options.json) {
+        process.stdout.write(`${JSON.stringify({ repoDir: repoCtx.repoDir, approved }, null, 2)}\n`);
+        return;
+      }
+      if (approved.length === 0) {
+        process.stdout.write(`No [memory.hooks] configured in ${repoCtx.repoName}.\n`);
+        return;
+      }
+      process.stdout.write(`Trusted ${approved.length} memory hook(s) for ${repoCtx.repoName}:\n`);
+      for (const item of approved) {
+        process.stdout.write(`  ${item.hook}: ${item.relPath} (sha256:${item.sha256.slice(0, 12)})\n`);
+      }
+    });
+
+  mem
+    .command("untrust")
+    .description("revoke local trust for this repository's [memory.hooks] files")
+    .action(async () => {
+      const repoCtx = await repoMemoryConfig(process.cwd());
+      const targetDir = repoCtx?.repoDir ?? process.cwd();
+      const removed = await untrustRepoMemoryHooks(targetDir);
+      process.stdout.write(
+        removed
+          ? `Revoked memory hook trust for ${targetDir}.\n`
+          : `No trusted memory hooks recorded for ${targetDir}.\n`,
+      );
     });
 }

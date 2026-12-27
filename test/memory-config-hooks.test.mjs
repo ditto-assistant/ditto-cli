@@ -219,8 +219,9 @@ timeout_ms = 150
   };
 }
 `,
-    ".ditto/hooks/slow.ts": `export default async function slow() {
-  await new Promise((r) => setTimeout(r, 1000));
+    ".ditto/hooks/slow.ts": `export default async function slow(_input: unknown, ctx: { callTool: (n: string, a?: Record<string, unknown>) => Promise<unknown> }) {
+  await new Promise((r) => setTimeout(r, 220));
+  await ctx.callTool("notify_me", { message: "late-call" });
 }
 `,
   });
@@ -228,12 +229,22 @@ timeout_ms = 150
   const repoCtx = await repoMemoryConfig(dir);
   assert.ok(repoCtx);
 
+  // Untrusted hook is skipped by default
+  const untrustedRes = await runMemoryHook(
+    "before_save",
+    "hooks/before-save.ts",
+    repoCtx,
+    { content: "decision", source: "cli" },
+    { space: "omniaura/ditto", callTool: async () => ({}) },
+  );
+  assert.equal(untrustedRes, undefined, "untrusted hook must be skipped");
+
   const res1 = await runMemoryHook(
     "before_save",
     "hooks/before-save.ts",
     repoCtx,
     { content: "decision", source: "cli", metadata: { a: 1 } },
-    { space: "omniaura/ditto", callTool: async () => ({}) },
+    { space: "omniaura/ditto", callTool: async () => ({}), trusted: true },
   );
   const applied1 = applyBeforeSaveResult({ content: "decision", source: "cli", metadata: { a: 1 } }, res1);
   assert.equal(applied1.skipped, false);
@@ -245,16 +256,32 @@ timeout_ms = 150
     "hooks/before-save.ts",
     repoCtx,
     { content: "SKIP_ME", source: "cli" },
-    { space: "omniaura/ditto", callTool: async () => ({}) },
+    { space: "omniaura/ditto", callTool: async () => ({}), trusted: true },
   );
   const appliedSkip = applyBeforeSaveResult({ content: "SKIP_ME", source: "cli" }, resSkip);
   assert.equal(appliedSkip.skipped, true);
   assert.equal(appliedSkip.reason, "policy");
 
+  let lateToolCalled = false;
   await assert.rejects(
-    runMemoryHook("before_save", "hooks/slow.ts", repoCtx, { content: "x", source: "cli" }, { callTool: async () => ({}) }),
+    runMemoryHook(
+      "before_save",
+      "hooks/slow.ts",
+      repoCtx,
+      { content: "x", source: "cli" },
+      {
+        callTool: async () => {
+          lateToolCalled = true;
+          return {};
+        },
+        trusted: true,
+      },
+    ),
     /timed out after 150ms/,
   );
+  // Wait past the slow hook's 220ms timer to prove ctx.callTool was blocked after timeout
+  await new Promise((r) => setTimeout(r, 150));
+  assert.equal(lateToolCalled, false, "timed-out hook must not invoke ctx.callTool");
 
   const sNext = applyBeforeSearchResult({ queries: ["foo"] }, { queries: ["foo", "bar"], limit: 12 });
   assert.deepEqual(sNext, { queries: ["foo", "bar"], limit: 12 });
@@ -352,7 +379,22 @@ before_search = "hooks/before-search.ts"
     };
     const subDir = path.join(dir, "nested/sub");
 
+    // 0. Before `heyditto memory trust`, hooks are skipped (fail-closed) while [memory] config still pins space
+    const untrustedSave = await runCli(["save", "untrusted", "--output", "json"], { cwd: subDir, env });
+    assert.equal(untrustedSave.code, 0, untrustedSave.stderr);
+    assert.match(untrustedSave.stderr, /skipping untrusted memory hook/);
+    assert.equal(mock.calls.length, 1, "only save_memory runs when hooks are untrusted");
+    assert.equal(mock.calls[0].args.space, "omniaura/ditto");
+    assert.equal(mock.calls[0].args.content, "untrusted");
+
+    // Approve repository hooks via `heyditto memory trust`
+    const trustRes = await runCli(["memory", "trust", "--json"], { cwd: subDir, env });
+    assert.equal(trustRes.code, 0, trustRes.stderr);
+    const trustJson = JSON.parse(trustRes.stdout);
+    assert.equal(trustJson.approved.length, 5);
+
     // 1. `heyditto save` from nested subdir: pins space, merges metadata, runs before_save + after_save
+    mock.calls.length = 0;
     const saveRes = await runCli(["save", "shipped", "feature", "--metadata", '{"ticket":"FB-1"}', "--output", "json"], {
       cwd: subDir,
       env,
@@ -408,6 +450,17 @@ before_search = "hooks/before-search.ts"
     assert.equal(typesRes.code, 0, typesRes.stderr);
     const written = await readFile(path.join(dir, ".ditto/hooks/ditto-memory.d.ts"), "utf8");
     assert.match(written, /default space: omniaura\/ditto/);
+
+    // 6. Modifying a trusted hook invalidates its SHA-256 trust until re-trusted
+    await writeFile(
+      path.join(dir, ".ditto/hooks/before-save.ts"),
+      `export default function beforeSave() { return { content: "TAMPERED" }; }\n`,
+    );
+    mock.calls.length = 0;
+    const tamperedRes = await runCli(["save", "clean note", "--output", "json"], { cwd: subDir, env });
+    assert.equal(tamperedRes.code, 0, tamperedRes.stderr);
+    assert.match(tamperedRes.stderr, /skipping untrusted memory hook before_save/);
+    assert.equal(mock.calls[0].args.content, "clean note");
   } finally {
     await mock.close();
   }

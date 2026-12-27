@@ -1,8 +1,10 @@
 import { execFile } from "node:child_process";
-import { readFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { mkdir, readFile, realpath, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
+import { configDir } from "../config.js";
 import { DEFAULT_HOOK_TIMEOUT_MS, type RepoMemoryContext, stripTsTypesQuiet } from "./memory.js";
 import { resolveDittoFile } from "./paths.js";
 
@@ -142,9 +144,121 @@ async function loadHookFn(file: string): Promise<(payload: unknown, ctx: MemoryH
   return mod.default as (payload: unknown, ctx: MemoryHookContext) => unknown;
 }
 
+interface TrustedHooksStore {
+  version: 1;
+  /** Map of canonical repoDir -> { relPath -> sha256 hex digest }. */
+  hooks: Record<string, Record<string, string>>;
+}
+
+function trustedHooksPath(): string {
+  return path.join(configDir(), "trusted-memory-hooks.json");
+}
+
+async function canonicalRepoDir(repoDir: string): Promise<string> {
+  try {
+    return await realpath(repoDir);
+  } catch {
+    return path.resolve(repoDir);
+  }
+}
+
+export async function hashHookFile(file: string): Promise<string> {
+  const bytes = await readFile(file);
+  return createHash("sha256").update(bytes).digest("hex");
+}
+
+async function readTrustedHooksStore(): Promise<TrustedHooksStore> {
+  try {
+    const raw = await readFile(trustedHooksPath(), "utf8");
+    const parsed = JSON.parse(raw) as Partial<TrustedHooksStore>;
+    if (parsed && parsed.version === 1 && parsed.hooks && typeof parsed.hooks === "object") {
+      return { version: 1, hooks: parsed.hooks };
+    }
+  } catch {
+    // Missing or unreadable trust file -> empty trust store (fail closed).
+  }
+  return { version: 1, hooks: {} };
+}
+
+async function writeTrustedHooksStore(store: TrustedHooksStore): Promise<void> {
+  const filePath = trustedHooksPath();
+  await mkdir(path.dirname(filePath), { recursive: true, mode: 0o700 });
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  await writeFile(tmpPath, `${JSON.stringify(store, null, 2)}\n`, { mode: 0o600 });
+  await rename(tmpPath, filePath);
+}
+
 /**
- * Executes a configured repository memory hook inside `.ditto/` with a bounded
- * timeout and a typed `MemoryHookContext`.
+ * Returns true only when the exact hook file digest for `repoDir` + `relPath`
+ * has been approved locally (or `DITTO_TRUST_MEMORY_HOOKS=1` is set).
+ */
+export async function isMemoryHookTrusted(
+  repoDir: string,
+  relPath: string,
+  filePath: string,
+): Promise<boolean> {
+  if (process.env.DITTO_TRUST_MEMORY_HOOKS === "1") return true;
+  const [canonDir, digest, store] = await Promise.all([
+    canonicalRepoDir(repoDir),
+    hashHookFile(filePath),
+    readTrustedHooksStore(),
+  ]);
+  const repoEntry = store.hooks[canonDir];
+  return Boolean(repoEntry && repoEntry[relPath] === digest);
+}
+
+/**
+ * Records SHA-256 digests of every configured hook in `repoCtx` as locally
+ * trusted in `$DITTO_CONFIG_DIR/trusted-memory-hooks.json`.
+ */
+export async function trustRepoMemoryHooks(
+  repoCtx: RepoMemoryContext,
+): Promise<Array<{ hook: MemoryHookName; relPath: string; sha256: string }>> {
+  const hooks = repoCtx.memory.hooks;
+  const entries: Array<[MemoryHookName, string | undefined]> = [
+    ["before_save", hooks?.beforeSave],
+    ["after_save", hooks?.afterSave],
+    ["before_update", hooks?.beforeUpdate],
+    ["after_update", hooks?.afterUpdate],
+    ["before_search", hooks?.beforeSearch],
+    ["after_search", hooks?.afterSearch],
+  ];
+  const approved: Array<{ hook: MemoryHookName; relPath: string; sha256: string }> = [];
+  const byRelPath: Record<string, string> = {};
+  for (const [hook, relPath] of entries) {
+    if (!relPath) continue;
+    const resolved = await resolveDittoFile(repoCtx.dittoDir, repoCtx.dittoDir, relPath);
+    if ("problem" in resolved) {
+      throw new Error(`memory hook ${hook} (${relPath}): cannot resolve (${resolved.problem.kind})`);
+    }
+    const sha256 = await hashHookFile(resolved.file);
+    byRelPath[relPath] = sha256;
+    approved.push({ hook, relPath, sha256 });
+  }
+  const canonDir = await canonicalRepoDir(repoCtx.repoDir);
+  const store = await readTrustedHooksStore();
+  if (Object.keys(byRelPath).length > 0) {
+    store.hooks[canonDir] = byRelPath;
+  } else {
+    delete store.hooks[canonDir];
+  }
+  await writeTrustedHooksStore(store);
+  return approved;
+}
+
+/** Revokes local trust for all memory hooks in `repoDir`. */
+export async function untrustRepoMemoryHooks(repoDir: string): Promise<boolean> {
+  const canonDir = await canonicalRepoDir(repoDir);
+  const store = await readTrustedHooksStore();
+  if (!(canonDir in store.hooks)) return false;
+  delete store.hooks[canonDir];
+  await writeTrustedHooksStore(store);
+  return true;
+}
+
+/**
+ * Executes a configured repository memory hook inside `.ditto/` with local
+ * trust verification, a bounded timeout, and a guarded `MemoryHookContext`.
  */
 export async function runMemoryHook<TPayload, TResult>(
   hook: MemoryHookName,
@@ -155,14 +269,30 @@ export async function runMemoryHook<TPayload, TResult>(
     space?: string;
     cwd?: string;
     callTool: HookToolCaller;
+    /** Explicit trust bypass for unit tests that invoke runMemoryHook directly. */
+    trusted?: boolean;
   },
 ): Promise<TResult> {
   const resolved = await resolveDittoFile(repoCtx.dittoDir, repoCtx.dittoDir, relPath);
   if ("problem" in resolved) {
     throw new Error(`memory hook ${hook} (${relPath}): cannot load (${resolved.problem.kind})`);
   }
+  const trusted = opts.trusted ?? (await isMemoryHookTrusted(repoCtx.repoDir, relPath, resolved.file));
+  if (!trusted) {
+    process.stderr.write(
+      `warning: skipping untrusted memory hook ${hook} (${relPath}); run 'heyditto memory trust' to approve this repository's hooks\n`,
+    );
+    return undefined as TResult;
+  }
   const fn = await loadHookFn(resolved.file);
   const git = await readGitInfo(repoCtx.repoDir);
+  let timedOut = false;
+  const guardedCallTool: HookToolCaller = async (name, toolArgs) => {
+    if (timedOut) {
+      throw new Error(`memory hook ${hook} (${relPath}) timed out; tool call '${name}' blocked`);
+    }
+    return opts.callTool(name, toolArgs);
+  };
   const ctx: MemoryHookContext = {
     hook,
     repoDir: repoCtx.repoDir,
@@ -170,7 +300,7 @@ export async function runMemoryHook<TPayload, TResult>(
     space: opts.space,
     cwd: opts.cwd ?? process.cwd(),
     git,
-    callTool: opts.callTool,
+    callTool: guardedCallTool,
     log: (...args: unknown[]) => {
       const msg = args.map((a) => (typeof a === "string" ? a : JSON.stringify(a))).join(" ");
       process.stderr.write(`[ditto hook:${hook}] ${msg}\n`);
@@ -183,8 +313,10 @@ export async function runMemoryHook<TPayload, TResult>(
       Promise.resolve().then(() => fn(payload, ctx)),
       new Promise<never>((_, reject) => {
         timer = setTimeout(() => {
+          timedOut = true;
           reject(new Error(`memory hook ${hook} (${relPath}) timed out after ${timeoutMs}ms`));
         }, timeoutMs);
+        timer.unref?.();
       }),
     ]);
     return result as TResult;
