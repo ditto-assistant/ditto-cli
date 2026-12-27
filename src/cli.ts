@@ -52,6 +52,25 @@ import { registerForkCommand } from "./remote/fork-command.js";
 import { registerCodexAppCommand } from "./agents/codexapp.js";
 import { registerAppCommands } from "./app-commands.js";
 import { type WithMcp, registerConfigCommands } from "./dittoconfig/commands.js";
+import { type RepoMemoryContext, repoMemoryConfig } from "./dittoconfig/memory.js";
+import {
+  type HookToolCaller,
+  type MemoryAfterSaveEvent,
+  type MemoryAfterSearchEvent,
+  type MemoryAfterSearchHookResult,
+  type MemoryAfterUpdateEvent,
+  type MemorySaveHookResult,
+  type MemorySaveInput,
+  type MemorySearchHookResult,
+  type MemorySearchInput,
+  type MemoryUpdateHookResult,
+  type MemoryUpdateInput,
+  applyBeforeSaveResult,
+  applyBeforeSearchResult,
+  applyBeforeUpdateResult,
+  runMemoryHook,
+} from "./dittoconfig/memory-hooks.js";
+import { registerMemoryCommands } from "./dittoconfig/memory-types.js";
 import { registerWorkflowCommands } from "./workflow-commands.js";
 import { deviceLogin, startHeadlessDeviceLogin } from "./device-login.js";
 import { registerKeyCommands } from "./provider-keys.js";
@@ -91,12 +110,13 @@ interface SaveOptions extends CommonOptions {
   sourceContext?: string;
   response?: string;
   vendorId?: string;
-  routing?: string;
+  routing?: "auto" | "manual";
   topic?: string;
   metadata?: string;
   metadataFile?: string;
   related?: string[];
   space?: string;
+  hooks?: boolean;
 }
 
 interface SearchOptions extends CommonOptions {
@@ -109,6 +129,7 @@ interface SearchOptions extends CommonOptions {
   timezone?: string;
   filter?: string;
   space?: string;
+  hooks?: boolean;
 }
 
 interface AggregateOptions extends CommonOptions {
@@ -148,6 +169,7 @@ interface UpdateOptions extends CommonOptions {
   editsFile?: string;
   baseRevision?: string;
   space?: string;
+  hooks?: boolean;
 }
 
 interface PublishOptions extends CommonOptions {
@@ -259,8 +281,19 @@ function resolveSpaceOption(options: { space?: string; kg?: string }, command: s
   return space || kg || undefined;
 }
 
+async function resolveSpaceWithRepoDefault(
+  options: { space?: string; kg?: string },
+  command: string,
+  repoCtx?: RepoMemoryContext,
+): Promise<string | undefined> {
+  const explicit = resolveSpaceOption(options, command);
+  if (explicit) return explicit;
+  const ctx = repoCtx ?? (await repoMemoryConfig(process.cwd()));
+  return ctx?.memory.defaultSpace;
+}
+
 function spaceAliasOption(): Option {
-  return new Option("--space <alias>", "space alias from 'heyditto spaces available' (default: main)");
+  return new Option("--space <alias>", "space alias from 'heyditto spaces available' (default: [memory].default_space or main)");
 }
 
 function legacyKgOption(): Option {
@@ -939,45 +972,204 @@ async function cmdSave(content: string[], options: SaveOptions): Promise<void> {
   if (!text.trim()) {
     throw new Error("save: memory content must not be empty");
   }
-  const metadata = await parseMetadataOption(options.metadata, options.metadataFile, "save");
-  const space = resolveSpaceOption(options, "save");
+  const cliMeta = await parseMetadataOption(options.metadata, options.metadataFile, "save");
   if ((await resolveCredential()).kind === "hotkey") throw new Error(apiKeyOnlyMessage("`heyditto save`"));
-  const args: Record<string, unknown> = {
+  const repoCtx = await repoMemoryConfig(process.cwd());
+  const space = await resolveSpaceWithRepoDefault(options, "save", repoCtx);
+  const mergedMeta =
+    repoCtx?.memory.metadata || cliMeta
+      ? { ...(repoCtx?.memory.metadata ?? {}), ...(cliMeta ?? {}) }
+      : undefined;
+
+  let input: MemorySaveInput = {
     content: text,
-    source: options.source ?? "cli",
-    sourceContext: options.sourceContext,
+    source: options.source ?? repoCtx?.memory.defaultSource ?? "cli",
+    ...(options.sourceContext ?? repoCtx?.memory.defaultSourceContext
+      ? { sourceContext: options.sourceContext ?? repoCtx?.memory.defaultSourceContext }
+      : {}),
+    ...(options.response ? { response: options.response } : {}),
+    ...(options.vendorId ? { vendorId: options.vendorId } : {}),
+    ...(options.routing ? { routing: options.routing } : {}),
+    ...(options.topic ? { topic: options.topic } : {}),
+    ...(options.related && options.related.length > 0 ? { relatedMemories: options.related } : {}),
+    ...(space ? { space } : {}),
+    ...(mergedMeta ? { metadata: mergedMeta } : {}),
   };
-  if (options.response) args.response = options.response;
-  if (options.vendorId) args.vendorId = options.vendorId;
-  if (options.routing) args.routing = options.routing;
-  if (options.topic) args.topic = options.topic;
-  if (metadata !== undefined) args.metadata = metadata;
-  if (options.related && options.related.length > 0) args.relatedMemories = options.related;
-  if (space) args.space = space;
-  await callAndPrint("save_memory", args, format);
+
+  const hooksEnabled = options.hooks !== false;
+  const hooks = hooksEnabled ? repoCtx?.memory.hooks : undefined;
+  if (!hooks?.beforeSave && !hooks?.afterSave) {
+    const args: Record<string, unknown> = { ...input };
+    await callAndPrint("save_memory", args, format);
+    return;
+  }
+
+  let sharedClient: Client | undefined;
+  const getSharedClient = async (): Promise<Client> => {
+    if (!sharedClient) sharedClient = await getClient();
+    return sharedClient;
+  };
+  const callTool: HookToolCaller = async (name, toolArgs) => {
+    const c = await getSharedClient();
+    return c.callTool({ name, arguments: toolArgs ?? {} });
+  };
+
+  try {
+    if (hooks.beforeSave && repoCtx) {
+      const hookRes = await runMemoryHook<MemorySaveInput, MemorySaveHookResult>(
+        "before_save",
+        hooks.beforeSave,
+        repoCtx,
+        input,
+        { space: input.space, callTool },
+      );
+      const applied = applyBeforeSaveResult(input, hookRes);
+      if (applied.skipped) {
+        if (format === "json" || format === "raw") {
+          process.stdout.write(`${JSON.stringify({ skipped: true, ...(applied.reason ? { reason: applied.reason } : {}) }, null, 2)}\n`);
+        } else {
+          process.stdout.write(`Skipped saving memory${applied.reason ? `: ${applied.reason}` : ""}.\n`);
+        }
+        return;
+      }
+      input = applied.input;
+    }
+
+    const args: Record<string, unknown> = { ...input };
+    const c = await getSharedClient();
+    const result = await c.callTool({ name: "save_memory", arguments: args });
+    if (result.isError) {
+      const limit = await describePlanLimit(extractTextBlock(result));
+      if (limit !== undefined) {
+        if (format === "json" || format === "raw") process.stdout.write(`${formatToolResult(result, format)}\n`);
+        throw new Error(limit);
+      }
+    } else if (hooks.afterSave && repoCtx) {
+      const event: MemoryAfterSaveEvent = {
+        input,
+        result,
+        rawText: extractTextBlock(result),
+      };
+      await runMemoryHook<MemoryAfterSaveEvent, void>(
+        "after_save",
+        hooks.afterSave,
+        repoCtx,
+        event,
+        { space: input.space, callTool },
+      );
+    }
+    process.stdout.write(`${formatToolResult(result, format)}\n`);
+  } finally {
+    if (sharedClient) await sharedClient.close();
+  }
 }
 
 async function cmdSearch(queries: string[], options: SearchOptions): Promise<void> {
   const format = parseOutputFormat(options.output);
-  const args: Record<string, unknown> = { queries };
-  if (options.includePublic) args.includePublic = true;
-  if (options.filterUsername) args.filterUsername = options.filterUsername;
-  const limit = parseIntegerOption(options.limit, "--limit");
-  if (limit !== undefined) args.limit = limit;
   const minSimilarity = parseNumberOption(options.minSimilarity, "--min-similarity");
-  if (minSimilarity !== undefined) {
-    if (minSimilarity < 0 || minSimilarity > 1) {
-      throw new Error("search: --min-similarity must be between 0 and 1");
-    }
-    args.minSimilarity = minSimilarity;
+  if (minSimilarity !== undefined && (minSimilarity < 0 || minSimilarity > 1)) {
+    throw new Error("search: --min-similarity must be between 0 and 1");
   }
-  if (options.since) args.since = options.since;
-  if (options.until) args.until = options.until;
-  if (options.timezone) args.timezone = options.timezone;
-  if (options.filter) args.filter = parseJSONOption(options.filter, "--filter");
-  const space = resolveSpaceOption(options, "search");
-  if (space) args.space = space;
-  await callUnified("search_memories", args, format);
+  const repoCtx = await repoMemoryConfig(process.cwd());
+  const space = await resolveSpaceWithRepoDefault(options, "search", repoCtx);
+  const limit = parseIntegerOption(options.limit, "--limit") ?? repoCtx?.memory.defaultLimit;
+  let input: MemorySearchInput = {
+    queries,
+    ...(options.includePublic ? { includePublic: true } : {}),
+    ...(options.filterUsername ? { filterUsername: options.filterUsername } : {}),
+    ...(limit !== undefined ? { limit } : {}),
+    ...(minSimilarity !== undefined ? { minSimilarity } : {}),
+    ...(options.since ? { since: options.since } : {}),
+    ...(options.until ? { until: options.until } : {}),
+    ...(options.timezone ? { timezone: options.timezone } : {}),
+    ...(options.filter ? { filter: parseJSONOption(options.filter, "--filter") } : {}),
+    ...(space ? { space } : {}),
+  };
+
+  const hooksEnabled = options.hooks !== false;
+  const hooks = hooksEnabled ? repoCtx?.memory.hooks : undefined;
+  if (!hooks?.beforeSearch && !hooks?.afterSearch) {
+    await callUnified("search_memories", { ...input }, format);
+    return;
+  }
+
+  let sharedClient: Client | undefined;
+  const getSharedClient = async (): Promise<Client> => {
+    if (!sharedClient) sharedClient = await getClient();
+    return sharedClient;
+  };
+  const callTool: HookToolCaller = async (name, toolArgs) => {
+    const credential = await resolveCredential();
+    if (credential.kind === "hotkey") {
+      const { storedHotkeyClient } = await import("./gamma/credential.js");
+      const { callRouterTool } = await import("./gamma/client.js");
+      const client = await storedHotkeyClient(credential.stored);
+      return callRouterTool(client, name, toolArgs ?? {});
+    }
+    const c = await getSharedClient();
+    return c.callTool({ name, arguments: toolArgs ?? {} });
+  };
+
+  try {
+    if (hooks.beforeSearch && repoCtx) {
+      const hookRes = await runMemoryHook<MemorySearchInput, MemorySearchHookResult>(
+        "before_search",
+        hooks.beforeSearch,
+        repoCtx,
+        input,
+        { space: input.space, callTool },
+      );
+      input = applyBeforeSearchResult(input, hookRes);
+    }
+
+    const args: Record<string, unknown> = { ...input };
+    const credential = await resolveCredential();
+    let result: unknown;
+    if (credential.kind === "hotkey") {
+      const { storedHotkeyClient } = await import("./gamma/credential.js");
+      const { callRouterTool } = await import("./gamma/client.js");
+      const client = await storedHotkeyClient(credential.stored);
+      result = await callRouterTool(client, "search_memories", args);
+    } else {
+      const c = await getSharedClient();
+      const res = await c.callTool({ name: "search_memories", arguments: args });
+      if (res.isError) {
+        const limitErr = await describePlanLimit(extractTextBlock(res));
+        if (limitErr !== undefined) {
+          if (format === "json" || format === "raw") process.stdout.write(`${formatToolResult(res, format)}\n`);
+          throw new Error(limitErr);
+        }
+      }
+      result = res;
+    }
+
+    if (hooks.afterSearch && repoCtx) {
+      const event: MemoryAfterSearchEvent = {
+        input,
+        result,
+        rawText: extractTextBlock(result),
+      };
+      const after = await runMemoryHook<MemoryAfterSearchEvent, MemoryAfterSearchHookResult>(
+        "after_search",
+        hooks.afterSearch,
+        repoCtx,
+        event,
+        { space: input.space, callTool },
+      );
+      if (after && typeof after === "object") {
+        if (typeof after.rawText === "string" && (format === "text" || format === "markdown")) {
+          process.stdout.write(`${after.rawText}\n`);
+          return;
+        }
+        if (after.result !== undefined) {
+          result = after.result;
+        }
+      }
+    }
+    process.stdout.write(`${formatToolResult(result, format)}\n`);
+  } finally {
+    if (sharedClient) await sharedClient.close();
+  }
 }
 
 async function cmdAggregate(groupBy: string, options: AggregateOptions): Promise<void> {
@@ -990,7 +1182,7 @@ async function cmdAggregate(groupBy: string, options: AggregateOptions): Promise
   if (options.until) args.until = options.until;
   if (options.timezone) args.timezone = options.timezone;
   if (options.filter) args.filter = parseJSONOption(options.filter, "--filter");
-  const space = resolveSpaceOption(options, "aggregate");
+  const space = await resolveSpaceWithRepoDefault(options, "aggregate");
   if (space) args.space = space;
   await callAndPrint("aggregate_memories", args, format);
 }
@@ -999,7 +1191,7 @@ async function cmdFetch(ids: string[], options: FetchOptions): Promise<void> {
   const format = parseOutputFormat(options.output);
   const memoryFormat = parseMemoryFormat(options.memoryFormat);
   const args: Record<string, unknown> = { ids, format: memoryFormat };
-  const space = resolveSpaceOption(options, "fetch");
+  const space = await resolveSpaceWithRepoDefault(options, "fetch");
   if (space) args.space = space;
   await callUnified("fetch_memories", args, format);
 }
@@ -1015,7 +1207,7 @@ async function cmdList(options: ListOptions): Promise<void> {
   if (options.source) args.source = options.source;
   const archived = archiveListFilter(options, "list");
   if (archived) args.archived = archived;
-  const space = resolveSpaceOption(options, "list");
+  const space = await resolveSpaceWithRepoDefault(options, "list");
   if (space) args.space = space;
   await callAndPrint("list_memories", args, format);
 }
@@ -1049,30 +1241,96 @@ async function cmdUpdate(id: string, options: UpdateOptions): Promise<void> {
     throw new Error("update: content replacement and block edits are mutually exclusive");
   }
 
-  const args: Record<string, unknown> = { memoryId: id };
-  if (options.content) args.content = options.content;
-  if (options.contentFile) args.content = await readTextFile(options.contentFile, "--content-file");
-  if (options.title !== undefined) args.title = options.title;
   const metadata = await parseMetadataOption(options.metadata, options.metadataFile, "update");
-  if (metadata !== undefined) args.metadata = metadata;
-  if (options.sourceContext !== undefined) args.sourceContext = options.sourceContext;
-  const space = resolveSpaceOption(options, "update");
-  if (space) args.space = space;
+  const repoCtx = await repoMemoryConfig(process.cwd());
+  const space = await resolveSpaceWithRepoDefault(options, "update", repoCtx);
+  let input: MemoryUpdateInput = {
+    memoryId: id,
+    ...(options.content ? { content: options.content } : {}),
+    ...(options.contentFile ? { content: await readTextFile(options.contentFile, "--content-file") } : {}),
+    ...(options.title !== undefined ? { title: options.title } : {}),
+    ...(metadata !== undefined ? { metadata } : {}),
+    ...(options.sourceContext !== undefined ? { sourceContext: options.sourceContext } : {}),
+    ...(space ? { space } : {}),
+  };
 
   if (options.editsJson || options.editsFile) {
     const raw = options.editsJson ?? (await readTextFile(options.editsFile!, "--edits-file"));
-    args.edits = parseJSONOption(raw, options.editsJson ? "--edits-json" : "--edits-file");
+    input.edits = parseJSONOption(raw, options.editsJson ? "--edits-json" : "--edits-file");
     const baseRevision = parseIntegerOption(options.baseRevision, "--base-revision");
     if (baseRevision === undefined) {
       throw new Error("update: --base-revision is required with block edits");
     }
-    args.baseRevision = baseRevision;
+    input.baseRevision = baseRevision;
   } else {
     const baseRevision = parseIntegerOption(options.baseRevision, "--base-revision");
-    if (baseRevision !== undefined) args.baseRevision = baseRevision;
+    if (baseRevision !== undefined) input.baseRevision = baseRevision;
   }
 
-  await callAndPrint("update_memory", args, format);
+  const hooksEnabled = options.hooks !== false;
+  const hooks = hooksEnabled ? repoCtx?.memory.hooks : undefined;
+  if (!hooks?.beforeUpdate && !hooks?.afterUpdate) {
+    await callAndPrint("update_memory", { ...input }, format);
+    return;
+  }
+
+  let sharedClient: Client | undefined;
+  const getSharedClient = async (): Promise<Client> => {
+    if (!sharedClient) sharedClient = await getClient();
+    return sharedClient;
+  };
+  const callTool: HookToolCaller = async (name, toolArgs) => {
+    const c = await getSharedClient();
+    return c.callTool({ name, arguments: toolArgs ?? {} });
+  };
+
+  try {
+    if (hooks.beforeUpdate && repoCtx) {
+      const hookRes = await runMemoryHook<MemoryUpdateInput, MemoryUpdateHookResult>(
+        "before_update",
+        hooks.beforeUpdate,
+        repoCtx,
+        input,
+        { space: input.space, callTool },
+      );
+      const applied = applyBeforeUpdateResult(input, hookRes);
+      if (applied.skipped) {
+        if (format === "json" || format === "raw") {
+          process.stdout.write(`${JSON.stringify({ skipped: true, ...(applied.reason ? { reason: applied.reason } : {}) }, null, 2)}\n`);
+        } else {
+          process.stdout.write(`Skipped updating memory${applied.reason ? `: ${applied.reason}` : ""}.\n`);
+        }
+        return;
+      }
+      input = applied.input;
+    }
+
+    const c = await getSharedClient();
+    const result = await c.callTool({ name: "update_memory", arguments: { ...input } });
+    if (result.isError) {
+      const limit = await describePlanLimit(extractTextBlock(result));
+      if (limit !== undefined) {
+        if (format === "json" || format === "raw") process.stdout.write(`${formatToolResult(result, format)}\n`);
+        throw new Error(limit);
+      }
+    } else if (hooks.afterUpdate && repoCtx) {
+      const event: MemoryAfterUpdateEvent = {
+        input,
+        result,
+        rawText: extractTextBlock(result),
+      };
+      await runMemoryHook<MemoryAfterUpdateEvent, void>(
+        "after_update",
+        hooks.afterUpdate,
+        repoCtx,
+        event,
+        { space: input.space, callTool },
+      );
+    }
+    process.stdout.write(`${formatToolResult(result, format)}\n`);
+  } finally {
+    if (sharedClient) await sharedClient.close();
+  }
 }
 
 async function cmdPublish(id: string, options: PublishOptions): Promise<void> {
@@ -1115,7 +1373,7 @@ async function cmdSubjects(query: string[], options: SubjectsOptions): Promise<v
   const args: Record<string, unknown> = { query: query.join(" ") };
   const topK = parseIntegerOption(options.topK, "--top-k");
   if (topK !== undefined) args.topK = topK;
-  const space = resolveSpaceOption(options, "subjects");
+  const space = await resolveSpaceWithRepoDefault(options, "subjects");
   if (space) args.space = space;
   await callAndPrint("search_subjects", args, format);
 }
@@ -1124,7 +1382,7 @@ async function cmdMemories(subjectIds: string[], options: MemoriesOptions): Prom
   const format = parseOutputFormat(options.output);
   const args: Record<string, unknown> = { subjectIds };
   if (options.query) args.query = options.query;
-  const space = resolveSpaceOption(options, "memories");
+  const space = await resolveSpaceWithRepoDefault(options, "memories");
   if (space) args.space = space;
   await callAndPrint("search_memories_in_subjects", args, format);
 }
@@ -1134,7 +1392,7 @@ async function cmdNetwork(pairId: string, options: NetworkOptions): Promise<void
   const args: Record<string, unknown> = { pairId };
   const limit = parseIntegerOption(options.limit, "--limit");
   if (limit !== undefined) args.limit = limit;
-  const space = resolveSpaceOption(options, "network");
+  const space = await resolveSpaceWithRepoDefault(options, "network");
   if (space) args.space = space;
   await callAndPrint("get_memory_network", args, format);
 }
@@ -1156,14 +1414,14 @@ async function cmdMyMemories(options: MyMemoriesOptions): Promise<void> {
   if (options.source) args.source = options.source;
   const archived = archiveListFilter(options, "my-memories");
   if (archived) args.archived = archived;
-  const space = resolveSpaceOption(options, "my-memories");
+  const space = await resolveSpaceWithRepoDefault(options, "my-memories");
   if (space) args.space = space;
   await callAndPrint("list_memories", args, parseOutputFormat(options.output));
 }
 
 async function cmdSubjectEdges(subjectId: string, options: SubjectEdgesOptions): Promise<void> {
   const args: Record<string, unknown> = { subjectId };
-  const space = resolveSpaceOption(options, "subject-edges");
+  const space = await resolveSpaceWithRepoDefault(options, "subject-edges");
   if (space) args.space = space;
   const limit = parseIntegerOption(options.limit, "--limit");
   if (limit !== undefined) args.limit = limit;
@@ -1189,7 +1447,7 @@ async function cmdDelete(memoryId: string, options: DeleteOptions): Promise<void
     throw new Error("delete: pass --confirm to permanently delete this memory");
   }
   const args: Record<string, unknown> = { memoryId, confirm: true };
-  const space = resolveSpaceOption(options, "delete");
+  const space = await resolveSpaceWithRepoDefault(options, "delete");
   if (space) args.space = space;
   await callAndPrint("delete_memory", args, parseOutputFormat(options.output));
 }
@@ -1198,7 +1456,7 @@ async function cmdDelete(memoryId: string, options: DeleteOptions): Promise<void
 // restores memories through set_memory_archived (DITTO-4035).
 async function cmdSetArchived(archived: boolean, memoryIds: string[], options: ArchiveOptions): Promise<void> {
   const args: Record<string, unknown> = { memoryIds, archived };
-  const space = resolveSpaceOption(options, "archive");
+  const space = await resolveSpaceWithRepoDefault(options, "archive");
   if (space) args.space = space;
   await callAndPrint("set_memory_archived", args, parseOutputFormat(options.output), true);
 }
@@ -1474,7 +1732,7 @@ Coding agents:
       .summary("save a memory")
       .argument("[content...]", "memory content (or use --content-file)")
       .option("--content-file <path>", "read memory content from a UTF-8 file")
-      .option("--source <source>", "memory source", "cli")
+      .option("--source <source>", "memory source (default: [memory].default_source or \"cli\")")
       .option("--source-context <context>", "source context, such as a filename")
       .option(
         "--response <text>",
@@ -1491,9 +1749,10 @@ Coding agents:
         ]),
       )
       .option("--topic <topic>", "optional short project/topic routing hint")
-      .option("--metadata <json>", "caller JSON metadata object (max 16 KiB)")
-      .option("--metadata-file <path>", "read caller JSON metadata object from a file")
+      .option("--metadata <json>", "structured caller metadata as a JSON object (merged with [memory].metadata)")
+      .option("--metadata-file <path>", "read structured caller metadata JSON object from a file")
       .option("--related <id>", "related memory id (repeatable)", collectOption)
+      .option("--no-hooks", "skip repository [memory.hooks] for this invocation")
       .addOption(spaceAliasOption())
       .addOption(outputOption())
       .action(cmdSave),
@@ -1515,6 +1774,7 @@ Coding agents:
       .option("--until <expression>", 'time upper bound, e.g. "2026-04"')
       .option("--timezone <iana>", 'IANA timezone, e.g. "America/New_York"')
       .option("--filter <json>", "structured filter object as JSON")
+      .option("--no-hooks", "skip repository [memory.hooks] for this invocation")
       .addOption(spaceAliasOption())
       .addOption(outputOption())
       .action(cmdSearch),
@@ -1598,6 +1858,7 @@ Coding agents:
     .option("--edits-json <json>", "structured block edits as JSON")
     .option("--edits-file <path>", "path to structured block edits JSON")
     .option("--base-revision <number>", "base memory revision")
+    .option("--no-hooks", "skip repository [memory.hooks] for this invocation")
     .addOption(spaceAliasOption())
     .addOption(outputOption())
     .addHelpText(
@@ -1925,6 +2186,7 @@ your own space or an app space.`,
   registerTeleportCommands(program, addExamples);
   registerForkCommand(program, addExamples);
   registerConfigCommands(program, addExamples, withMcp);
+  registerMemoryCommands(program, addExamples, withMcp);
   registerWorkflowCommands(program, addExamples, outputOption,
     (name, args, output, render) => callToolRendered(name, args, parseOutputFormat(output), render));
   registerCodeCommands(program, addExamples, outputOption,
