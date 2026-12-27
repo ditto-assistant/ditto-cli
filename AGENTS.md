@@ -1,6 +1,6 @@
 # Agent Instructions
 
-This repo publishes [`@heyditto/cli`](https://www.npmjs.com/package/@heyditto/cli) to npm via [semantic-release](https://github.com/semantic-release/semantic-release) on every push to `main`. The conventions below are non-negotiable — break them and the release silently won't fire.
+This repo publishes [`@heyditto/cli`](https://www.npmjs.com/package/@heyditto/cli) to npm via [semantic-release](https://github.com/semantic-release/semantic-release) from `main`. Each version waits for a maintainer to approve it on npm. The conventions below are non-negotiable — break them and the release silently won't fire.
 
 ## Conventional commits (required)
 
@@ -32,24 +32,26 @@ Rebase merging is allowed but only if every individual commit on the branch is c
 
 ## Versions are computed, never edited
 
-- Do NOT edit `package.json` `version` manually. It is bumped automatically on each release by semantic-release and committed back to `main` via `@semantic-release/git` as `chore(release): X.Y.Z [skip ci]`. Any manual edit will be overwritten.
+- Do NOT edit `package.json` `version` manually. semantic-release sets it in the release checkout only. The version on `main` is not updated and will lag behind npm. Git tags are the source of truth.
 - Do NOT run `npm version` or manually create release tags.
-- semantic-release computes the next version from git tags + commit messages, bumps `package.json` (and `package-lock.json`), builds via `prepack: npm run build`, publishes to npm with provenance, creates a GitHub release, and commits the bumped manifests back to `main`.
+- semantic-release computes the next version from git tags + commit messages, sets it in `package.json` and `package-lock.json`, builds via `prepack: npm run build`, packs the tarball and creates a GitHub release.
 - The runtime version is read from `package.json` at startup (see `createRequire` in `src/config.ts`), so the installed CLI always reports the correct published version.
 
-## Release authentication
+## Release security
 
-The `Release` workflow uses the repository Actions secret `RELEASE_TOKEN` for both checkout and semantic-release, matching `ditto-subnet`. Use a token owned by an existing organization or repository admin authorized by the `main protection` bypass list. A fine-grained PAT needs access to this repository with Contents, Issues, and Pull requests read/write. Keep npm trusted publishing via OIDC enabled. Never store the token in source or logs.
+Merging a releasable commit to `main` runs `.github/workflows/publish.yml` in two jobs. `version` runs semantic-release, tags the version, creates the GitHub release and packs the tarball. It has no npm access. `stage` can reach npm through OIDC, but only downloads that tarball and runs `npm stage publish`. It never installs dependencies or runs package scripts.
 
-An expired token publishes nothing, and the merged change sits unreleased. The `Release` workflow checks the token first and fails by name if it is rejected. The weekly `Release token expiry` workflow fails two weeks before the token expires. When either one fires, create a new token, store it with `gh secret set RELEASE_TOKEN -R ditto-assistant/ditto-cli`, then re-run the failed `Release` run (`gh run rerun <id>`). A later conventional commit on `main` also releases everything merged since the last tag.
+A staged version is not public. A maintainer approves it with 2FA on the package page on npmjs.com, or with `npm stage list` and `npm stage approve <stage-id>`. Compare the SHA-512 in the run summary with `npm stage download <stage-id>` first. The tag and GitHub release exist before approval.
 
-The built-in `GITHUB_TOKEN` cannot push the generated version commit through the required-pull-request rule. Do not fall back to it or weaken branch protection. Release commits retain `[skip ci]` to prevent a token-authenticated push from starting another release.
+If `stage` fails, fix the cause and re-run only that job. Do not publish by hand or add an npm token. If you reject a version, land another `fix:` commit to release the next one.
+
+The workflow uses the built-in `GITHUB_TOKEN` and never pushes to `main`. Do not add a personal access token or weaken branch protection.
 
 ## CI validation
 
 `.depot/workflows/ci.yml` runs the `npm run verify` commands as separate steps (typecheck, build, `npm test`, and pack dry-run) on pull requests and pushes to `main`. Before pushing affected changes, run `depot ci run --workflow .depot/workflows/ci.yml --job verify`. After pushing, inspect GitHub checks at the current PR head and use `depot ci diagnose` and `depot ci logs` for Depot failures.
 
-The existing GitHub `CLI verification` workflow stays enabled during migration so its results can be compared with Depot. Retire `.github/workflows/ci.yml` in a follow-up after observing a successful automatic Depot run on the landed commit and confirming the required check contexts. Keep the `Release` workflow on GitHub-hosted runners for npm trusted publishing; do not duplicate publishing in Depot or copy `RELEASE_TOKEN` there.
+The existing GitHub `CLI verification` workflow stays enabled during migration so its results can be compared with Depot. Retire `.github/workflows/ci.yml` in a follow-up after observing a successful automatic Depot run on the landed commit and confirming the required check contexts. Keep the `Release` workflow on GitHub-hosted runners for npm trusted publishing; do not duplicate publishing in Depot.
 
 ## Local development
 
