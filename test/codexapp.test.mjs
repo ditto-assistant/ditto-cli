@@ -363,7 +363,8 @@ test("--unset does not leave a model chosen in Desktop's Ditto picker behind, ev
     }
     const unset = await run(["codex-app", "--unset"], codexDir, configDir);
     assert.equal(unset.status, 0, unset.stderr);
-    assert.deepEqual(parseToml(readFileSync(configPath, "utf8")), { model: "gpt-6" });
+    // smol-toml returns null-prototype tables, so compare a plain copy.
+    assert.deepEqual({ ...parseToml(readFileSync(configPath, "utf8")) }, { model: "gpt-6" });
     assert.equal(existsSync(path.join(codexDir, "ditto-models.json")), false);
   } finally {
     stub.close();
