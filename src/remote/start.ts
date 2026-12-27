@@ -19,10 +19,10 @@ import type {
 } from "./protocol.js";
 
 /** Harnesses heyditto can run headless today (src/remote/headless.ts). */
-export const STARTABLE_HARNESSES: readonly HarnessName[] = ["claude-code", "codex", "grok", "gemini"];
+export const STARTABLE_HARNESSES: readonly HarnessName[] = ["claude-code", "codex", "grok", "gemini", "t3code"];
 
 /** Inventory ids in display order. */
-export const INVENTORY_HARNESSES: readonly HarnessName[] = ["claude-code", "codex", "grok", "gemini", "cursor", "opencode", "antigravity", "pi"];
+export const INVENTORY_HARNESSES: readonly HarnessName[] = ["claude-code", "codex", "grok", "gemini", "cursor", "opencode", "antigravity", "pi", "t3code"];
 
 /** Built-in virtual project name for zero-repo personal chat sessions. */
 export const CHAT_WORKSPACE_PROJECT = "__ditto_chat__";
@@ -71,6 +71,7 @@ export function supportedRoutes(id: HarnessName): InferenceRoute[] {
       return ["router", "native"];
     case "gemini":
     case "cursor":
+    case "t3code":
       return ["native"];
     case "opencode":
       return ["router"];
@@ -139,6 +140,15 @@ export function resolveProject(project: string, inventory: Pick<HostInventory, "
   return undefined;
 }
 
+/** The branch a request wants a worktree on, or undefined when it wants none. */
+function requestedWorktree(frame: SessionStartFrame, project: HostInventory["projects"][number]): string | undefined {
+  if (!frame.worktree) return undefined;
+  const name = frame.worktree === true ? `ditto-${frame.requestId.slice(0, 8).toLowerCase()}` : String(frame.worktree);
+  if (!SAFE_WORKTREE.test(name) || name.includes("..")) throw new SessionStartRefusal("invalid_request", "worktree must be a simple branch name");
+  if (!project.git) throw new SessionStartRefusal("invalid_request", `${project.name} is not a git repository, so it cannot get a worktree`);
+  return name;
+}
+
 /**
  * Validates a session.start against this machine and returns the launch.
  * Throws SessionStartRefusal with the contract's error code.
@@ -165,7 +175,7 @@ export function planSessionStart(
   const launcher = launcherHarness(frame.harness);
   if (!entry) throw new SessionStartRefusal("unknown_harness", `unknown harness ${String(frame.harness)}`);
   if (!entry.installed) throw new SessionStartRefusal("not_installed", `${entry.name} is not installed on this machine`);
-  if (!launcher || !STARTABLE_HARNESSES.includes(frame.harness)) {
+  if ((!launcher && frame.harness !== "t3code") || !STARTABLE_HARNESSES.includes(frame.harness)) {
     throw new SessionStartRefusal("not_startable", `${entry.name} cannot be started remotely yet`);
   }
   const rawProject = typeof frame.project === "string" ? frame.project.trim() : "";
@@ -203,14 +213,22 @@ export function planSessionStart(
     throw new SessionStartRefusal("not_signed_in", `${entry.name} is not signed in on this machine`);
   }
   if (!entry.startable) {
-    throw new SessionStartRefusal("not_startable", `${entry.name} cannot be started remotely yet`);
+    throw new SessionStartRefusal("not_startable", entry.detail ?? `${entry.name} cannot be started remotely yet`);
+  }
+  if (frame.model !== undefined && !SAFE_MODEL.test(frame.model)) throw new SessionStartRefusal("invalid_request", "model must be a plain model id");
+  const worktree = requestedWorktree(frame, project);
+
+  // T3 Code runs the agent itself: no Ditto endpoint, key or MCP servers to attach.
+  if (!launcher) {
+    if (isChatWorkspace) throw new SessionStartRefusal("invalid_request", `${entry.name} sessions need a project`);
+    const t3Args = ["t3", "session", "--remote-start-id", frame.requestId.toLowerCase(), "--session", sessionId, "--permission-mode", frame.permissionMode ?? "default"];
+    if (frame.model !== undefined) t3Args.push("-m", frame.model);
+    if (worktree) t3Args.push("--worktree", worktree);
+    return { args: t3Args, cwd: project.path, sessionId, route };
   }
 
   const args: string[] = [launcher, "--headless", "--remote-start-id", frame.requestId.toLowerCase(), "--session", sessionId];
-  if (frame.model !== undefined) {
-    if (!SAFE_MODEL.test(frame.model)) throw new SessionStartRefusal("invalid_request", "model must be a plain model id");
-    args.push("-m", frame.model);
-  }
+  if (frame.model !== undefined) args.push("-m", frame.model);
   // State the route even when it is the default, so a saved per-session
   // default (native account, CLIProxy) never silently overrides the request.
   if (route === "cliproxy") args.push("--cliproxy");
@@ -228,12 +246,7 @@ export function planSessionStart(
   } else if (!inventory.router.endpoint) {
     throw new SessionStartRefusal("router_unavailable", "no Ditto endpoint is selected on this machine; pass endpoint, or run `heyditto endpoints use <slug>` there");
   }
-  if (frame.worktree) {
-    const name = frame.worktree === true ? `ditto-${frame.requestId.slice(0, 8).toLowerCase()}` : String(frame.worktree);
-    if (!SAFE_WORKTREE.test(name) || name.includes("..")) throw new SessionStartRefusal("invalid_request", "worktree must be a simple branch name");
-    if (!project.git) throw new SessionStartRefusal("invalid_request", `${project.name} is not a git repository, so it cannot get a worktree`);
-    args.push("--worktree", name);
-  }
+  if (worktree) args.push("--worktree", worktree);
   if (frame.permissionMode === "acceptEdits") {
     if (launcher === "cursor" || launcher === "opencode") throw new SessionStartRefusal("invalid_request", `${entry.name} has no accept-edits mode`);
     args.push("--yellow");

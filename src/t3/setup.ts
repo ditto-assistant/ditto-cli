@@ -357,7 +357,18 @@ export async function resolveT3Profile(options: T3SetupOptions, read: () => Prom
 export function registerT3Commands(program: Command, deps: T3SetupDeps = {}): void {
   const choose = deps.chooseEndpoint ?? ((readOnly: boolean) => chooseEndpoint("claude", readOnly));
   const readProfile = deps.selectedProfile ?? selectedProfile;
-  const setup = program.command("t3").description("configure a local T3 Code provider for Ditto").command("setup")
+  const t3 = program.command("t3").description("use the T3 Code on this machine with Ditto");
+  t3.command("session", { hidden: true })
+    .description("run a Ditto remote session in a T3 Code thread (started by Ditto, not by hand)")
+    .requiredOption("--session <id>", "Ditto session id")
+    .option("--remote-start-id <id>", "the start request this session answers")
+    .option("-m, --model <provider/model>", "T3 provider instance and model (default: the T3 project's)")
+    .option("--worktree <branch>", "run in a new worktree on this branch")
+    .option("--permission-mode <mode>", "default, acceptEdits or bypass", "default")
+    .action(async (options: import("./session.js").T3SessionOptions) => {
+      await (await import("./session.js")).runT3Session(options);
+    });
+  const setup = t3.command("setup")
     .description("install a Claude launcher and configure a T3 provider while T3 is stopped")
     .option("--endpoint <slug>", "Ditto endpoint supplying tools (and inference in Router mode); default: the selected profile's, or pick or create one")
     .addOption(new Option("--inference <mode>", "inference route (default: the profile's, else cliproxy)").choices(["cliproxy", "router"]))
