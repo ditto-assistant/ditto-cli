@@ -1347,7 +1347,10 @@ async function cmdPublish(id: string, options: PublishOptions): Promise<void> {
   if (options.title !== undefined) args.title = options.title;
   if (options.privacyMode !== undefined) args.privacyMode = options.privacyMode;
   if (options.visibility !== undefined) args.visibility = options.visibility;
-  if (options.sharedWith && options.sharedWith.length > 0) args.sharedWith = options.sharedWith;
+  if (options.sharedWith && options.sharedWith.length > 0) {
+    args.sharedWith = options.sharedWith;
+    if (options.visibility === undefined) args.visibility = "shared";
+  }
   await callAndPrint("publish_memory", args, format);
 }
 

@@ -166,6 +166,15 @@ test("memory commands support metadata, content-file, routing, visibility, and m
       sharedWith: ["alice", "bob"],
     });
 
+    r = await run(["publish", "mem-1", "--shared-with", "alice", "--output", "json"], stub.base, dir);
+    assert.equal(r.code, 0, r.stderr);
+    assert.equal(stub.calls.at(-1).name, "publish_memory");
+    assert.deepEqual(stub.calls.at(-1).arguments, {
+      memoryId: "mem-1",
+      visibility: "shared",
+      sharedWith: ["alice"],
+    });
+
     r = await run(["search", "parity", "--min-similarity", "0.72", "--output", "json"], stub.base, dir);
     assert.equal(r.code, 0, r.stderr);
     assert.equal(stub.calls.at(-1).name, "search_memories");
