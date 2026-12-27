@@ -1835,12 +1835,24 @@ export interface AgentMessageResult {
   agent_id?: string;
   url?: string;
   answer?: string;
+  /** The answer as the JSON object output_schema asked for, or why there is none. */
+  structured?: Record<string, unknown>;
+  structured_error?: string;
   instructions?: string;
   failure?: { code?: string; message?: string; ref?: string };
 }
 
 /** Prints the answer, or how to collect it. Returns the exit code. */
 export function printAgentMessage(out: AgentMessageResult): number {
+  if (out.status === "completed" && out.structured) {
+    process.stdout.write(`${terminalSafeJSON(out.structured)}\n`);
+    return 0;
+  }
+  // The words go to stderr: a script reading stdout as JSON must get none.
+  if (out.status === "completed" && out.structured_error) {
+    process.stderr.write(`error: ${terminalSafe(out.structured_error, Infinity)}\n${out.answer ? `\n${terminalSafe(out.answer, Infinity)}\n` : ""}`);
+    return 1;
+  }
   if (out.status === "completed" && out.answer) {
     process.stdout.write(`${out.answer}\n`);
     return 0;

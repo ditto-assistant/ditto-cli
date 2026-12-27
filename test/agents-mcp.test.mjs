@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import http from "node:http";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -35,6 +35,10 @@ const replies = {
   get_agent_thread: (args) => ({ thread_id: args.thread ?? "main", url: "https://app.heyditto.ai/chat/agent-triage", next_cursor: "older-page", exchanges: [{ pair_id: "pair-1", message: "Which issue?", answer: "ditto-app#2137\u001b[2J has the most reporters." }, { pair_id: "pair-0", message: "Show it", answer: "", note: "Answered with a card." }] }),
   send_message_to_agent: (args) => args.message === "fail"
     ? { message_id: "m-2", status: "failed", failure: { code: "insufficient_credits", message: "Add credits to keep chatting.", ref: "ref-1" } }
+    : args.output_schema && args.message === "prose"
+      ? { message_id: "m-3", status: "completed", answer: "I could not check.", structured_error: "the answer holds no JSON object" }
+    : args.output_schema
+      ? { message_id: "m-4", status: "completed", answer: "```json\n{\"n\":1}\n```", structured: { n: 1, note: "a\u009b2J\u202eb" } }
     : args.wait_seconds === 0
       ? { message_id: "m-1", status: "pending", url: "https://app.heyditto.ai/chat/agent-triage" }
       : { message_id: "m-1", status: "completed", answer: "ditto-app#2137 has the most reporters." },
@@ -111,6 +115,29 @@ test("agents commands call the MCP agent-chat tools", async () => {
     assert.equal(r.code, 0, r.stderr);
     assert.match(r.stdout, /pending: message m-1/);
     assert.match(r.stdout, /heyditto agents message m-1 --wait 300/);
+
+    // --output-schema takes a file or inline JSON, prints only the JSON, and
+    // fails when the answer did not fit, keeping its words off stdout.
+    const schema = { type: "object", properties: { n: { type: "integer" } } };
+    const schemaFile = path.join(dir, "count.schema.json");
+    writeFileSync(schemaFile, JSON.stringify(schema));
+    for (const value of [schemaFile, JSON.stringify(schema)]) {
+      r = await run(["agents", "send", "--output-schema", value, "count"], base, dir);
+      assert.equal(r.code, 0, r.stderr);
+      assert.deepEqual(last().arguments, { message: "count", output_schema: schema });
+      assert.deepEqual(JSON.parse(r.stdout), { n: 1, note: "a\u009b2J\u202eb" });
+      assert.doesNotMatch(r.stdout, /[\u0080-\u009f\u202a-\u202e]/, "control characters are escaped for the terminal");
+    }
+    r = await run(["agents", "send", "--output-schema", schemaFile, "prose"], base, dir);
+    assert.equal(r.code, 1);
+    assert.equal(r.stdout, "");
+    assert.match(r.stderr, /holds no JSON object\n\nI could not check\./);
+    const sent = calls.length;
+    for (const bad of ["{not json", path.join(dir, "missing.json")]) {
+      r = await run(["agents", "send", "--output-schema", bad, "count"], base, dir);
+      assert.notEqual(r.code, 0);
+    }
+    assert.equal(calls.length, sent, "a bad schema sent nothing");
 
     r = await run(["agents", "message", "m-1", "--wait", "30"], base, dir);
     assert.equal(r.code, 0, r.stderr);
