@@ -1,4 +1,4 @@
-import { mkdir, symlink, writeFile } from "node:fs/promises";
+import { mkdir, symlink, unlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { TOOL_DENY_HEADER } from "./claude-deny.js";
@@ -57,11 +57,12 @@ export async function ensureGrokHome(
   sessionId: string,
   input: PlanInput | undefined,
   hookServer?: { socketPath: string; scriptPath: string; nodePath: string },
+  userHome: string = os.homedir(),
 ): Promise<string> {
   const home = grokHomeDir(configDir, sessionId);
   await mkdir(path.join(home, "hooks"), { recursive: true });
   for (const name of GROK_SHARED_DIRS) {
-    const target = path.join(os.homedir(), ".grok", name);
+    const target = path.join(userHome, ".grok", name);
     const link = path.join(home, name);
     try {
       await symlink(target, link);
@@ -70,7 +71,28 @@ export async function ensureGrokHome(
       if (code !== "EEXIST") continue; // missing source or other failure: skip, best effort
     }
   }
-  if (input) await writeFile(path.join(home, "config.toml"), `${[grokModelConfig(input), input.mcp ? grokMcpConfig(input.mcp, Boolean(input.unattended || input.prompt !== undefined)) : ""].filter(Boolean).join("\n\n")}\n`);
+  if (input) {
+    const authLink = path.join(home, "auth.json");
+    if (input.mcpOnly) {
+      // Native BYOS mode: keep the user's own xAI sign-in via symlink (never
+      // copy or read secrets) and omit the Ditto Router [model.ditto] override.
+      try {
+        await symlink(path.join(userHome, ".grok", "auth.json"), authLink);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "EEXIST") {
+          // Best effort when auth.json is missing or XAI_API_KEY is used.
+        }
+      }
+    } else {
+      // Router mode: remove any auth.json symlink from a prior native launch so
+      // xAI tokens can never be sent to Ditto Router instead of the endpoint key.
+      await unlink(authLink).catch(() => {});
+    }
+    const mcpBlock = input.mcp ? grokMcpConfig(input.mcp, Boolean(input.unattended || input.prompt !== undefined)) : "";
+    const parts = input.mcpOnly ? [mcpBlock] : [grokModelConfig(input), mcpBlock];
+    const body = parts.filter(Boolean).join("\n\n");
+    await writeFile(path.join(home, "config.toml"), body ? `${body}\n` : "");
+  }
   if (hookServer) await writeFile(path.join(home, "hooks", "ditto.json"), grokHookConfig(hookServer));
   return home;
 }
@@ -186,6 +208,23 @@ export function planGrok(input: PlanInput, grokHome: string, grokResume = false)
 
   if (input.prompt !== undefined) args.push("-p", input.prompt);
   args.push(...input.passthrough);
+
+  if (input.mcpOnly) {
+    // Native BYOS mode: keep inference on the user's own Grok subscription
+    // (symlinked auth.json or inherited XAI_API_KEY) and drop any parent
+    // Ditto Router gateway overrides, while keeping GROK_HOME (MCP + hooks).
+    return {
+      command: "grok",
+      args,
+      envSet: {
+        GROK_HOME: grokHome,
+        [GROK_SESSION_ENV]: input.sessionId,
+        ...(input.mcp ? { [MCP_KEY_ENV]: input.mcpApiKey ?? input.apiKey } : {}),
+      },
+      envUnset: ["GROK_MODELS_BASE_URL", "GROK_XAI_API_BASE_URL", GROK_KEY_ENV],
+      installHint: "install Grok: curl -fsSL https://grok.com/install | sh (or see https://grok.com)",
+    };
+  }
 
   return {
     command: "grok",

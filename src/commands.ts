@@ -39,11 +39,17 @@ import {
   listEndpoints,
   listCompanies,
   listKeys,
+  moveChatAgent,
   resolveCompany,
   revokeKey,
   unarchiveEndpoint,
   updateEndpoint,
+  type ChatAgentMoveResult,
 } from "./api.js";
+import { type WithMcp } from "./dittoconfig/commands.js";
+import { resolveAgentReference, resolveSpaceKgId } from "./subnet-discord-commands.js";
+import { planLimitSuffix } from "./plan-limit.js";
+import { terminalSafe, terminalSafeJSON } from "./terminal-text.js";
 import { openInBrowser } from "./browser.js";
 import { endpointURL } from "./config.js";
 import { activationLink, formatActivation } from "./endpoint-format.js";
@@ -892,7 +898,7 @@ export async function cmdEndpointArchive(ref: string, options: { yes?: boolean; 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /** Turns the unarchive route's refusals into the next step the user can take. */
-function unarchiveError(err: unknown, label: string): Error {
+async function unarchiveError(err: unknown, label: string): Promise<Error> {
   if (!(err instanceof ApiError)) return err instanceof Error ? err : new Error(String(err));
   const code = apiErrorCode(err);
   if (err.status === 409 || code === "endpoint_slug_taken") {
@@ -902,7 +908,7 @@ function unarchiveError(err: unknown, label: string): Error {
   }
   if (err.status === 402 || /limit/i.test(code ?? "")) {
     return new Error(
-      `cannot restore ${label}: you have no free endpoint slot. Archive an endpoint you no longer use, or upgrade your plan, then try again.`,
+      `cannot restore ${label}: you have no free endpoint slot. Archive an endpoint you no longer use, or upgrade your plan, then try again.${await planLimitSuffix(err.body, err.status)}`,
     );
   }
   if (err.status === 404) {
@@ -928,7 +934,7 @@ export async function cmdEndpointUnarchive(ref: string, options: { output?: stri
   try {
     restored = await unarchiveEndpoint(id);
   } catch (err) {
-    throw unarchiveError(err, label);
+    throw await unarchiveError(err, label);
   }
   if (isJSON(options)) {
     process.stdout.write(`${JSON.stringify(await endpointJSON(restored), null, 2)}\n`);
@@ -1220,7 +1226,7 @@ through the gh CLI; the plaintext never reaches your terminal.`,
       .action(cmdEndpointCreate)),
     `  heyditto endpoints create
   heyditto endpoints create --name "Work laptop" --model anthropic/claude-sonnet-5 --default
-  heyditto endpoints create --org omniaura --billing-mode byok --provider-key <uuid>`,
+  heyditto endpoints create --org acme --billing-mode byok --provider-key <uuid>`,
   );
   addExamples(
     endpoints
@@ -1231,7 +1237,7 @@ through the gh CLI; the plaintext never reaches your terminal.`,
       .option("--personal", "move it back to your personal context")
       .addOption(outputOption())
       .action(cmdEndpointMove),
-    `  heyditto endpoints move my-endpoint --org omniaura
+    `  heyditto endpoints move my-endpoint --org acme
   heyditto endpoints move my-endpoint --personal`,
   );
   endpoints
@@ -1468,7 +1474,7 @@ export async function cmdSessions(options: SessionsOptions): Promise<void> {
     return;
   }
   if (shown.length === 0) {
-    process.stdout.write("No coding-agent sessions yet. Start one with `heyditto claude`, `heyditto codex`, or `heyditto grok`.\n");
+    process.stdout.write("No coding-agent sessions yet. Start one with `heyditto claude`, `heyditto codex`, `heyditto grok`, or `heyditto gemini`.\n");
     return;
   }
   for (const s of shown) {
@@ -1481,7 +1487,7 @@ export async function cmdSessions(options: SessionsOptions): Promise<void> {
   if (!options.all && records.length > shown.length) {
     process.stdout.write(`\n…and ${records.length - shown.length} more (use --all)\n`);
   }
-  process.stdout.write(`\nResume: heyditto <claude|codex|grok> --resume <id>  (claude: also a title, or no value to pick)\n`);
+  process.stdout.write(`\nResume: heyditto <claude|codex|grok|gemini> --resume <id>  (claude: also a title, or no value to pick)\n`);
 }
 
 export async function cmdSessionsRm(id: string): Promise<void> {
@@ -1490,18 +1496,20 @@ export async function cmdSessionsRm(id: string): Promise<void> {
   process.stdout.write(`Removed local session record ${id} (the Ditto thread and traces are kept).\n`);
 }
 
-/** Registers `claude` and `codex` on the program (which must have enablePositionalOptions()). */
+/** Registers `claude`, `codex`, `grok`, `gemini`, etc. on the program (which must have enablePositionalOptions()). */
 const HARNESS_LABELS: Record<Harness, string> = {
   claude: "Claude Code",
   codex: "Codex",
   grok: "Grok",
+  gemini: "Gemini CLI",
   cursor: "Cursor CLI",
   opencode: "OpenCode",
+  antigravity: "Antigravity",
 };
 
 /** The flag that makes a harness's headless output machine-readable. */
 function machineFlag(harness: Harness): string {
-  if (harness === "claude" || harness === "cursor") return "--output-format json";
+  if (harness === "claude" || harness === "gemini" || harness === "cursor" || harness === "antigravity") return "--output-format json";
   if (harness === "opencode") return "--format json";
   return "--json";
 }
@@ -1533,15 +1541,15 @@ export function registerHarnessCommands(program: Command, addExamples: (c: Comma
           : "resume a local session (default: the most recent one); mints a fresh key",
       )
       .option("-c, --continue", `continue the most recent ${harness} conversation in this directory`)
-      .option("--yolo", `bypass all permission prompts (${harness === "claude" ? "--dangerously-skip-permissions" : harness === "grok" ? "--always-approve" : harness === "cursor" ? "--force" : harness === "opencode" ? "--auto" : "--dangerously-bypass-approvals-and-sandbox"})`)
-      .option("--yellow", `auto-accept edits (${harness === "claude" ? "--permission-mode acceptEdits" : harness === "grok" ? "--permission-mode auto" : harness === "cursor" || harness === "opencode" ? "not supported" : "-a on-request -s workspace-write"})`)
+      .option("--yolo", `bypass all permission prompts (${harness === "claude" || harness === "antigravity" ? "--dangerously-skip-permissions" : harness === "grok" ? "--always-approve" : harness === "gemini" ? "--yolo" : harness === "cursor" ? "--force" : harness === "opencode" ? "--auto" : "--dangerously-bypass-approvals-and-sandbox"})`)
+      .option("--yellow", `auto-accept edits (${harness === "claude" ? "--permission-mode acceptEdits" : harness === "grok" ? "--permission-mode auto" : harness === "gemini" ? "--approval-mode auto_edit" : harness === "antigravity" ? "--mode accept-edits" : harness === "cursor" || harness === "opencode" ? "not supported" : "-a on-request -s workspace-write"})`)
       // The machine-readable flag differs per harness: Claude Code takes
       // --output-format, Codex takes --json. Naming the wrong one sends people
       // to "error: unexpected argument", which is what this used to do for
       // Codex.
       .option(
         "-p, --prompt <text>",
-        `headless run (${harness === "claude" ? "claude -p" : harness === "cursor" ? "cursor-agent -p" : harness === "opencode" ? "opencode run" : `${label.toLowerCase().replace(/ /g, "")} -p`}); pair with ${machineFlag(harness)} for machine-readable output`,
+        `headless run (${harness === "claude" ? "claude -p" : harness === "gemini" ? "gemini -p" : harness === "cursor" ? "cursor-agent -p" : harness === "opencode" ? "opencode run" : harness === "antigravity" ? "agy -p" : `${label.toLowerCase().replace(/ /g, "")} -p`}); pair with ${machineFlag(harness)} for machine-readable output`,
       )
       .option("-m, --model <id>", `model id (default: let the endpoint route ${label}'s own model ids)`)
       .option("-w, --worktree [name]", "run inside <repo>/.worktrees/<name> (created on a branch of the same name)")
@@ -1549,23 +1557,39 @@ export function registerHarnessCommands(program: Command, addExamples: (c: Comma
       .option("--dry-run", "print the command, args and env (key masked) without minting a key")
       .option("--no-remote-control", "do not announce this session to the Ditto app (no prompts from your phone)")
       .option("--headless", "no terminal UI: run each prompt sent from the Ditto app as one turn until Ctrl+C")
+      // Set by `heyditto host` / Ditto Desktop for a cloud session.start (v1.2).
+      .addOption(new Option("--remote-start-id <uuid>", "the cloud start request this session answers").hideHelp())
       // Our own flags are recognised wherever they appear; anything else
       // (unknown flags, prompt words) is forwarded to the harness in order.
       // passThroughOptions() would stop at the first unknown arg and silently
       // forward every Ditto flag after it, so `--verbose --endpoint x` lost
       // the endpoint. `--` still forwards everything after it verbatim.
       .allowUnknownOption();
-    if (harness === "claude" || harness === "codex") {
-      cmd.option("--cliproxy [url]", "use a local CLIProxy for inference (detect EasyCLIProxyAPI, or CLIPROXY_BASE_URL/CLIPROXY_API_KEY); Ditto supplies tools and remote control");
+    if (harness === "antigravity") cmd.alias("agy");
+    if (harness === "claude" || harness === "codex" || harness === "antigravity") {
+      cmd.option(
+        "--cliproxy [url]",
+        harness === "antigravity"
+          ? "use a local CLIProxy for inference (detect EasyCLIProxyAPI, or CLIPROXY_BASE_URL/CLIPROXY_API_KEY); Ditto supplies MCP tools"
+          : "use a local CLIProxy for inference (detect EasyCLIProxyAPI, or CLIPROXY_BASE_URL/CLIPROXY_API_KEY); Ditto supplies tools and remote control",
+      );
       cmd.option("--no-cliproxy", "use the normal inference mode, overriding a resumed CLIProxy session");
     }
-    if (harness !== "codex") cmd.option("--plan", `start in plan mode (${harness === "cursor" ? "--plan" : harness === "opencode" ? "--agent plan" : "--permission-mode plan"})`);
+    if (harness !== "codex") cmd.option("--plan", `start in plan mode (${harness === "cursor" ? "--plan" : harness === "opencode" ? "--agent plan" : harness === "antigravity" ? "--mode plan" : harness === "gemini" ? "--approval-mode plan" : "--permission-mode plan"})`);
     // --mcp first, then --no-mcp: neither flag leaves the endpoint's
     // <harness>_tool_surface default in charge (commander keeps it undefined).
     cmd.option("--mcp", `attach the endpoint's tools as ${label} MCP servers, one per app (default unless the endpoint sets ${harness}_tool_surface = "router")`);
     cmd.option("--no-mcp", "keep the endpoint's tools on the router for this session (Code Mode / injected tools)");
+    if (harness === "codex" || harness === "grok" || harness === "antigravity") {
+      cmd.option("--mcp-only", `use your native ${label} subscription for inference; Ditto supplies selected MCP tools${harness === "antigravity" ? "" : " and remote control"}`);
+      cmd.option("--no-mcp-only", "use Ditto Router inference for this launch, overriding a resumed or saved native-account default");
+    }
+    if (harness === "gemini") {
+      cmd.option("--mcp-only", "use your native Gemini CLI subscription for inference (default for gemini); Ditto supplies selected MCP tools and remote control");
+    }
     if (harness === "claude") {
       cmd.option("--no-hooks", "leave out the Claude Code hooks this repository's .ditto profile declares (claude_hooks)");
+      cmd.option("--auto-mode-classifier <model>", "with --cliproxy: dedicated CLIProxy model id for Auto Mode permission checks, used only when the proxy lists it (default: DITTO_AUTO_MODE_CLASSIFIER, else Claude Code's own classifier model)");
       cmd.option("--mcp-only", "use your native Claude Code account for inference; Ditto supplies only selected MCP tools and remote control");
       cmd.option("--no-mcp-only", "use Ditto Router inference for this launch, overriding the saved native-account default");
       cmd.addOption(new Option("--remote-transport <transport>", "remote prompt delivery: CLI terminal bridge (default) or MCP Channels (native account only, research preview)").choices(["cli", "channels"]));
@@ -1582,7 +1606,7 @@ export function registerHarnessCommands(program: Command, addExamples: (c: Comma
   heyditto ${harness} -p "summarize this repo" ${machineFlag(harness)}
   heyditto ${harness} --resume              ${harness === "claude" ? "pick a session to reopen (type words to search)" : "reopen the last session in its thread"}${harness === "claude" ? `
   heyditto claude --resume "Ditto Review quality and UX"   resume by title, as claude --resume prints it` : ""}
-${harness === "cursor" || harness === "opencode" ? "" : `  heyditto ${harness} --headless               keep the session reachable from the app without a terminal UI
+${harness === "cursor" || harness === "opencode" || harness === "antigravity" ? "" : `  heyditto ${harness} --headless               keep the session reachable from the app without a terminal UI
   heyditto ${harness} --no-remote-control      keep this session local only
 `}  heyditto ${harness} -- --verbose             forward flags to ${harness}
   (see also: heyditto ${other})`,
@@ -1784,6 +1808,25 @@ export function printAgentThreads(out: { threads?: { id: string; title?: string;
   );
 }
 
+/** get_agent_thread result: answered exchanges, newest first. */
+export interface AgentThreadResult {
+  thread_id: string;
+  url?: string;
+  next_cursor?: string;
+  exchanges?: { timestamp?: string; pair_id: string; message?: string; answer?: string; note?: string }[];
+}
+
+export function printAgentThread(out: AgentThreadResult): void {
+  const exchanges = out.exchanges ?? [];
+  if (exchanges.length === 0) process.stdout.write("No answered exchanges.\n");
+  for (const e of exchanges) {
+    const when = e.timestamp ? ` (${e.timestamp})` : "";
+    process.stdout.write(`## ${e.pair_id}${when}\n\n${terminalSafe(e.message, Infinity)}\n\n${terminalSafe(e.answer || e.note, Infinity) || "No text answer."}\n\n`);
+  }
+  if (out.next_cursor) process.stdout.write(`Older exchanges: --cursor ${out.next_cursor}\n`);
+  if (out.url) process.stdout.write(`Thread: ${out.url}\n`);
+}
+
 /** send_message_to_agent / get_agent_message result. */
 export interface AgentMessageResult {
   message_id: string;
@@ -1822,4 +1865,152 @@ export function printAgentMessage(out: AgentMessageResult): number {
   process.stdout.write(`${out.status}${out.instructions ? `: ${out.instructions}` : ""}\n`);
   if (out.url) process.stdout.write(`${out.url}\n`);
   return 0;
+}
+
+/** One agent's outcome from `heyditto agents archive|restore` (update_agent). */
+export interface AgentStatusChange {
+  agent: string;
+  ok: boolean;
+  name?: string;
+  status?: string;
+  note?: string;
+  error?: string;
+}
+
+/** Reads one update_agent reply: the agent's detail on success, the tool's message on error. */
+export function agentStatusChange(agent: string, isError: boolean, text: string): AgentStatusChange {
+  if (isError) return { agent, ok: false, error: text };
+  try {
+    const d = JSON.parse(text) as { id?: string; name?: string; status?: string; note?: string };
+    return { agent: d.id || agent, ok: true, name: d.name, status: d.status, note: d.note };
+  } catch {
+    return { agent, ok: true, note: text };
+  }
+}
+
+/** Text output for archive/restore: one line per agent, errors on stderr. */
+export function printAgentStatusChanges(verb: "archive" | "restore", results: AgentStatusChange[]): void {
+  const done = verb === "archive" ? "archived" : "restored";
+  for (const r of results) {
+    if (!r.ok) {
+      process.stderr.write(`error: ${r.agent}: ${r.error}\n`);
+      continue;
+    }
+    const unchanged = r.note?.includes("nothing changed");
+    process.stdout.write(`${unchanged ? "unchanged" : done}\t${r.agent}\t${r.name ?? ""}\n`);
+  }
+  const failed = results.filter((r) => !r.ok).length;
+  if (results.length > 1) {
+    process.stdout.write(`${results.length - failed} of ${results.length} ${done}${failed ? `, ${failed} failed` : ""}\n`);
+  }
+}
+
+export interface AgentMoveOptions {
+  to?: string;
+  space?: string;
+  output?: string;
+}
+
+export interface AgentMoveDeps {
+  moveChatAgent?: typeof moveChatAgent;
+  stdout?: (text: string) => void;
+}
+
+export function formatAgentMoveText(result: ChatAgentMoveResult, targetLabel: string): string {
+  const agent = result.agent;
+  const label = agent?.name && agent.name !== agent.id
+    ? `${terminalSafe(agent.name)} (${terminalSafe(agent.id)})`
+    : terminalSafe(agent?.id ?? "");
+  const dest = targetLabel === "main"
+    ? "your personal space (main)"
+    : agent?.kgId && agent.kgId !== targetLabel
+      ? `${terminalSafe(targetLabel)} (${terminalSafe(agent.kgId)})`
+      : terminalSafe(targetLabel);
+  const lines = [`Moved agent ${label} to ${dest}.`];
+  const m = result.moved;
+  if (m) {
+    const parts: string[] = [];
+    if (m.threads) parts.push(`${m.threads} thread(s)`);
+    if (m.pairs) parts.push(`${m.pairs} memory pair(s)`);
+    if (m.artifacts) parts.push(`${m.artifacts} file(s)`);
+    if (m.jobs) parts.push(`${m.jobs} job(s)`);
+    if (m.subjectsMoved) parts.push(`${m.subjectsMoved} memory subject(s)`);
+    if (m.subjectsCloned) parts.push(`${m.subjectsCloned} memory subject(s) cloned`);
+    if (m.endpoints) parts.push(`${m.endpoints} endpoint(s)`);
+    if (m.keys) parts.push(`${m.keys} key(s)`);
+    if (m.agents) parts.push(`${m.agents} agent(s)`);
+    if (parts.length > 0) {
+      lines.push(`  Moved: ${parts.join(", ")}`);
+    }
+  }
+  return `${lines.join("\n")}\n`;
+}
+
+/**
+ * `heyditto agents move <agent> --to <space> [--space <from-space>]`
+ *
+ * Resolves `<agent>` by id or name (in `--space` if given), resolves `--to`
+ * and `--space` via `list_spaces` when they are Space aliases (with `"main"` ->
+ * `""`), and calls `POST /api/v5/chat-agents/{agent_id}/move`.
+ */
+export async function cmdAgentMove(
+  rawAgent: string,
+  options: AgentMoveOptions,
+  withMcp: WithMcp,
+  deps?: AgentMoveDeps,
+): Promise<void> {
+  const agentRef = rawAgent.trim();
+  if (!agentRef) throw new Error("agents move: <agent> must not be empty");
+  if (agentRef.toLowerCase() === "main") {
+    throw new Error("agents move: the Main Agent cannot be moved");
+  }
+  const toRaw = options.to?.trim();
+  if (!toRaw) {
+    throw new Error("agents move: --to <space> is required (pass a space alias, kgId, or \"main\")");
+  }
+  if (options.space !== undefined && !options.space.trim()) {
+    throw new Error("agents move: --space must not be empty");
+  }
+  const fromRaw = options.space?.trim();
+
+  const { agentId, srcKg, targetKg, targetLabel } = await withMcp(async (call) => {
+    let cachedListSpaces: Promise<{ isError: boolean; text: string }> | undefined;
+    const cachedCall: typeof call = (name, args) => {
+      if (name === "list_spaces" && Object.keys(args).length === 0) {
+        return (cachedListSpaces ??= call(name, args));
+      }
+      return call(name, args);
+    };
+    const resolvedSrc = fromRaw ? await resolveSpaceKgId(cachedCall, { space: fromRaw }) : undefined;
+    const resolvedTarget = await resolveSpaceKgId(cachedCall, { space: toRaw });
+    const srcKgVal = resolvedSrc?.kgId ?? "";
+    const targetKgVal = resolvedTarget?.kgId ?? "";
+    if (srcKgVal === targetKgVal) {
+      throw new Error(
+        targetKgVal
+          ? `agents move: agent is already in space "${terminalSafe(resolvedTarget?.alias ?? targetKgVal)}"`
+          : "agents move: agent is already in your personal space (main)",
+      );
+    }
+    const resolvedAgent = await resolveAgentReference(cachedCall, agentRef, resolvedSrc?.agentSpace);
+    if (resolvedAgent.id.toLowerCase() === "main") {
+      throw new Error("agents move: the Main Agent cannot be moved");
+    }
+    return {
+      agentId: resolvedAgent.id,
+      srcKg: srcKgVal || undefined,
+      targetKg: targetKgVal,
+      targetLabel: resolvedTarget?.alias || (targetKgVal || "main"),
+    };
+  });
+
+  const move = deps?.moveChatAgent ?? moveChatAgent;
+  const stdout = deps?.stdout ?? ((text: string) => { process.stdout.write(text); });
+  const result = await move(agentId, targetKg, srcKg);
+
+  if (isJSON(options)) {
+    stdout(`${terminalSafeJSON(result)}\n`);
+    return;
+  }
+  stdout(formatAgentMoveText(result, targetLabel));
 }

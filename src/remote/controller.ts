@@ -11,6 +11,7 @@ import type {
   CheckpointRequestFrame,
   CommandEntry,
   HarnessName,
+  RemoteAnnounceExtras,
   PromptAnswerFrame,
   PromptRequestFrame,
   SessionMode,
@@ -41,10 +42,12 @@ export interface RemoteSessionContext {
   /** Upper bound for waiting on a missing Claude Stop hook; tests can shorten it. */
   hookCompletionTimeoutMs?: number;
   hostOptions?: Partial<HostClientOptions>;
+  /** v1.2 announce fields: the start request, model and inference route. */
+  announce?: RemoteAnnounceExtras;
 }
 
 export function harnessName(harness: Harness): HarnessName {
-  return harness === "claude" ? "claude-code" : harness === "grok" ? "grok" : "codex";
+  return harness === "claude" ? "claude-code" : harness;
 }
 
 interface PendingPrompt extends Omit<PromptRequestFrame, "type"> {
@@ -120,7 +123,7 @@ export class RemoteSession {
       baseUrl: ctx.baseUrl,
       apiKey: ctx.apiKey,
       capabilities: {
-        harnesses: ["claude-code", "codex", "grok"],
+        harnesses: ["claude-code", "codex", "grok", "gemini"],
         attachments: true,
         headless: true,
         teleport: Boolean(ctx.checkpoint),
@@ -155,6 +158,7 @@ export class RemoteSession {
   async start(): Promise<boolean> {
     const ok = await this.host.start();
     this.host.announce({
+      ...this.ctx.announce,
       sessionId: this.ctx.sessionId,
       harness: harnessName(this.ctx.harness),
       cwd: this.ctx.cwd,
@@ -181,7 +185,7 @@ export class RemoteSession {
       this.stopTask = this.host.closeAfterFinals().then(() => undefined);
     } else {
       this.host.close();
-      this.stopTask = Promise.resolve();
+      this.stopTask = this.host.waitForPendingWrites();
     }
     return this.stopTask;
   }
@@ -414,6 +418,20 @@ export class RemoteSession {
           if (payload.tool_name === "ask_user_question") this.requestQuestion(payload.tool_input);
           return;
         case "Stop":
+          this.turnEnded();
+          return;
+        default:
+          return;
+      }
+    }
+    if (event.source === "gemini") {
+      const name = String(payload.hook_event_name ?? payload.hookEventName ?? event.event);
+      switch (name) {
+        case "BeforeAgent":
+          this.clearPending();
+          this.host.status(this.ctx.sessionId, "running");
+          return;
+        case "AfterAgent":
           this.turnEnded();
           return;
         default:
@@ -708,7 +726,10 @@ export class RemoteSession {
         this.host.send({ type: "turn.started", turnId });
         release();
         const exitCode = await turn.exit;
-        this.finish(turnId, { exitCode, ...(active.interrupted ? { interrupted: true } : {}) });
+        this.finish(turnId, {
+          exitCode,
+          ...(active.interrupted ? { interrupted: true } : exitCode === 0 && turn.response ? { response: turn.response } : {}),
+        });
       } else {
         this.finish(turnId, { error: "no harness attached" });
       }

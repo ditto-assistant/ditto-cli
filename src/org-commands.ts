@@ -6,8 +6,10 @@ import {
   createMCPConnection,
   deleteMCPConnection,
   type EndpointTool,
+  type InferenceEndpoint,
   listCompanies,
   listCompanyMembers,
+  listEndpoints,
   setCompanyMemberRole,
   listEndpointTools,
   listMCPConnections,
@@ -16,11 +18,19 @@ import {
   rejectToolApproval,
   resolveCompany,
   startMCPOAuth,
+  completeMCPOAuthPaste,
+  apiBase,
+  type MCPOAuthStart,
   type ToolApproval,
   updateMCPConnection,
 } from "./api.js";
+import { createInterface } from "node:readline/promises";
 import { openInBrowser } from "./browser.js";
+import { startLoopbackRelay } from "./oauth-loopback.js";
+import { cmdMCPRefresh } from "./mcp-refresh-command.js";
+import { addProfileOption } from "./profiles.js";
 import { readStoredAuth, updateStoredAuth } from "./store.js";
+import { resolveMcpEndpoint } from "./tools-commands.js";
 
 /**
  * Organizations, tool servers and approvals.
@@ -104,15 +114,21 @@ async function resolveScope(options: ScopeOptions): Promise<Company | undefined>
 
 async function requireOrg(options: ScopeOptions): Promise<Company> {
   const company = await resolveScope(options);
-  if (!company) {
-    throw new Error(
-      "this command acts on an organization.\n\n" +
-        "  Pass: --org <slug>\n" +
-        "  Or:   heyditto orgs use <slug>   (remember it)\n" +
-        "  See:  heyditto orgs             (the ones you belong to)\n",
-    );
-  }
-  return company;
+  if (company) return company;
+  const companies = await listCompanies();
+  if (companies.length === 1) return companies[0]!;
+  const header =
+    companies.length > 1
+      ? `this command acts on an organization, and you belong to several (${companies.map((c) => c.slug).join(", ")}).`
+      : "this command acts on an organization, and you are not a member of any organization.";
+  throw new Error(
+    `${header}\n\n` +
+      "  Pass: --org <slug>\n" +
+      "  Or:   heyditto orgs use <slug>   (remember it)\n" +
+      "  See:  heyditto orgs             (the ones you belong to)\n\n" +
+      "Looking for connected-app MCP tools on your endpoint (Google Drive, Gmail, Jira, etc.)?\n" +
+      "  Run:  heyditto tools\n",
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -346,25 +362,136 @@ export async function cmdMCPAdd(
 
 export async function cmdMCPConnect(
   server: string,
-  options: ScopeOptions & { noBrowser?: boolean },
+  options: ScopeOptions & { noBrowser?: boolean; browser?: boolean },
 ): Promise<void> {
+  // Commander maps --no-browser to `browser: false`.
+  const noBrowser = options.noBrowser === true || options.browser === false;
   const company = await requireOrg(options);
   const { servers } = await listMCPConnections(company.id);
   const connection = findConnection(servers, server);
-  const url = await startMCPOAuth(connection.id);
-  if (!url) throw new Error("the server did not return an authorization URL");
+  // Offer a loopback port only when the browser opens on this machine: some
+  // authorization servers accept only loopback redirects, and Ditto's backend
+  // decides (per connector, in Backroom) whether this flow uses one.
+  const interactive = !isJSON(options) && !noBrowser;
+  const relay = interactive ? await startLoopbackRelay(apiBase()).catch(() => undefined) : undefined;
+  let start: MCPOAuthStart;
+  try {
+    start = await startMCPOAuth(connection.id, { loopbackPort: relay?.port, companyId: company.id });
+  } catch (err) {
+    relay?.close();
+    throw err;
+  }
+  if (start.redirectMode !== "loopback") relay?.close();
+  const url = start.authorizationUrl;
+  if (!url) {
+    relay?.close();
+    throw new Error("the server did not return an authorization URL");
+  }
+  if (start.redirectMode === "loopback" && relay) {
+    const state = authorizationState(url);
+    if (!state) {
+      relay.close();
+      throw new Error("the server's authorization URL has no state; run the connect command again");
+    }
+    relay.expectState(state);
+  }
   if (isJSON(options)) {
-    writeJSON({ authorizationUrl: url });
+    writeJSON({
+      authorizationUrl: url,
+      redirectMode: start.redirectMode,
+      redirectUri: start.redirectUri,
+      // A paste flow finishes with the address the browser lands on.
+      ...(start.redirectMode === "paste"
+        ? { next: `heyditto mcp complete '<address the browser landed on>' --org ${company.slug}` }
+        : {}),
+    });
     return;
   }
   process.stderr.write(`Open this to sign in to ${connection.name}:\n\n  ${url}\n\n`);
-  if (!options.noBrowser) openInBrowser(url);
+  if (!noBrowser) openInBrowser(url);
+  if (start.redirectMode === "loopback" && relay) {
+    process.stderr.write("Waiting for you to approve in the browser (up to 10 minutes)...\n");
+    const outcome = await relay.done;
+    if (outcome === "relayed") {
+      process.stderr.write(`Finished in the browser. Check it with: heyditto mcp list --org ${company.slug}\n`);
+    } else {
+      process.stderr.write(`Stopped waiting. Run: heyditto mcp connect ${connection.name} --org ${company.slug}\n`);
+    }
+    return;
+  }
+  if (start.redirectMode === "paste") {
+    await finishPastedMCPOAuth(company.id);
+    process.stderr.write(`Check it with: heyditto mcp list --org ${company.slug}\n`);
+    return;
+  }
   // Deliberately not polling. The authorization completes in a browser that may
   // not be on this machine, and a CLI that sits there spinning is worse than
   // one that tells you how to check.
   process.stderr.write(
     `When you have finished, check it with: heyditto mcp list --org ${company.slug}\n`,
   );
+}
+
+/** The `state` an authorization URL carries, or "" when it has none. */
+function authorizationState(authorizationUrl: string): string {
+  try {
+    return new URL(authorizationUrl).searchParams.get("state") ?? "";
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * Finishes a paste-mode sign-in non-interactively (for scripts and --json):
+ * `heyditto mcp complete '<address>' --org <slug>`.
+ */
+export async function cmdMCPComplete(address: string, options: ScopeOptions): Promise<void> {
+  const company = await requireOrg(options);
+  const pasted = address.trim();
+  if (!pasted) throw new Error("give the address your browser landed on after approving");
+  const result = await completeMCPOAuthPaste(pasted, { companyId: company.id });
+  if (isJSON(options)) {
+    writeJSON(result);
+    if (!result.success) process.exitCode = 1;
+    return;
+  }
+  if (!result.success) throw new Error(result.message || "the sign-in could not be finished");
+  process.stderr.write(`Connected. Check it with: heyditto mcp list --org ${company.slug}\n`);
+}
+
+/**
+ * The browser lands on http://127.0.0.1:<port>/callback, which cannot load on
+ * that machine. The person pastes that address here and Ditto finishes.
+ */
+async function finishPastedMCPOAuth(companyId: string): Promise<void> {
+  process.stderr.write(
+    "After you approve, your browser will show a page that can't load. Copy that page's address and paste it here.\n",
+  );
+  const rl = createInterface({ input: process.stdin, output: process.stderr });
+  let pasted: string;
+  // Input that ends before an address arrives (EOF) closes the interface;
+  // depending on the Node version the question then rejects with an
+  // AbortError or never settles. Either way it is an empty answer.
+  const inputEnded = new Promise<string>((resolve) => rl.once("close", () => resolve("")));
+  try {
+    pasted = (await Promise.race([rl.question("Address: "), inputEnded])).trim();
+  } catch (err) {
+    if (err instanceof Error && err.name === "AbortError") {
+      pasted = "";
+    } else {
+      throw err;
+    }
+  } finally {
+    rl.close();
+  }
+  if (!pasted) {
+    throw new Error(
+      "no address pasted; run the connect command again, or finish with: heyditto mcp complete '<address>'",
+    );
+  }
+  const result = await completeMCPOAuthPaste(pasted, { companyId });
+  if (!result.success) throw new Error(result.message || "the sign-in could not be finished");
+  process.stderr.write("Connected.\n");
 }
 
 export async function cmdMCPRemove(server: string, options: ScopeOptions): Promise<void> {
@@ -411,11 +538,79 @@ function toolFlags(tool: EndpointTool, selected: Set<string>): string {
   return flags.join(", ");
 }
 
+async function resolveEndpointForTools(
+  endpointRef: string | undefined,
+  options: ScopeOptions,
+): Promise<InferenceEndpoint> {
+  const ref = endpointRef?.trim();
+  if (!ref) {
+    if (options.org?.trim()) {
+      const company = await resolveCompany(options.org);
+      const { endpoints } = await listEndpoints();
+      const scoped = endpoints.filter((e) => e.companyId === company.id);
+      if (scoped.length === 1) return scoped[0]!;
+      const available = scoped.map((e) => e.slug).join(", ");
+      throw new Error(
+        scoped.length === 0
+          ? `organization "${company.slug}" has no inference endpoints.`
+          : `organization "${company.slug}" has several endpoints (${available}); pass an endpoint slug or id.`,
+      );
+    }
+    return (await resolveMcpEndpoint()).endpoint;
+  }
+
+  const { endpoints } = await listEndpoints();
+  let pool = endpoints;
+  let scopeLabel = "";
+  if (options.org?.trim()) {
+    const company = await resolveCompany(options.org);
+    pool = endpoints.filter((e) => e.companyId === company.id);
+    scopeLabel = ` in organization "${company.slug}"`;
+  }
+
+  // Exact UUID / id match is always unambiguous.
+  const exactId = pool.find((e) => e.id === ref);
+  if (exactId) return exactId;
+
+  const lower = ref.toLowerCase();
+  const findMatches = (list: InferenceEndpoint[]): InferenceEndpoint[] => {
+    const exactSlug = list.filter((e) => e.slug === ref);
+    if (exactSlug.length > 0) return exactSlug;
+    const ciSlugOrId = list.filter(
+      (e) => e.slug.toLowerCase() === lower || e.id.toLowerCase() === lower,
+    );
+    if (ciSlugOrId.length > 0) return ciSlugOrId;
+    return list.filter((e) => (e.name ?? "").trim().toLowerCase() === lower);
+  };
+
+  let matches = findMatches(pool);
+  if (matches.length > 1 && !options.org?.trim()) {
+    const defaultCompany = await resolveScope(options);
+    if (defaultCompany) {
+      const narrowed = matches.filter((e) => e.companyId === defaultCompany.id);
+      if (narrowed.length === 1) matches = narrowed;
+    }
+  }
+  if (matches.length === 1) return matches[0]!;
+  if (matches.length > 1) {
+    const choices = matches.map((e) => `${e.slug} (${e.id})`).join(", ");
+    throw new Error(
+      `endpoint "${ref}" is ambiguous (${choices}); pass --org <slug> or the endpoint id.`,
+    );
+  }
+
+  const available = pool.map((e) => e.slug).join(", ");
+  throw new Error(
+    `no endpoint named "${ref}"${scopeLabel}. Available: ${available || "(none — create one with `heyditto endpoints create`)"}`,
+  );
+}
+
 export async function cmdMCPTools(
-  endpoint: string,
+  endpoint: string | undefined,
   options: ScopeOptions & { all?: boolean },
 ): Promise<void> {
-  const catalog = await listEndpointTools(endpoint);
+  const resolved = await resolveEndpointForTools(endpoint, options);
+  const catalog = await listEndpointTools(resolved.id);
   if (isJSON(options)) {
     writeJSON(catalog);
     return;
@@ -634,6 +829,13 @@ A connection belongs to the organization, not to you: managers administer it
 and the organization's endpoints execute its tools. Personal connections live
 in the Ditto app under Settings -> Agent tools.
 
+To discover, inspect, or call connected-app MCP tools from the shell
+(Google Drive, Gmail, Google Docs, Jira, Backroom, etc.), use \`heyditto tools\`:
+  heyditto tools                        list connected MCP servers on your endpoint
+  heyditto tools list [server]          list tools on a server (or across all)
+  heyditto tools describe <srv> <tool>  inspect a tool's parameters and JSON schema
+  heyditto tools call <srv> <tool> ...  invoke a tool directly (supports --download)
+
 Anything a server marks as destructive is held for an owner or admin instead of
 running. See \`heyditto approvals\`.`,
     );
@@ -644,8 +846,8 @@ running. See \`heyditto approvals\`.`,
       .addOption(orgOption())
       .addOption(outputOption())
       .action(cmdMCPList),
-    `  heyditto mcp --org omni-aura
-  heyditto orgs use omni-aura && heyditto mcp`,
+    `  heyditto mcp --org acme
+  heyditto orgs use acme && heyditto mcp`,
   );
   addExamples(
     mcp
@@ -663,7 +865,7 @@ running. See \`heyditto approvals\`.`,
       .addOption(orgOption())
       .addOption(outputOption())
       .action(cmdMCPAdd),
-    `  heyditto mcp add Linear https://mcp.linear.app/mcp --org omni-aura
+    `  heyditto mcp add Linear https://mcp.linear.app/mcp --org acme
   # "-" reads the secret from stdin, keeping it out of shell history and out of
   # the process table. Prefer it for anything bearer-shaped.
   printf %s "$TOKEN" | heyditto mcp add Internal https://tools.internal/mcp --auth headers --header "Authorization: -"`,
@@ -677,8 +879,18 @@ running. See \`heyditto approvals\`.`,
       .addOption(orgOption())
       .addOption(outputOption())
       .action(cmdMCPConnect),
-    `  heyditto mcp connect Linear --org omni-aura
+    `  heyditto mcp connect Linear --org acme
   heyditto mcp connect Linear --no-browser`,
+  );
+  addExamples(
+    mcp
+      .command("complete")
+      .description("finish a sign-in that asked you to paste the address your browser landed on")
+      .argument("<address>", "the http://127.0.0.1:.../callback?... address from the browser")
+      .addOption(orgOption())
+      .addOption(outputOption())
+      .action(cmdMCPComplete),
+    `  heyditto mcp complete 'http://127.0.0.1:53682/callback?code=...&state=...' --org acme`,
   );
   mcp
     .command("remove")
@@ -707,14 +919,31 @@ running. See \`heyditto approvals\`.`,
     );
   addExamples(
     mcp
-      .command("tools")
-      .description("what one endpoint can call, resolved from the endpoint")
-      .argument("<endpoint>", "endpoint id")
-      .option("--all", "include tools the endpoint could reach but has not selected")
+      .command("refresh")
+      .description("re-query tools/list on one or all custom MCP servers (personal or organization)")
+      .argument("[server]", "custom MCP server name, prefix, or id (omit with --all)")
+      .option("--all", "refresh all enabled custom MCP servers in scope")
+      .option("--personal", "limit to your personal custom MCP servers")
+      .option("--json", "print machine-readable JSON output")
       .addOption(orgOption())
       .addOption(outputOption())
-      .action(cmdMCPTools),
-    `  heyditto mcp tools 0f1e2d3c-...
+      .action(cmdMCPRefresh),
+    `  heyditto mcp refresh linear
+  heyditto mcp refresh Linear --org acme
+  heyditto mcp refresh --all --personal --json`,
+  );
+  addExamples(
+    addProfileOption(
+      mcp
+        .command("tools")
+        .description("what one endpoint can call, resolved from the endpoint")
+        .argument("[endpoint]", "endpoint slug, name, or id (default: active endpoint)")
+        .option("--all", "include tools the endpoint could reach but has not selected")
+        .addOption(orgOption())
+        .addOption(outputOption())
+        .action(cmdMCPTools),
+    ),
+    `  heyditto mcp tools my-endpoint
   heyditto mcp tools 0f1e2d3c-... --all --output json`,
   );
 
@@ -743,7 +972,7 @@ sandboxed script that made the call.`,
       .addOption(outputOption())
       .action(cmdApprovals),
     `  heyditto approvals
-  heyditto approvals --org omni-aura
+  heyditto approvals --org acme
   heyditto approvals --endpoint 0f1e2d3c-... --output json`,
   );
   addExamples(
@@ -757,7 +986,7 @@ sandboxed script that made the call.`,
       .addOption(outputOption())
       .action(cmdApprovalAllow),
     `  heyditto approvals allow 6f0c...
-  heyditto approvals allow --request req-1 --org omni-aura`,
+  heyditto approvals allow --request req-1 --org acme`,
   );
   approvals
     .command("deny")

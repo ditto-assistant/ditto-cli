@@ -638,3 +638,95 @@ test("a launch attaches the profile's Stop hook; --no-hooks and another endpoint
     stub.close();
   }
 });
+
+test("repo apply persists upstream_pool with key_strategy, key_labels, concurrency, openrouter_provider, and is idempotent", async () => {
+  const stub = await startStub();
+  const REVIEW_PROFILE = `managed = true
+name = "review"
+slug = "ditto-review"
+model = "z-ai/glm-5.3-flash"
+[settings]
+owner = "@omniaura"
+billing_mode = "byok"
+reasoning_effort = "low"
+failover = { enabled = true, max_cost_usd = 0.25 }
+
+[settings.upstream_pool]
+enabled = true
+key_strategy = "drain"
+fallback_to_ditto = false
+
+[[settings.upstream_pool.legs]]
+provider = "danilabs-batch"
+weight = 75
+batch_wait_seconds = 240
+concurrency = { initial = 16, ceiling = 32 }
+
+[[settings.upstream_pool.legs]]
+provider = "impala"
+weight = 12
+requests_per_minute = 300
+key_labels = ["impala-primary", "impala-backup"]
+
+[[settings.upstream_pool.legs]]
+provider = "gm"
+billing = "byok"
+weight = 12
+
+[[settings.upstream_pool.legs]]
+provider = "openrouter"
+billing = "byok"
+weight = 1
+overflow = true
+openrouter_provider = { order = ["Fireworks", "Wafer", "DeepInfra"], allow_fallbacks = true }
+`;
+  const dir = await repo({ ".ditto/config.toml": CONFIG, ".ditto/endpoints/review.toml": REVIEW_PROFILE });
+  try {
+    const out = await run(["repo", "apply"], stub.base, dir);
+    assert.equal(out.status, 0, out.stderr);
+    assert.equal(stub.writes.length, 1);
+    const body = stub.writes[0].body;
+    assert.equal(body.billingMode, "byok");
+    assert.equal(body.providerOptions.reasoning_effort, "low");
+    assert.deepEqual(body.upstreamPool, {
+      enabled: true,
+      keyStrategy: "drain",
+      fallbackToDitto: false,
+      legs: [
+        { provider: "danilabs-batch", weight: 75, batchWaitSeconds: 240, concurrency: { initial: 16, ceiling: 32 } },
+        { provider: "impala", weight: 12, requestsPerMinute: 300, keyLabels: ["impala-primary", "impala-backup"] },
+        { provider: "gm", billing: "byok", weight: 12 },
+        { provider: "openrouter", billing: "byok", weight: 1, overflow: true, openRouterProvider: { order: ["Fireworks", "Wafer", "DeepInfra"], allowFallbacks: true } },
+      ],
+    });
+    const again = await run(["repo", "apply"], stub.base, dir);
+    assert.equal(again.status, 0, again.stderr);
+    assert.equal(stub.writes.length, 1, "second apply must be a no-op");
+  } finally {
+    stub.close();
+  }
+});
+
+test("repo apply rejects invalid upstream_pool definitions and secret literals inside legs", async () => {
+  const stub = await startStub();
+  try {
+    const badStrategy = `managed = true\nname = "a"\n[settings.upstream_pool]\nenabled = true\nkey_strategy = "round_robin"\n[[settings.upstream_pool.legs]]\nprovider = "anthropic"\nweight = 100\n`;
+    const r1 = await run(["repo", "apply"], stub.base, await repo({ ".ditto/config.toml": CONFIG, ".ditto/endpoints/a.toml": badStrategy }));
+    assert.notEqual(r1.status, 0);
+    assert.match(r1.stderr, /key_strategy/);
+
+    const fallbackOnlyPool = `managed = true\nname = "b"\n[settings.upstream_pool]\nenabled = true\n[[settings.upstream_pool.legs]]\nprovider = "openrouter"\nweight = 1\nfallback_only = true\n`;
+    const r2 = await run(["repo", "apply"], stub.base, await repo({ ".ditto/config.toml": CONFIG, ".ditto/endpoints/b.toml": fallbackOnlyPool }));
+    assert.notEqual(r2.status, 0);
+    assert.match(r2.stderr, /primary/);
+
+    const secretLeak = `managed = true\nname = "c"\n[settings.upstream_pool]\nenabled = true\n[[settings.upstream_pool.legs]]\nprovider = "anthropic"\nweight = 100\napi_key = "sk-ant-literal"\n`;
+    const r3 = await run(["repo", "apply"], stub.base, await repo({ ".ditto/config.toml": CONFIG, ".ditto/endpoints/c.toml": secretLeak }));
+    assert.notEqual(r3.status, 0);
+    assert.match(r3.stderr, /credential|secret:\/\//);
+
+    assert.equal(stub.writes.length, 0);
+  } finally {
+    stub.close();
+  }
+});

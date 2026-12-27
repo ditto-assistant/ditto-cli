@@ -18,6 +18,8 @@ import {
   type Source,
   defaults,
 } from "./types.js";
+import { billingConfig } from "./workflow-billing.js";
+import { checkSecretText, loadWorkflows } from "./workflows.js";
 
 /** A single, user-fixable problem in a `.ditto/` document. Mirrors Go's ValidationError. */
 export class DittoConfigError extends Error {
@@ -49,6 +51,30 @@ type Table = Record<string, unknown>;
 
 const TOP_LEVEL = new Set(["repository", "teleport", "environment", "tasks", "policy"]);
 
+/**
+ * Tables read by the Ditto backend rather than by this tool. They are
+ * validated here so a typo fails locally, but are not part of the effective
+ * config (or its digest): `[review]` is read by Ditto Review from the default
+ * branch on GitHub.
+ */
+const SERVER_TABLES = new Set(["review", "pentest", "workflow", "vault"]);
+
+/** `[review] updates`: "live" (default) or "final_only" (FB-133). */
+export const REVIEW_UPDATES = new Set(["live", "final_only"]);
+
+/** `[pentest] mode`: fail-closed sandbox, staging, or read-only prod verification mode. */
+export const PENTEST_MODES = new Set(["local_sandbox", "authorized_staging", "authorized_prod_readonly"]);
+
+/** `[pentest] fault_modes`: supported adversarial fault conditions. */
+export const PENTEST_FAULT_MODES = new Set([
+  "inputs",
+  "fault_injection",
+  "simulated_env",
+  "concurrency",
+  "tool_api_misuse",
+  "authz_boundary",
+]);
+
 /** TOML snake_case keys → the camelCase field names used by the JSON schema and the Go types. */
 const KEY_MAP: Record<string, string> = {
   default_endpoint: "defaultEndpoint",
@@ -71,6 +97,19 @@ const KNOWN_KEYS: Record<string, Set<string>> = {
   tasks: new Set(["setup", "build", "test", "lint", "dev"]),
   policy: new Set(["repair"]),
   "policy.repair": new Set(["max_attempts", "install_only"]),
+  review: new Set(["updates"]),
+  pentest: new Set([
+    "enabled",
+    "mode",
+    "authorized_targets",
+    "fault_modes",
+    "memory_space_kg_id",
+    "max_minutes",
+    "max_runs",
+    "scaffold_pr",
+    "scaffold_dir",
+    "stubs",
+  ]),
 };
 
 const ENDPOINT_KEYS = new Set(["managed", "name", "slug", "description", "model", "fallbacks", "settings"]);
@@ -104,6 +143,12 @@ export async function loadDittoConfig(repoDir: string, opts: LoadOptions = {}): 
       throw new DittoConfigError(`invalid TOML: ${(err as Error).message}`, file);
     }
     checkKnownKeys(file, doc);
+    if ("workflow" in doc || "vault" in doc) {
+      if (l.layer !== "repo") throw new DittoConfigError("workflow billing and vault references belong in the repository config.toml", file);
+      billingConfig(doc, file, checkSecretText);
+      delete doc.workflow;
+      delete doc.vault;
+    }
     if (l.layer !== "local") {
       if (!("version" in doc)) throw new DittoConfigError("missing; set version = 1", file, "version");
       if (doc.version !== DITTO_CONFIG_VERSION) {
@@ -130,14 +175,20 @@ export async function loadDittoConfig(repoDir: string, opts: LoadOptions = {}): 
   }
 
   const endpoints = await loadEndpoints(repoDir, sources);
+  const workflows = await loadWorkflows(repoDir, sources);
   const misePath = await resolveMise(repoDir, config.environment.miseConfig);
-  const eff: EffectiveConfig = { config, endpoints, misePath, sources, layers: contributing, warnings };
+  const eff: EffectiveConfig = { config, endpoints, workflows, misePath, sources, layers: contributing, warnings };
   validateEffective(eff);
   if (!config.repository.name) config.repository.name = slugify(path.basename(path.resolve(repoDir)));
   return eff;
 }
 
-/** Digest identical to the Go package's: sha256 of the canonical JSON of {config, endpoints, misePath}. */
+/**
+ * Digest identical to the Go package's: sha256 of the canonical JSON of
+ * {config, endpoints, misePath}. Workflows are server-side state applied by
+ * `repo apply`, not part of the environment a teleport restores, so they are
+ * deliberately left out (and the Go mirror needs no change).
+ */
 export function digest(eff: EffectiveConfig): string {
   const canon = { config: eff.config, endpoints: Object.keys(eff.endpoints).length ? eff.endpoints : undefined, misePath: eff.misePath || undefined };
   return createHash("sha256").update(canonicalJson(canon)).digest("hex");
@@ -154,8 +205,8 @@ export function summarize(eff: EffectiveConfig): DittoConfigSummary {
 
 function checkKnownKeys(file: string, doc: Table): void {
   for (const k of Object.keys(doc)) {
-    if (k !== "version" && !TOP_LEVEL.has(k)) {
-      throw new DittoConfigError("unknown top-level table (known: repository, teleport, environment, tasks, policy)", file, k);
+    if (k !== "version" && !TOP_LEVEL.has(k) && !SERVER_TABLES.has(k)) {
+      throw new DittoConfigError("unknown top-level table (known: repository, teleport, environment, tasks, policy, review, pentest, workflow, vault)", file, k);
     }
   }
   const check = (prefix: string, schemaKey: string, table: unknown): void => {
@@ -182,6 +233,62 @@ function checkKnownKeys(file: string, doc: Table): void {
   check("tasks", "tasks", doc.tasks);
   check("policy", "policy", doc.policy);
   if (isTable(doc.policy)) check("policy.repair", "policy.repair", doc.policy.repair);
+  if ("review" in doc && !isTable(doc.review)) throw new DittoConfigError("must be a table", file, "review");
+  check("review", "review", doc.review);
+  if (isTable(doc.review) && "updates" in doc.review) {
+    const v = doc.review.updates;
+    if (typeof v !== "string" || !REVIEW_UPDATES.has(v)) {
+      throw new DittoConfigError(`must be one of ${[...REVIEW_UPDATES].map((u) => JSON.stringify(u)).join(", ")}`, file, "review.updates");
+    }
+  }
+  if ("pentest" in doc && !isTable(doc.pentest)) throw new DittoConfigError("must be a table", file, "pentest");
+  check("pentest", "pentest", doc.pentest);
+  if (isTable(doc.pentest)) validatePentestTable(file, doc.pentest);
+}
+
+function validatePentestTable(file: string, table: Table): void {
+  for (const key of ["enabled", "scaffold_pr"] as const) {
+    if (key in table && typeof table[key] !== "boolean") {
+      throw new DittoConfigError("must be a boolean", file, `pentest.${key}`);
+    }
+  }
+  if ("mode" in table) {
+    const v = table.mode;
+    if (typeof v !== "string" || !PENTEST_MODES.has(v)) {
+      throw new DittoConfigError(`must be one of ${[...PENTEST_MODES].map((m) => JSON.stringify(m)).join(", ")}`, file, "pentest.mode");
+    }
+  }
+  for (const key of ["memory_space_kg_id", "scaffold_dir"] as const) {
+    if (key in table && typeof table[key] !== "string") {
+      throw new DittoConfigError("must be a string", file, `pentest.${key}`);
+    }
+  }
+  if ("max_minutes" in table) {
+    const v = table.max_minutes;
+    if (typeof v !== "number" || !Number.isInteger(v) || v < 1 || v > 45) {
+      throw new DittoConfigError("must be an integer from 1 to 45", file, "pentest.max_minutes");
+    }
+  }
+  if ("max_runs" in table) {
+    const v = table.max_runs;
+    if (typeof v !== "number" || !Number.isInteger(v) || v < 1 || v > 500) {
+      throw new DittoConfigError("must be an integer from 1 to 500", file, "pentest.max_runs");
+    }
+  }
+  for (const key of ["authorized_targets", "fault_modes", "stubs"] as const) {
+    if (!(key in table)) continue;
+    const v = table[key];
+    if (!Array.isArray(v) || v.some((item) => typeof item !== "string")) {
+      throw new DittoConfigError("must be an array of strings", file, `pentest.${key}`);
+    }
+    if (key === "fault_modes") {
+      for (const cond of v) {
+        if (!PENTEST_FAULT_MODES.has(cond)) {
+          throw new DittoConfigError(`unknown fault mode ${JSON.stringify(cond)}`, file, "pentest.fault_modes");
+        }
+      }
+    }
+  }
 }
 
 function isTable(v: unknown): v is Table {
@@ -414,13 +521,35 @@ function isReference(v: string): boolean {
   return v.startsWith(SECRET_REF_PREFIX) || (v.startsWith("${") && v.endsWith("}"));
 }
 
-function checkSecretLiterals(prefix: string, m: Record<string, unknown>): void {
+/**
+ * Settings keys that contain the word "key" by domain meaning (routing strategy,
+ * vault labels, or non-secret UUIDs), never raw provider secrets.
+ */
+const NON_SECRET_KEYS = new Set(["key_strategy", "key_labels", "key_ids", "provider_key_ids"]);
+
+export function checkSecretLiterals(prefix: string, m: Record<string, unknown>): void {
   for (const [k, v] of Object.entries(m)) {
     const field = `${prefix}.${k}`;
     if (typeof v === "string") {
-      if (SECRET_KEY_RE.test(k) && !isReference(v)) throw new DittoConfigError("looks like a credential; use a secret:// reference", undefined, field);
+      if (!NON_SECRET_KEYS.has(k) && SECRET_KEY_RE.test(k) && !isReference(v)) {
+        throw new DittoConfigError("looks like a credential; use a secret:// reference", undefined, field);
+      }
     } else if (isTable(v)) {
       checkSecretLiterals(field, v);
+    } else if (Array.isArray(v)) {
+      const inspectArray = (arr: unknown[], pathPrefix: string): void => {
+        arr.forEach((item, i) => {
+          const itemField = `${pathPrefix}[${i}]`;
+          if (isTable(item)) {
+            checkSecretLiterals(itemField, item);
+          } else if (Array.isArray(item)) {
+            inspectArray(item, itemField);
+          } else if (typeof item === "string" && !NON_SECRET_KEYS.has(k) && SECRET_KEY_RE.test(k) && !isReference(item)) {
+            throw new DittoConfigError("looks like a credential; use a secret:// reference", undefined, itemField);
+          }
+        });
+      };
+      inspectArray(v, field);
     }
   }
 }

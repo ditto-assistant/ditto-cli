@@ -1,10 +1,11 @@
 import { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { accessSync, closeSync, constants, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { accessSync, closeSync, constants, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Command, Option } from "commander";
+import { assertClassifierModelId } from "../agents/cliproxy.js";
 import { chooseEndpoint } from "../agents/launch.js";
 import { LEGACY_PROFILE, profileLabel } from "../profile-state.js";
 import { type SelectedProfile, addProfileOption, selectedProfile, setProfileOverride } from "../profiles.js";
@@ -30,6 +31,12 @@ export interface T3SetupOptions {
    * custom `--instance` provider is a deliberate choice and pins.
    */
   pin?: boolean;
+  /**
+   * CLIProxy providers only: export DITTO_AUTO_MODE_CLASSIFIER in the
+   * launcher, so every chat requests this dedicated id for Auto Mode
+   * permission checks once the proxy lists it.
+   */
+  autoModeClassifier?: string;
   /** Set by commander; read through the shared --profile hook. */
   profile?: string;
 }
@@ -41,6 +48,7 @@ export interface T3SetupPlan {
   endpoint: string;
   inference: "router" | "cliproxy";
   pin: boolean;
+  autoModeClassifier?: string;
   displayName: string;
   managedRoot: string;
   homePath: string;
@@ -76,13 +84,85 @@ function privateDirectory(target: string): void {
   mkdirSync(target, { mode: 0o700 });
 }
 
-function executable(value: string | undefined, name: string): string {
-  const found = value ?? spawnSync("which", [name], { encoding: "utf8" }).stdout?.trim();
-  if (!found || /[\r\n\0]/.test(found)) throw new Error(`Cannot locate ${name}; set --${name === "claude" ? "claude" : "heyditto"}-bin to its executable path`);
-  const resolved = userPath(found);
-  accessSync(resolved, constants.X_OK);
-  if (!statSync(resolved).isFile()) throw new Error(`${name} must be an executable file`);
-  return resolved;
+const TRANSIENT_SHIM_PATTERN = /(?:^|\/)\.cmuxterm\/cmux-cli-shims(?:\/|$)/;
+
+/**
+ * Matches ephemeral per-pane wrappers such as cmux's CLI shims that live on
+ * interactive terminal PATHs and must never be baked into a persistent T3
+ * launcher.
+ */
+export function isTransientCliShim(target: string): boolean {
+  const candidates = [target];
+  try { candidates.push(realpathSync(target)); } catch { /* Missing or unreadable target is checked as given. */ }
+  return candidates.some((candidate) => TRANSIENT_SHIM_PATTERN.test(path.sep === "\\" ? candidate.replaceAll("\\", "/") : candidate));
+}
+
+function isInsideDirectory(target: string, root: string): boolean {
+  let rootReal: string;
+  try {
+    if (!statSync(root).isDirectory()) return false;
+    rootReal = realpathSync.native(root);
+  } catch { return false; }
+  const targets = [path.resolve(target)];
+  try { targets.push(realpathSync.native(target)); } catch { /* Target already checked; ignore realpath errors. */ }
+  return targets.some((candidate) => {
+    for (let dir = path.dirname(candidate); ; dir = path.dirname(dir)) {
+      try {
+        if (realpathSync.native(dir) === rootReal) return true;
+      } catch { /* Unreadable ancestor cannot match the managed root. */ }
+      if (path.dirname(dir) === dir) return false;
+    }
+  });
+}
+
+/**
+ * Finds `name` on `envPath`, skipping transient terminal shims (e.g. cmux) and
+ * existing launchers under `managedRoot`.
+ */
+export function resolveExecutableOnPath(
+  name: string,
+  envPath: string = process.env.PATH ?? "",
+  managedRoot?: string,
+): { path?: string; skippedShim?: string } {
+  let skippedShim: string | undefined;
+  for (const entry of envPath.split(path.delimiter)) {
+    if (!entry) continue;
+    const candidate = path.resolve(entry, name);
+    try {
+      accessSync(candidate, constants.X_OK);
+      if (!statSync(candidate).isFile()) continue;
+    } catch { continue; }
+    if (isTransientCliShim(candidate)) {
+      skippedShim ??= candidate;
+      continue;
+    }
+    if (managedRoot && isInsideDirectory(candidate, managedRoot)) continue;
+    return { path: candidate };
+  }
+  return { skippedShim };
+}
+
+function executable(value: string | undefined, name: string, managedRoot?: string): string {
+  const flag = `--${name === "claude" ? "claude" : "heyditto"}-bin`;
+  if (value !== undefined) {
+    if (!value || /[\r\n\0]/.test(value)) throw new Error(`Cannot locate ${name}; set ${flag} to its executable path`);
+    const resolved = userPath(value);
+    accessSync(resolved, constants.X_OK);
+    if (!statSync(resolved).isFile()) throw new Error(`${name} must be an executable file`);
+    if (isTransientCliShim(resolved)) {
+      throw new Error(`Refusing transient cmux CLI shim for ${name}: ${resolved}; set ${flag} to the real installed executable`);
+    }
+    if (managedRoot && isInsideDirectory(resolved, managedRoot)) {
+      throw new Error(`Refusing a previously installed T3 launcher for ${name}: ${resolved}; set ${flag} to the real installed executable`);
+    }
+    return resolved;
+  }
+  const found = resolveExecutableOnPath(name, process.env.PATH ?? "", managedRoot);
+  if (found.path) return found.path;
+  if (found.skippedShim) {
+    throw new Error(`Only found transient cmux CLI shim for ${name} (${found.skippedShim}); set ${flag} to the real installed executable`);
+  }
+  throw new Error(`Cannot locate ${name}; set ${flag} to its executable path`);
 }
 
 function parseObject(raw: string, label: string): JsonObject {
@@ -118,6 +198,8 @@ export function planT3Setup(options: T3SetupOptions): T3SetupPlan {
   if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]*$/.test(endpoint)) throw new Error("Use an endpoint CLI slug or UUID with --endpoint");
   const inference = options.inference ?? "cliproxy";
   if (inference !== "router" && inference !== "cliproxy") throw new Error("--inference must be router or cliproxy");
+  const autoModeClassifier = options.autoModeClassifier === undefined ? undefined : assertClassifierModelId(options.autoModeClassifier.trim());
+  if (autoModeClassifier !== undefined && inference !== "cliproxy") throw new Error("--auto-mode-classifier applies only to --inference cliproxy");
   const instance = options.instance ?? DEFAULT_T3_INSTANCE;
   if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$/.test(instance)) throw new Error("--instance must contain letters, digits, '-' or '_' and be at most 80 characters");
   const base = userPath(options.baseDir ?? process.env.T3CODE_HOME ?? path.join(os.homedir(), ".t3"));
@@ -142,20 +224,26 @@ export function planT3Setup(options: T3SetupOptions): T3SetupPlan {
     throw new Error(`T3 provider '${instance}' already exists outside this setup; choose another --instance (no overwrite)`);
   }
   const pin = options.pin ?? instance !== DEFAULT_T3_INSTANCE;
-  const heydittoBin = executable(options.heydittoBin, "heyditto");
-  const claudeBin = executable(options.claudeBin, "claude");
+  const heydittoBin = executable(options.heydittoBin, "heyditto", managedRoot);
+  const claudeBin = executable(options.claudeBin, "claude", managedRoot);
   if (path.basename(claudeBin) !== "claude") throw new Error("--claude-bin must point to an executable named claude (a symlink is supported)");
   const help = spawnSync(heydittoBin, ["claude", "--help"], { encoding: "utf8", timeout: 15_000 });
   const required = inference === "cliproxy" ? ["--cliproxy", "--mcp", "--no-mcp-only", "--no-remote-control"] : ["--no-mcp", "--no-mcp-only", "--no-remote-control"];
   if (help.status !== 0 || required.some((flag) => !new RegExp(`(^|[\\s,])${flag}([\\s,]|$)`, "m").test(help.stdout ?? ""))) {
     throw new Error(`The selected heyditto does not support ${inference} T3 launches; update it before setup`);
   }
+  // An older heyditto would ignore the exported variable without a word.
+  if (autoModeClassifier !== undefined && !/(^|[\s,])--auto-mode-classifier([\s,]|$)/m.test(help.stdout ?? "")) {
+    throw new Error("The selected heyditto does not support --auto-mode-classifier; update it (3.18.0 or newer) before setup");
+  }
   const launcher = readFileSync(fileURLToPath(new URL("../../scripts/claude-router-launcher.sh", import.meta.url)), "utf8");
-  const digest = createHash("sha256").update(JSON.stringify({ inference, endpoint, pin, heydittoBin, claudeBin, launcher })).digest("hex").slice(0, 20);
+  // The classifier joins the digest only when set, so existing installs keep
+  // their launcher directory.
+  const digest = createHash("sha256").update(JSON.stringify({ inference, endpoint, pin, heydittoBin, claudeBin, launcher, ...(autoModeClassifier ? { autoModeClassifier } : {}) })).digest("hex").slice(0, 20);
   const versionDir = path.join(managedRoot, instance, digest);
   const supportPath = path.join(versionDir, "claude-router-launcher.sh");
   const launcherPath = path.join(versionDir, "launch");
-  const wrapper = `#!/bin/sh\n# Managed by heyditto t3 setup. No credentials are stored here.\nexport DITTO_T3_INFERENCE=${shellQuote(inference)}\nexport DITTO_T3_ENDPOINT=${shellQuote(endpoint)}\nexport DITTO_T3_ENDPOINT_MODE=${pin ? "pin" : "fallback"}\nexport DITTO_T3_HEYDITTO_BIN=${shellQuote(heydittoBin)}\nexport DITTO_T3_CLAUDE_BIN=${shellQuote(claudeBin)}\nexec ${shellQuote(supportPath)} "$@"\n`;
+  const wrapper = `#!/bin/sh\n# Managed by heyditto t3 setup. No credentials are stored here.\nexport DITTO_T3_INFERENCE=${shellQuote(inference)}\nexport DITTO_T3_ENDPOINT=${shellQuote(endpoint)}\nexport DITTO_T3_ENDPOINT_MODE=${pin ? "pin" : "fallback"}\nexport DITTO_T3_HEYDITTO_BIN=${shellQuote(heydittoBin)}\nexport DITTO_T3_CLAUDE_BIN=${shellQuote(claudeBin)}\n${autoModeClassifier ? `export DITTO_AUTO_MODE_CLASSIFIER=${shellQuote(autoModeClassifier)}\n` : ""}exec ${shellQuote(supportPath)} "$@"\n`;
   const displayName = options.name?.trim() || (inference === "cliproxy" ? "Claude CLIProxy + Ditto" : "Ditto Router");
   const previous = object(existing) ? existing : {};
   const provider = { ...previous, driver: "claudeAgent", displayName, enabled: true, config: { ...(object(previous.config) ? previous.config : {}), binaryPath: launcherPath, homePath } };
@@ -163,7 +251,7 @@ export function planT3Setup(options: T3SetupOptions): T3SetupPlan {
   const same = JSON.stringify(settings) === JSON.stringify(updatedObject);
   return {
     settingsPath, original, updated: same ? original : JSON.stringify(updatedObject, null, 2) + "\n",
-    instance, endpoint, inference, pin, displayName, managedRoot, homePath, launcherPath,
+    instance, endpoint, inference, pin, ...(autoModeClassifier ? { autoModeClassifier } : {}), displayName, managedRoot, homePath, launcherPath,
     files: [{ path: supportPath, content: launcher }, { path: launcherPath, content: wrapper }],
     action: existing === undefined ? "add" : same ? "unchanged" : "update",
     runningPid: runningServer(userdata),
@@ -277,6 +365,7 @@ export function registerT3Commands(program: Command, deps: T3SetupDeps = {}): vo
     .option("--name <name>", "provider display name (default from the profile, e.g. \"Claude Subnet\")")
     .option("--pin", "use this provider's endpoint in every chat, even in a checkout whose .ditto/ names another (default for --profile / --instance providers)")
     .option("--no-pin", "use this provider's endpoint only where the checkout has no .ditto/ default (default for the default provider)")
+    .option("--auto-mode-classifier <model>", "CLIProxy providers: dedicated CLIProxy model id for Auto Mode permission checks (exported as DITTO_AUTO_MODE_CLASSIFIER; used only when the proxy lists it)")
     .option("--base-dir <dir>", "T3 base directory (default: T3CODE_HOME or ~/.t3; userdata is appended)")
     .option("--claude-bin <path>", "installed Claude executable named claude")
     .option("--heyditto-bin <path>", "installed heyditto executable")
@@ -306,7 +395,7 @@ export function registerT3Commands(program: Command, deps: T3SetupDeps = {}): vo
       }
       const plan = planT3Setup(options);
       const applied = options.dryRun ? undefined : applyT3Setup(plan);
-      const summary = { action: plan.action, dryRun: Boolean(options.dryRun), profile: profileName ?? null, instance: plan.instance, displayName: plan.displayName, endpoint: plan.endpoint, endpointMode: plan.pin ? "pin" : "fallback", inference: plan.inference, settingsPath: plan.settingsPath, binaryPath: plan.launcherPath, homePath: plan.homePath, runningPid: plan.runningPid ?? null, ...applied };
+      const summary = { action: plan.action, dryRun: Boolean(options.dryRun), profile: profileName ?? null, instance: plan.instance, displayName: plan.displayName, endpoint: plan.endpoint, endpointMode: plan.pin ? "pin" : "fallback", inference: plan.inference, autoModeClassifier: plan.autoModeClassifier ?? null, settingsPath: plan.settingsPath, binaryPath: plan.launcherPath, homePath: plan.homePath, runningPid: plan.runningPid ?? null, ...applied };
       if (options.json) process.stdout.write(JSON.stringify(summary, null, 2) + "\n");
       else {
         process.stdout.write(`${options.dryRun ? "Plan" : "Configured"}: ${plan.displayName} → ${plan.endpoint} (${plan.inference}, ${plan.pin ? "pinned" : "unless the checkout's .ditto/ names another"})\nSettings: ${plan.settingsPath}\nBinary: ${plan.launcherPath}\nClaude config: ${plan.homePath}\n`);

@@ -4,7 +4,7 @@
  *
  * Claude Code hooks pass their payload on stdin (with `hook_event_name`);
  * Codex's `notify` passes a JSON payload as the last argument. Either way one
- * JSON line goes to the Unix socket the CLI host opened, and the process exits
+ * JSON line goes to the local socket the CLI host opened, and the process exits
  * 0 no matter what, so a missing socket can never block the harness.
  */
 import net from "node:net";

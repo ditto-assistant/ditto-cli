@@ -1,5 +1,6 @@
 import os from "node:os";
-import { packageName, packageVersion, resolveApiKey } from "./config.js";
+import { clientHeaders, packageName, packageVersion, resolveApiKey } from "./config.js";
+import { planLimitSuffix } from "./plan-limit.js";
 
 /** Minimal authenticated REST client for the Ditto management API. */
 
@@ -22,12 +23,31 @@ function userAgent(): string {
   return `${packageName}/${packageVersion}`;
 }
 
+/** Response header Ditto sets when this CLI version should be upgraded. */
+export const UPGRADE_HEADER = "X-Heyditto-Upgrade";
+
+let upgradeNoticeShown = false;
+
+/**
+ * Prints Ditto's upgrade notice once per process, on stderr so JSON output
+ * stays parseable. The notice never blocks the command. Only printable ASCII
+ * is kept and the text is capped, since it comes from a response header.
+ */
+export function noteUpgradeNotice(response: { headers: { get(name: string): string | null } }, write: (text: string) => void = (t) => process.stderr.write(t)): void {
+  if (upgradeNoticeShown) return;
+  const notice = (response.headers.get(UPGRADE_HEADER) ?? "").replace(/[^\x20-\x7e]/g, "").trim().slice(0, 300);
+  if (!notice) return;
+  upgradeNoticeShown = true;
+  write(`warning: ${notice}\n`);
+}
+
 /** Shared "not logged in" message: browser login first, then the alternatives. */
 export const NO_KEY_MESSAGE =
   "no Ditto API key configured.\n\n" +
   "  Run: heyditto login                 (opens your browser)\n" +
   "  Or:  heyditto login <key>           (save an existing key)\n" +
-  "  Or:  heyditto init --json           (create a claimable agent account, no browser)\n";
+  "  Or:  heyditto init --json           (create a claimable agent account, no browser)\n" +
+  "  Or:  heyditto login --hotkey <wallet>/<hotkey>   (a Bittensor hotkey; search, fetch, chat, claude and codex)\n";
 
 async function requireKey(): Promise<string> {
   const { key } = await resolveApiKey();
@@ -37,20 +57,26 @@ async function requireKey(): Promise<string> {
 
 export async function apiFetch<T>(
   path: string,
-  init: { method?: string; body?: unknown; auth?: boolean; signal?: AbortSignal } = {},
+  init: { method?: string; body?: unknown; form?: FormData; auth?: boolean; signal?: AbortSignal; base?: string } = {},
 ): Promise<T> {
   const headers: Record<string, string> = {
     Accept: "application/json",
     "User-Agent": userAgent(),
+    ...clientHeaders(),
   };
+  if (init.body !== undefined && init.form !== undefined) throw new Error("apiFetch: pass body or form, not both");
   if (init.body !== undefined) headers["Content-Type"] = "application/json";
   if (init.auth !== false) headers.Authorization = `Bearer ${await requireKey()}`;
-  const response = await fetch(`${apiBase()}${path}`, {
+  // `base` sends one request to another Ditto origin the API advertised (the
+  // DNS-only upload host), with the same key and error handling.
+  const response = await fetch(`${(init.base ?? apiBase()).replace(/\/+$/, "")}${path}`, {
     method: init.method ?? "GET",
     headers,
-    body: init.body === undefined ? undefined : JSON.stringify(init.body),
+    // A FormData body sets its own multipart boundary header.
+    body: init.form ?? (init.body === undefined ? undefined : JSON.stringify(init.body)),
     signal: init.signal,
   });
+  noteUpgradeNotice(response);
   if (!response.ok) {
     const text = await response.text().catch(() => "");
     let detail = text;
@@ -75,7 +101,7 @@ export async function apiFetch<T>(
           ? " (your account or key is not allowed to perform this action)"
           : "";
     throw new ApiError(
-      `${init.method ?? "GET"} ${path} failed: HTTP ${response.status}${detail ? ` - ${detail.slice(0, 300)}` : ""}${hint}`,
+      `${init.method ?? "GET"} ${path} failed: HTTP ${response.status}${detail ? ` - ${detail.slice(0, 300)}` : ""}${hint}${await planLimitSuffix(text, response.status)}`,
       response.status,
       text,
     );
@@ -102,8 +128,47 @@ export interface EndpointActivation {
 
 export interface RouterFailover { enabled: boolean; model: string; maxCostUsd: number }
 
+export interface OpenRouterProviderPrefs {
+  order?: string[];
+  ignore?: string[];
+  sort?: string;
+  allowFallbacks?: boolean;
+}
+
+export interface UpstreamPoolConcurrency {
+  initial: number;
+  ceiling: number;
+}
+
+export interface UpstreamPoolLeg {
+  id?: string;
+  provider: string;
+  billing?: "byok" | "ditto";
+  weight: number;
+  tier?: number;
+  fallbackOnly?: boolean;
+  keyStrategy?: "drain" | "weighted";
+  keyIds?: string[];
+  keyLabels?: string[];
+  model?: string;
+  models?: Record<string, string>;
+  requestsPerMinute?: number;
+  concurrency?: UpstreamPoolConcurrency;
+  overflow?: boolean;
+  batchWaitSeconds?: number;
+  openRouterProvider?: OpenRouterProviderPrefs;
+}
+
+export interface UpstreamPool {
+  enabled: boolean;
+  keyStrategy?: "drain" | "weighted";
+  fallbackToDitto?: boolean;
+  legs?: UpstreamPoolLeg[];
+}
+
 export interface InferenceEndpoint {
   failover?: RouterFailover;
+  upstreamPool?: UpstreamPool;
   id: string;
   slug: string;
   name: string;
@@ -156,6 +221,7 @@ export interface InferenceEndpoint {
 /** Partial body for POST / PATCH /api/v5/inference/endpoints. */
 export interface EndpointInput {
   failover?: Partial<RouterFailover>;
+  upstreamPool?: UpstreamPool;
   name?: string;
   slug?: string;
   model?: string;
@@ -294,7 +360,40 @@ export async function listEndpoints(): Promise<InferenceEndpointsResponse> {
   };
 }
 
-const endpointsPath = "/api/v5/inference/endpoints";
+export const endpointsPath = "/api/v5/inference/endpoints";
+
+export type ToolApprovalMode = "off" | "warn" | "park";
+
+export const TOOL_APPROVAL_MODES: readonly ToolApprovalMode[] = ["off", "warn", "park"] as const;
+
+export interface PersonalMcpPolicy {
+  toolApprovalMode: ToolApprovalMode;
+  autoApproveTools: string[];
+  toolDeny: string[];
+  clientApprovals: boolean;
+  updatedAt?: string;
+}
+
+export interface UpdatePersonalMcpPolicyInput {
+  toolApprovalMode?: ToolApprovalMode;
+  autoApproveTools?: string[];
+  addAutoApproveTools?: string[];
+  removeAutoApproveTools?: string[];
+  toolDeny?: string[];
+  addToolDeny?: string[];
+  removeToolDeny?: string[];
+  clientApprovals?: boolean;
+}
+
+const personalMcpPolicyPath = "/api/v5/inference/personal-mcp/policy";
+
+export async function getPersonalMcpPolicy(): Promise<PersonalMcpPolicy> {
+  return apiFetch<PersonalMcpPolicy>(personalMcpPolicyPath);
+}
+
+export async function updatePersonalMcpPolicy(patch: UpdatePersonalMcpPolicyInput): Promise<PersonalMcpPolicy> {
+  return apiFetch<PersonalMcpPolicy>(personalMcpPolicyPath, { method: "PATCH", body: patch });
+}
 
 function endpointPath(id: string): string {
   return `${endpointsPath}/${encodeURIComponent(id)}`;
@@ -353,10 +452,18 @@ export async function unarchiveEndpoint(id: string): Promise<InferenceEndpoint> 
   return apiFetch<InferenceEndpoint>(`${endpointPath(id)}/unarchive`, { method: "POST" });
 }
 
-/** Finds one endpoint by slug or id from the catalog (there is no GET-by-id route). */
+/** Finds one endpoint by slug, id, or unique display name from the catalog (there is no GET-by-id route). */
 export function findEndpoint(endpoints: InferenceEndpoint[], ref: string): InferenceEndpoint | undefined {
   const wanted = ref.trim();
-  return endpoints.find((e) => e.slug === wanted || e.id === wanted);
+  if (!wanted) return undefined;
+  const exact = endpoints.find((e) => e.slug === wanted || e.id === wanted);
+  if (exact) return exact;
+  const lower = wanted.toLowerCase();
+  const bySlugOrId = endpoints.filter((e) => e.slug.toLowerCase() === lower || e.id.toLowerCase() === lower);
+  if (bySlugOrId.length === 1) return bySlugOrId[0];
+  const byName = endpoints.filter((e) => (e.name ?? "").trim().toLowerCase() === lower);
+  if (byName.length === 1) return byName[0];
+  return undefined;
 }
 
 export async function getEndpoint(ref: string): Promise<{ endpoint: InferenceEndpoint; catalog: InferenceEndpointsResponse }> {
@@ -495,7 +602,8 @@ export async function listRemoteSessions(endpointId: string): Promise<InferenceS
 // ===== Device login (RFC 8628 style) =====
 
 /** What the CLI was asked to do; the web page specializes its onboarding on it. */
-export type DeviceIntent = "login" | "claude" | "codex" | "grok";
+/** "keys" is a login whose key may also manage the user's provider keys. */
+export type DeviceIntent = "login" | "claude" | "codex" | "grok" | "keys";
 
 export const DEVICE_CLIENT = "heyditto-cli";
 
@@ -509,7 +617,111 @@ export interface DeviceCode {
   interval: number;
 }
 
-export async function requestDeviceCode(input: { intent: DeviceIntent }): Promise<DeviceCode> {
+/**
+ * Grouped CLI permission scopes (DITTO-3976, DITTO-4008), mirroring
+ * backend `pkg/cliperm`. The browser consent screen lists requested scopes by
+ * group and the person approves each one; only approved scopes are granted to
+ * the minted key.
+ */
+export const CLI_PERMISSION_GROUPS = [
+  {
+    id: "files",
+    title: "Files",
+    scopes: ["files:read", "files:write", "files:organize", "files:trash", "files:purge"],
+  },
+  {
+    id: "memories",
+    title: "Memories",
+    scopes: ["memories:read", "memories:write", "memories:import_todos", "memories:delete"],
+  },
+  {
+    id: "spaces",
+    title: "Spaces & Organizations",
+    scopes: ["spaces:read", "spaces:write", "spaces:admin"],
+  },
+  {
+    id: "agents",
+    title: "Agents & Conversations",
+    scopes: ["agents:read", "agents:chat", "agents:manage"],
+  },
+  {
+    id: "endpoints",
+    title: "Endpoints & Keys",
+    scopes: ["endpoints:read", "endpoints:write", "endpoints:keys"],
+  },
+  {
+    id: "inference",
+    title: "Inference & Compute",
+    scopes: ["inference:read", "inference:run", "inference:compute"],
+  },
+  {
+    id: "connectors",
+    title: "Messaging & Connectors",
+    scopes: ["connectors:read", "connectors:use", "connectors:manage"],
+  },
+  {
+    id: "automations",
+    title: "Automations",
+    scopes: ["automations:read", "automations:run", "automations:write"],
+  },
+  {
+    id: "billing",
+    title: "Billing & Spending",
+    scopes: ["billing:read", "billing:spend"],
+  },
+] as const;
+
+export type CLIPermissionGroup = (typeof CLI_PERMISSION_GROUPS)[number]["id"];
+export type CLIPermission = (typeof CLI_PERMISSION_GROUPS)[number]["scopes"][number];
+
+export const CLI_PERMISSIONS: readonly CLIPermission[] = CLI_PERMISSION_GROUPS.flatMap((g) => g.scopes);
+
+/** Formats the permission groups block appended to `heyditto login --help`. */
+export function formatCLIPermissionHelp(): string {
+  const lines = [
+    "",
+    "Permission groups for --permission <scope> (pass a scope or <group>:*):",
+  ];
+  for (const group of CLI_PERMISSION_GROUPS) {
+    lines.push(`  ${`${group.id}:*`.padEnd(15)} ${group.title} (${group.scopes.join(", ")})`);
+  }
+  return lines.join("\n") + "\n";
+}
+
+/**
+ * Validates and expands --permission values against the CLI permission catalog.
+ * Accepts concrete scopes (`files:trash`) and group wildcards (`files:*`),
+ * returning deduplicated concrete scopes in catalog order.
+ */
+export function parseCLIPermissions(raw: string[] | undefined): CLIPermission[] | undefined {
+  if (!raw?.length) return undefined;
+  const want = new Set<CLIPermission>();
+  const knownGroups = CLI_PERMISSION_GROUPS.map((g) => `${g.id}:*`).join(", ");
+  for (const value of raw) {
+    const id = value.trim().toLowerCase();
+    if (!id) continue;
+    if (id.endsWith(":*")) {
+      const groupID = id.slice(0, -2);
+      const group = CLI_PERMISSION_GROUPS.find((g) => g.id === groupID);
+      if (!group) {
+        throw new Error(`unknown --permission group ${JSON.stringify(value)}; known groups: ${knownGroups}`);
+      }
+      for (const scope of group.scopes) want.add(scope);
+      continue;
+    }
+    if (!(CLI_PERMISSIONS as readonly string[]).includes(id)) {
+      throw new Error(
+        `unknown --permission ${JSON.stringify(value)}; use a scope or group wildcard (${knownGroups}). Run 'heyditto login --help' to list all scopes.`,
+      );
+    }
+    want.add(id as CLIPermission);
+  }
+  if (want.size === 0) return undefined;
+  return CLI_PERMISSIONS.filter((scope) => want.has(scope));
+}
+
+
+export async function requestDeviceCode(input: { intent: DeviceIntent; permissions?: CLIPermission[] }): Promise<DeviceCode> {
   const res = await apiFetch<DeviceCode>("/api/v2/mcp/device-code", {
     method: "POST",
     body: {
@@ -517,6 +729,7 @@ export async function requestDeviceCode(input: { intent: DeviceIntent }): Promis
       client_version: packageVersion,
       intent: input.intent,
       hostname: os.hostname().slice(0, 128),
+      ...(input.permissions?.length ? { permissions: input.permissions } : {}),
     },
     auth: false,
   });
@@ -684,6 +897,72 @@ export function createApp(name: string, companyId?: string): Promise<DeveloperAp
   return apiFetch<DeveloperApp>(APPS, { method: "POST", body: { name, ...(companyId ? { companyId } : {}) } });
 }
 
+export interface AppProvisioning {
+  sponsorMemory: boolean;
+  allowMemoryLinks: boolean;
+}
+
+export async function appProvisioning(appID: string, policy?: AppProvisioning): Promise<AppProvisioning> {
+  const path = `${APPS}/${encodeURIComponent(appID)}/provisioning`;
+  const state = await apiFetch<AppProvisioning>(path, policy && { method: "PUT", body: policy });
+  if (typeof state?.sponsorMemory !== "boolean" || typeof state.allowMemoryLinks !== "boolean") {
+    throw new Error("Invalid app provisioning response. Check your app settings before retrying.");
+  }
+  return { sponsorMemory: state.sponsorMemory, allowMemoryLinks: state.allowMemoryLinks };
+}
+
+interface AdminKeyMetadata {
+  id: number;
+  name: string;
+  scopes: string[];
+  createdAt: string;
+  revoked: boolean;
+  lastUsedAt?: string;
+  revokedAt?: string;
+}
+
+function adminKeyPath(appID: string): string {
+  return `${APPS}/${encodeURIComponent(appID)}/keys`;
+}
+
+export async function listAppAdminKeys(appID: string): Promise<AdminKeyMetadata[]> {
+  const response = await apiFetch<{ keys: AdminKeyMetadata[] }>(adminKeyPath(appID));
+  if (response === undefined) return []; // HTTP 204
+  if (!Array.isArray(response?.keys)) throw new Error("Could not verify the list of admin keys.");
+  // Keep a strict allowlist even when a server adds fields to the response.
+  return response.keys.map(({ id, name, scopes, createdAt, revoked, lastUsedAt, revokedAt }) =>
+    ({ id, name, scopes, createdAt, revoked, lastUsedAt, revokedAt }));
+}
+
+export async function createAppAdminKey(appID: string, name: string, scopes: string[]): Promise<{ id: number; key: string }> {
+  // Minting is not idempotent. Reconcile by the operator's stable label
+  // before every attempt. Never revoke a key without a confirmed mint ID.
+  const matchingIDs = async () => (await listAppAdminKeys(appID))
+    .filter(k => !k.revoked && k.name === name).map(k => k.id);
+  const existing = await matchingIDs();
+  if (existing.length) {
+    throw new Error(`An active admin key already uses this name (ID ${existing.join(", ")}). Check its secret store or choose a distinct name for rotation.`);
+  }
+  let detail = "";
+  try {
+    const issued = await apiFetch<{ id: number; key: string }>(adminKeyPath(appID), { method: "POST", body: { name, scopes } });
+    if (Number.isSafeInteger(issued?.id) && issued.id > 0) return issued;
+  } catch (err) {
+    // Error bodies and JSON parser diagnostics can contain one-time secrets.
+    if (err instanceof ApiError) detail = ` (HTTP ${err.status})`;
+  }
+  const candidates = await matchingIDs().catch(() => []);
+  const recovery = candidates.length
+    ? `Matching active key IDs: ${candidates.join(", ")}. Review and revoke any undelivered key.`
+    : "Check the owner permissions, scopes and list of app admin keys before retrying.";
+  throw new Error(`Could not confirm admin key creation${detail}. ${recovery}`);
+}
+
+export async function revokeAppAdminKey(appID: string, id: number): Promise<void> {
+  const result = await apiFetch<{ id: number; revoked: boolean }>(`${adminKeyPath(appID)}/${id}/revoke`, { method: "POST" });
+  if (result?.id !== id || result.revoked !== true) throw new Error(`Could not verify revocation of key ${id}.`);
+}
+
 export interface AppPatch {
   name?: string;
   enabled?: boolean;
@@ -778,11 +1057,17 @@ export interface Receipt {
   id: number;
   timestamp: string;
   leg: string;
+  category?: string;
   serviceName?: string;
   appID?: string;
   model?: string;
   provider?: string;
   billing?: string;
+  machineSize?: string;
+  vcpu?: number;
+  memoryGiB?: number;
+  durationSeconds?: number;
+  hourlyRateMicroUsd?: number;
   dittoTokens: number;
   estimatedTokens: number;
   inputTokens: number;
@@ -912,7 +1197,38 @@ export interface MCPConnection {
   createdAt?: string;
   updatedAt?: string;
   lastUsedAt?: string | null;
+  toolCount?: number;
+  toolsRefreshedAt?: string | null;
   config: MCPConnectionConfig;
+}
+
+export interface PersonalMCPConnection {
+  id: string;
+  name: string;
+  description?: string;
+  transport: string;
+  prefix: string;
+  oauthStatus?: string;
+  enabled: boolean;
+  createdAt?: string;
+  updatedAt?: string;
+  lastUsedAt?: string | null;
+  toolCount?: number;
+  toolsRefreshedAt?: string | null;
+  config: MCPConnectionConfig;
+}
+
+export interface MCPToolRefreshResult {
+  serverId: string;
+  serverName: string;
+  prefix: string;
+  scope: "personal" | "organization";
+  companyId?: string;
+  added: string[];
+  updated: string[];
+  removed: string[];
+  total: number;
+  refreshedAt: string;
 }
 
 export interface MCPConnectionList {
@@ -963,12 +1279,76 @@ export async function deleteMCPConnection(companyId: string, serverId: string): 
   );
 }
 
-export async function startMCPOAuth(serverId: string): Promise<string> {
-  const out = await apiFetch<{ authorization_url?: string }>(
-    `/api/v2/mcp/servers/${encodeURIComponent(serverId)}/oauth/start`,
+export async function refreshCompanyMCPConnection(
+  companyId: string,
+  serverId: string,
+): Promise<MCPToolRefreshResult> {
+  return apiFetch<MCPToolRefreshResult>(
+    `/api/v5/companies/${encodeURIComponent(companyId)}/mcp-servers/${encodeURIComponent(serverId)}/refresh`,
     { method: "POST" },
   );
-  return out.authorization_url ?? "";
+}
+
+export async function listPersonalMCPConnections(): Promise<PersonalMCPConnection[]> {
+  const out = await apiFetch<{ servers?: PersonalMCPConnection[] }>("/api/v5/mcp-servers");
+  return out.servers ?? [];
+}
+
+export async function refreshPersonalMCPConnection(serverId: string): Promise<MCPToolRefreshResult> {
+  return apiFetch<MCPToolRefreshResult>(
+    `/api/v5/mcp-servers/${encodeURIComponent(serverId)}/refresh`,
+    { method: "POST" },
+  );
+}
+
+/**
+ * How a started MCP OAuth flow returns: "web" (Ditto's own callback),
+ * "loopback" (the authorization server redirects to the 127.0.0.1 port this
+ * client offered, which relays it) or "paste" (loopback is required and no
+ * port was offered: the person pastes the address the browser lands on).
+ */
+export type MCPOAuthRedirectMode = "web" | "loopback" | "paste";
+
+export interface MCPOAuthStart {
+  authorizationUrl: string;
+  redirectMode: MCPOAuthRedirectMode;
+  redirectUri?: string;
+}
+
+function companyQuery(companyId?: string): string {
+  return companyId ? `?company_id=${encodeURIComponent(companyId)}` : "";
+}
+
+export async function startMCPOAuth(
+  serverId: string,
+  options: { loopbackPort?: number; companyId?: string } = {},
+): Promise<MCPOAuthStart> {
+  const out = await apiFetch<{ authorization_url?: string; redirect_mode?: string; redirect_uri?: string }>(
+    `/api/v2/mcp/servers/${encodeURIComponent(serverId)}/oauth/start${companyQuery(options.companyId)}`,
+    {
+      method: "POST",
+      body: options.loopbackPort ? { loopback_port: options.loopbackPort } : undefined,
+    },
+  );
+  // Only an absent field means the legacy web callback: a mode this CLI does
+  // not know needs handling it cannot give, so refuse rather than guess.
+  const raw = out.redirect_mode;
+  if (raw !== undefined && raw !== "web" && raw !== "loopback" && raw !== "paste") {
+    throw new Error(`the server asked for an OAuth redirect mode this CLI does not support (${raw}); update heyditto and try again`);
+  }
+  const mode: MCPOAuthRedirectMode = raw === "loopback" || raw === "paste" ? raw : "web";
+  return { authorizationUrl: out.authorization_url ?? "", redirectMode: mode, redirectUri: out.redirect_uri };
+}
+
+/** Finishes a "paste" flow with the address the browser landed on. */
+export async function completeMCPOAuthPaste(
+  pastedUrl: string,
+  options: { companyId?: string } = {},
+): Promise<{ success: boolean; message?: string }> {
+  return apiFetch<{ success: boolean; message?: string }>(
+    `/api/v2/mcp/oauth/complete${companyQuery(options.companyId)}`,
+    { method: "POST", body: { url: pastedUrl } },
+  );
 }
 
 export interface EndpointTool {
@@ -1079,4 +1459,54 @@ export async function rejectToolApproval(id: string): Promise<ToolApproval> {
   return apiFetch<ToolApproval>(`/api/v5/tool-approvals/${encodeURIComponent(id)}/reject`, {
     method: "POST",
   });
+}
+
+// ---------------------------------------------------------------------------
+// Chat agents
+// ---------------------------------------------------------------------------
+
+export interface ChatAgentMoveSummary {
+  threads?: number;
+  pairs?: number;
+  artifacts?: number;
+  jobs?: number;
+  subjectsMoved?: number;
+  subjectsCloned?: number;
+  endpoints?: number;
+  keys?: number;
+  agents?: number;
+}
+
+export interface ChatAgentMoveResult {
+  agent: {
+    id: string;
+    name?: string;
+    kgId?: string;
+    status?: string;
+    mainThreadId?: string;
+    threadCount?: number;
+  };
+  moved?: ChatAgentMoveSummary;
+}
+
+/**
+ * Moves a custom Ditto chat agent between Spaces (`POST /api/v5/chat-agents/{agent_id}/move`).
+ * `targetKg` may be `"main"` / `""` (personal space), a raw `kgId`, or a space alias/path.
+ * Pass `sourceKg` when moving an agent out of a non-main Space (sent as `?kg=`).
+ */
+export async function moveChatAgent(
+  agentId: string,
+  targetKg: string,
+  sourceKg?: string,
+): Promise<ChatAgentMoveResult> {
+  const id = agentId.trim();
+  if (!id) throw new Error("agent id must not be empty");
+  const qs = sourceKg?.trim() ? `?kg=${encodeURIComponent(sourceKg.trim())}` : "";
+  return apiFetch<ChatAgentMoveResult>(
+    `/api/v5/chat-agents/${encodeURIComponent(id)}/move${qs}`,
+    {
+      method: "POST",
+      body: { targetKg },
+    },
+  );
 }

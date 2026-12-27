@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { resolveInvocation } from "./executable.js";
 import { HARNESS_HEADER, HARNESS_VERSION_HEADER, type Harness } from "./types.js";
 
 /**
@@ -25,14 +26,13 @@ export function parseHarnessVersion(output: string | undefined): string | undefi
  * Runs `<command> --version` and resolves the version it reports, or
  * undefined when the binary is missing, fails, hangs past `timeoutMs` or
  * prints no version. It runs asynchronously so a stalled harness never
- * blocks the event loop. No shell is used, so on Windows an npm `.cmd` shim
- * does not resolve and the header is left out (the router then reads the
- * User-Agent instead).
+ * blocks the event loop.
  */
 export function readHarnessVersion(command: string, env: NodeJS.ProcessEnv = process.env, timeoutMs = 5000): Promise<string | undefined> {
   return new Promise((resolve) => {
     try {
-      execFile(command, ["--version"], { env, encoding: "utf8", timeout: timeoutMs, windowsHide: true }, (err, stdout, stderr) => {
+      const target = resolveInvocation(command, ["--version"], env);
+      execFile(target.command, target.args, { env, encoding: "utf8", timeout: timeoutMs, windowsHide: true }, (err, stdout, stderr) => {
         if (err) return resolve(undefined);
         resolve(parseHarnessVersion(stdout) ?? parseHarnessVersion(stderr));
       });

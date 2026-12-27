@@ -37,7 +37,7 @@ const FINDING_EARLIER = { ...FINDING_OPEN, id: "f_earlier", title: "Raised on th
 const EARLIER_DETAIL = { run: ORUN, result: { findings: [FINDING_EARLIER] }, repository: DETAIL.repository };
 const FINDING_BASE = `/api/v5/review/runs/${FRUN.id}/findings/${FINDING_OPEN.id}`;
 
-function startStub({ statuses = ["completed"], refusal, detailDelay = 0, skipEcho = "saved" } = {}) {
+function startStub({ statuses = ["completed"], refusal, detailDelay = 0, skipEcho = "saved", keepMode = false } = {}) {
   let detailReads = 0;
   const calls = [];
   const server = http.createServer((req, res) => {
@@ -48,11 +48,14 @@ function startStub({ statuses = ["completed"], refusal, detailDelay = 0, skipEch
       res.setHeader("content-type", "application/json");
       const json = (status, payload) => { res.statusCode = status; res.end(JSON.stringify(payload)); };
       if (req.url === "/api/v5/companies") return json(200, { companies: [COMPANY] });
+      if (req.url === `/api/v5/review?company=${COMPANY.id}&queue=true&repository=ditto-assistant%2Fconsole` && req.method === "GET")
+        return json(200, { queue: ["review","security"].map(kind => ({kind, id: RUN.id, status: "queued", fullName: REPO.fullName, prNumber: 88, headSha: RUN.headSha, source: "poll", createdAt: new Date().toISOString()})), truncated: true, automaticIntervalSeconds: 12, securityVisible: true });
       if (req.url === `/api/v5/review?company=${COMPANY.id}` && req.method === "GET") return json(200, { repositories: [REPO], runs: [RUN] });
       if (req.url === `/api/v5/review/repositories?company=${COMPANY.id}` && req.method === "PUT") {
         const saved = { ...REPO, ...JSON.parse(body), revision: 8 };
         if (skipEcho === "null") saved.skipRules = null;
         if (skipEcho === "omitted") delete saved.skipRules;
+        if (keepMode) saved.mode = REPO.mode;
         return json(200, saved);
       }
       const query = `?company=${COMPANY.id}`;
@@ -89,6 +92,37 @@ function startStub({ statuses = ["completed"], refusal, detailDelay = 0, skipEch
       }
       if (req.url === `${FINDING_BASE}/feedback?company=${COMPANY.id}` && req.method === "POST") {
         return json(200, { runId: FRUN.id, findingId: FINDING_OPEN.id, attempt: 1, feedback: { mine: JSON.parse(body).verdict, counts: {} } });
+      }
+      if (req.url?.startsWith("/api/v5/review/pr-gate?") && req.method === "GET") {
+        const u = new URL(req.url, "http://127.0.0.1");
+        const prNum = Number(u.searchParams.get("pr"));
+        const status = prNum === 101 ? "READY" : prNum === 102 ? "WAITING" : "BLOCKED";
+        return json(200, {
+          repository: u.searchParams.get("repository"),
+          pr: prNum,
+          status,
+          headSha: "a".repeat(40),
+          baseRef: "main",
+          state: "OPEN",
+          draft: false,
+          mergeable: "MERGEABLE",
+          autoMerge: false,
+          merge: { methods: ["squash"], deleteBranchOnMerge: true },
+          review: {
+            exactHeadApproved: status === "READY",
+            changesRequested: status === "BLOCKED",
+            inProgress: status === "WAITING",
+            latestState: status === "READY" ? "APPROVED" : status === "BLOCKED" ? "CHANGES_REQUESTED" : "",
+            latestCommit: "a".repeat(40),
+            runId: "55555555-5555-5555-5555-555555555555",
+            runStatus: status === "WAITING" ? "running" : "completed",
+          },
+          checks: { required: ["ci/test"], passed: 1, pending: [], failed: [], missing: [], allRuns: 2, nonTerminal: 0, failedAny: [] },
+          threads: { unresolved: status === "BLOCKED" ? 1 : 0, total: 1, complete: true },
+          branchRules: { requiredApprovals: 1, requireCodeOwnerReview: false, requireThreadResolution: true },
+          blocking: status === "BLOCKED" ? ["1 unresolved review thread(s)"] : [],
+          waiting: status === "WAITING" ? ["ditto-code review in progress (running) for aaaaaaa"] : [],
+        });
       }
       json(404, { message: "no route" });
     });
@@ -415,6 +449,60 @@ test("review set --fast on sends fastMode and reports the cost", async () => {
   }
 });
 
+test("review set --mode turns autofix on and off, keeping every other setting", async () => {
+  const stub = await startStub();
+  try {
+    const on = await run(stub.base, ["review", "set", "ditto-assistant/console", "--mode", "autofix", "--org", "omni-aura"]);
+    assert.equal(on.status, 0, on.stderr);
+    const put = stub.calls.find((c) => c.method === "PUT");
+    assert.equal(put.body.mode, "autofix");
+    assert.equal(put.body.ifRevision, REPO.revision);
+    assert.equal(put.body.autofixCi, REPO.autofixCi, "other settings are sent back unchanged");
+    assert.equal(put.body.maxMinutes, REPO.maxMinutes);
+    assert.match(on.stdout, /mode\s+suggest → autofix \(Ditto may push fix commits to pull requests\)/);
+
+    const off = await run(stub.base, ["review", "set", "ditto-assistant/console", "--mode", "suggest", "--org", "omni-aura", "--output", "json"]);
+    assert.equal(off.status, 0, off.stderr);
+    assert.equal(JSON.parse(off.stdout).mode, "suggest");
+
+    const bad = await run(stub.base, ["review", "set", "ditto-assistant/console", "--mode", "off", "--org", "omni-aura"]);
+    assert.notEqual(bad.status, 0);
+    assert.match(bad.stderr, /--mode.*(suggest|autofix)/);
+    assert.equal(stub.calls.filter((c) => c.method === "PUT").length, 2, "an invalid mode sends nothing");
+  } finally {
+    stub.close();
+  }
+});
+
+test("review set --mode fails, in text and JSON, when the backend does not save the mode", async () => {
+  const stub = await startStub({ keepMode: true });
+  try {
+    for (const extra of [[], ["--output", "json"]]) {
+      const out = await run(stub.base, ["review", "set", "ditto-assistant/console", "--mode", "autofix", "--org", "omni-aura", ...extra]);
+      assert.notEqual(out.status, 0, out.stdout);
+      assert.match(out.stderr, /Mode was not saved \(the backend kept suggest\)/);
+      assert.equal(out.stdout, "", "nothing is reported as saved");
+    }
+  } finally {
+    stub.close();
+  }
+});
+
+test("review repos shows each repository's mode, in the table and in JSON", async () => {
+  const stub = await startStub();
+  try {
+    const table = await run(stub.base, ["review", "repos", "--org", "omni-aura"]);
+    assert.equal(table.status, 0, table.stderr);
+    assert.match(table.stdout, /MODE/);
+    assert.match(table.stdout, /ditto-assistant\/console\s+on\s+10 min\s+\$2\.00\s+suggest\s+push/);
+    const json = await run(stub.base, ["review", "repos", "--org", "omni-aura", "--output", "json"]);
+    assert.equal(json.status, 0, json.stderr);
+    assert.equal(JSON.parse(json.stdout).repositories[0].mode, "suggest");
+  } finally {
+    stub.close();
+  }
+});
+
 test("review add sets a repository up with the workspace's review endpoint and the defaults, verdicts on", async () => {
   const stub = await startStub();
   try {
@@ -509,4 +597,59 @@ test("null and omitted policy echoes fail clearly, including clears", async () =
       }
     } finally { stub.close(); }
   }
+});
+
+test("review set --efficient toggles efficientMode", async () => {
+  const stub = await startStub();
+  try {
+    const off = await run(stub.base, ["review", "set", REPO.fullName, "--org", "omni-aura", "--efficient", "off"]);
+    assert.equal(off.status, 0, off.stderr);
+    assert.equal(stub.calls.filter((c) => c.method === "PUT").at(-1).body.efficientMode, false);
+    assert.match(off.stdout, /efficient\s+on → off/);
+
+    const on = await run(stub.base, ["review", "set", REPO.fullName, "--org", "omni-aura", "--efficient", "on"]);
+    assert.equal(on.status, 0, on.stderr);
+    assert.equal(stub.calls.filter((c) => c.method === "PUT").at(-1).body.efficientMode, true);
+    assert.match(on.stdout, /final-only PR updates/);
+  } finally {
+    stub.close();
+  }
+});
+
+test("review gate reports READY/WAITING/BLOCKED with matching exit codes and json output", async () => {
+  const stub = await startStub();
+  try {
+    const ready = await run(stub.base, ["review", "gate", "101", "--repository", REPO.fullName, "--org", "omni-aura"]);
+    assert.equal(ready.status, 0, ready.stderr);
+    assert.match(ready.stdout, /^STATUS: READY\s+head=a{40}/m);
+    assert.match(ready.stdout, /exactHeadApproved=true/);
+
+    const waiting = await run(stub.base, ["review", "gate", "102", "--repository", REPO.fullName, "--org", "omni-aura"]);
+    assert.equal(waiting.status, 2, waiting.stderr);
+    assert.match(waiting.stdout, /^STATUS: WAITING/m);
+    assert.match(waiting.stdout, /WAITING: ditto-code review in progress/);
+
+    const blocked = await run(stub.base, ["review", "gate", "103", "--repository", REPO.fullName, "--org", "omni-aura", "--output", "json"]);
+    assert.equal(blocked.status, 1, blocked.stderr);
+    const parsed = JSON.parse(blocked.stdout);
+    assert.equal(parsed.status, "BLOCKED");
+    assert.equal(parsed.threads.unresolved, 1);
+  } finally {
+    stub.close();
+  }
+});
+
+test("review queue scopes both lanes, reports truncation", async () => {
+  const stub = await startStub();
+  try {
+    const args = ["review", "queue", REPO.fullName, "--org", COMPANY.slug];
+    const text = await run(stub.base, args);
+    assert.equal(text.status, 0, text.stderr);
+    assert.match(text.stdout, /review  queued.*#88/);
+    assert.match(text.stdout, /security  queued.*#88/);
+    assert.match(text.stdout, /oldest 500/);
+    const out = await run(stub.base, [...args, "--output", "json"]);
+    assert.equal(JSON.parse(out.stdout).queue.length, 2);
+    assert.ok(stub.calls.every(c => c.method === "GET"));
+  } finally { stub.close(); }
 });

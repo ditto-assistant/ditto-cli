@@ -5,7 +5,22 @@ import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprot
 import { apiBaseURL, packageVersion, resolveApiKey } from "../config.js";
 import { downloadAttachments } from "./attachments.js";
 import { HostClient } from "./host.js";
-import type { TurnDeliverFrame } from "./protocol.js";
+import type { RemoteAnnounceExtras, TurnDeliverFrame } from "./protocol.js";
+
+/** The v1.2 announce fields the launcher handed over (DITTO_REMOTE_ANNOUNCE). */
+export function channelAnnounceExtras(raw: string | undefined): RemoteAnnounceExtras {
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    const out: RemoteAnnounceExtras = {};
+    if (typeof parsed.startRequestId === "string") out.startRequestId = parsed.startRequestId;
+    if (typeof parsed.model === "string") out.model = parsed.model;
+    if (parsed.inference === "router" || parsed.inference === "cliproxy" || parsed.inference === "native") out.inference = parsed.inference;
+    return out;
+  } catch {
+    return {};
+  }
+}
 
 /** Channels is an inbound transport, separate from inference and MCP tools.
  * A socket write is only delivery to the MCP transport. Claude must call
@@ -99,7 +114,7 @@ export async function runChannelServer(options: { receiptTimeoutMs?: number; com
     return result("Response confirmed for the Ditto remote session");
   });
   server.oninitialized = () => {
-    void host.start().then(() => host.announce({ sessionId, harness: "claude-code", cwd, mode: "tui", status: "idle" })).catch(() => {
+    void host.start().then(() => host.announce({ ...channelAnnounceExtras(process.env.DITTO_REMOTE_ANNOUNCE), sessionId, harness: "claude-code", cwd, mode: "tui", status: "idle" })).catch(() => {
       process.stderr.write("Ditto remote control could not start. Check `heyditto status` and relaunch.\n");
     });
   };

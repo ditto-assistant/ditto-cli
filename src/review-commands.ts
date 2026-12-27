@@ -2,13 +2,14 @@ import { readFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import type { Command, Option } from "commander";
+import { type Command, Option } from "commander";
 import { ApiError, apiFetch, type Company, resolveCompany } from "./api.js";
 import { cmdReviewAccess, diagnoseLinkRefusal, guideAccessForAdd } from "./github-access.js";
 import { registerReviewFindingCommands } from "./review-findings.js";
+import { registerReviewSecurityCommands } from "./review-security-commands.js";
 import { readStoredAuth } from "./store.js";
 import { captureReviewSnapshot, reviewGit } from "./review-snapshot.js";
-import { findingsList, formatRecommendation, isVisibleFinding, gateExitCode, malformedLocalRun, recommendLocalReview, scopeOutcome, type Recommendation } from "./review-recommendation.js";
+import { findingsList, formatRecommendation, isVisibleFinding, gateExitCode, malformedLocalRun, recommendLocalReview, scopeOutcome, type Recommendation, type RecommendOptions } from "./review-recommendation.js";
 import { freezeAgentTrace, readAgentTrace, type AgentTrace } from "./review-trace.js";
 
 /**
@@ -33,6 +34,7 @@ export interface ReviewSkipRules {
 }
 
 export interface ReviewRepository {
+  repoId?: number;
   skipRules?: ReviewSkipRules;
   id: string;
   fullName: string;
@@ -61,6 +63,8 @@ export interface ReviewRepository {
   monthlyBudgetUsd: number | null;
   /** Fast mode: the review runs on GLM-5.3-FlashX (backend#3351). Absent from older backends. */
   fastMode?: boolean;
+  /** Token efficiency mode: fewer lenses, lower tool-round cap, final-only PR updates. Default true. */
+  efficientMode?: boolean;
   lastError?: string;
 }
 
@@ -76,7 +80,59 @@ interface SetOptions extends ScopeOptions {
   budgetCents?: string;
   enabled?: string;
   fast?: string;
+  efficient?: string;
+  mode?: string;
 }
+
+interface GateOptions extends ScopeOptions {
+  repository?: string;
+  directory?: string;
+}
+
+export interface PRGateReport {
+  repository: string;
+  pr: number;
+  url?: string;
+  status: "READY" | "WAITING" | "BLOCKED";
+  headSha: string;
+  baseRef: string;
+  state: string;
+  draft: boolean;
+  mergeable: string;
+  autoMerge: boolean;
+  merge: { methods: string[]; deleteBranchOnMerge: boolean };
+  review: {
+    exactHeadApproved: boolean;
+    changesRequested: boolean;
+    inProgress: boolean;
+    latestState?: string;
+    latestCommit?: string;
+    runId?: string;
+    runStatus?: string;
+  };
+  checks: {
+    required: string[];
+    passed: number;
+    pending: string[];
+    failed: string[];
+    missing: string[];
+    allRuns: number;
+    nonTerminal: number;
+    failedAny: string[];
+  };
+  threads: { unresolved: number; total: number; complete: boolean };
+  branchRules: {
+    requiredApprovals: number;
+    requireCodeOwnerReview: boolean;
+    requireThreadResolution: boolean;
+    warning?: string;
+  };
+  blocking: string[];
+  waiting: string[];
+}
+
+/** Review modes (backend reviewRepositoryInput.mode): suggest only comments; autofix also pushes fix commits. */
+const REVIEW_MODES = ["suggest", "autofix"] as const;
 
 /** The server's bounds (backend reviewLimits). */
 const MIN_MAX_MINUTES = 5;
@@ -190,8 +246,8 @@ function repositoryFromRemote(remote: string): string {
   return match[1];
 }
 
-function printLocalRun(run: LocalRun, options: LocalOptions): Recommendation {
-  const recommendation = recommendLocalReview(run);
+function printLocalRun(run: LocalRun, options: LocalOptions, recommendOpts?: RecommendOptions): Recommendation {
+  const recommendation = recommendLocalReview(run, recommendOpts);
   run.recommendation = recommendation;
   if (isJSON(options)) { writeJSON(run); return recommendation; }
   const result = run.result;
@@ -206,7 +262,7 @@ function printLocalRun(run: LocalRun, options: LocalOptions): Recommendation {
   } else process.stdout.write("No review result is available for this run.\n");
   printScope(result?.scope);
   if (result?.verdict) printVerdict(result.verdict);
-  if (!result?.complete || run.status !== "completed") process.stdout.write("Review incomplete; check coverage and errors before relying on this result.\n");
+  if (recommendation.verdict !== "approve" && (!result?.complete || run.status !== "completed")) process.stdout.write("Review incomplete; check coverage and errors before relying on this result.\n");
   if (result?.local?.contextComplete === false) process.stdout.write("Surrounding context was bounded; omitted files were not reviewed.\n");
   if (run.workspaceCurrent === false) process.stdout.write("The working tree changed after capture; these findings describe the saved snapshot.\n");
   if (run.workspaceCurrent === null) process.stdout.write("Current working-tree identity could not be checked; these findings describe the saved snapshot.\n");
@@ -249,17 +305,90 @@ function printVerdict(v: LocalVerdict): void {
   else process.stdout.write(`\nVerdict: no verdict (${v.reason === "scope_unverified" ? "the linked issue's requirements could not be checked" : "the review is incomplete"})\n`);
 }
 
+function errorDetail(error: unknown): string {
+  if (!(error instanceof Error)) return String(error);
+  const cause = (error as { cause?: unknown }).cause;
+  if (cause instanceof Error) {
+    const code = (cause as { code?: unknown }).code;
+    const detail = [
+      typeof code === "string" && code ? code : undefined,
+      cause.message && cause.message !== error.message ? cause.message : undefined,
+    ]
+      .filter((v): v is string => Boolean(v))
+      .join(": ");
+    if (detail) return `${error.message} (${detail})`;
+  }
+  return error.message;
+}
+
+function isTransientReadError(error: unknown): boolean {
+  return error instanceof TypeError || (error instanceof ApiError && (error.status >= 500 || [408, 429].includes(error.status)));
+}
+
+/**
+ * Local review POST admission is strictly idempotent by (repository_id, request_id)
+ * and request_digest on the server. Only transport errors and gateway/availability
+ * status codes (408/502/503/504) are safe to replay automatically with the exact
+ * same request ID and snapshot payload; HTTP 500 and client 4xx errors are never retried.
+ */
+function isTransientAdmissionError(error: unknown): boolean {
+  return error instanceof TypeError || (error instanceof ApiError && [408, 502, 503, 504].includes(error.status));
+}
+
+async function retryTransientRead<T>(fn: () => Promise<T>, label: string): Promise<T> {
+  for (let attempt = 0; ; attempt++) {
+    try { return await fn(); }
+    catch (error) {
+      if (!isTransientReadError(error) || attempt >= 2) throw error;
+      process.stderr.write(`Review ${label} temporarily unavailable (${errorDetail(error)}); retrying.\n`);
+      await delay(500 * (attempt + 1));
+    }
+  }
+}
+
+async function admitLocalRun(
+  route: string,
+  body: Record<string, unknown>,
+  signal: AbortSignal,
+): Promise<{ run: LocalRun; attempts: number }> {
+  const maxRetries = 2;
+  for (let attempt = 1; ; attempt++) {
+    try {
+      // Complete an in-flight admission response even on Ctrl-C so a returned
+      // run can be cancelled.
+      const run = await apiFetch<LocalRun>(route, { method: "POST", body, signal: AbortSignal.timeout(90000) });
+      return { run, attempts: attempt };
+    } catch (error) {
+      if (!isTransientAdmissionError(error) || signal.aborted || attempt > maxRetries) {
+        if (error instanceof Error) (error as Error & { admitAttempts?: number }).admitAttempts = attempt;
+        throw error;
+      }
+      process.stderr.write(`Review admission temporarily unavailable (${errorDetail(error)}); retrying idempotently with the same request ID (${attempt}/${maxRetries}).\n`);
+      try {
+        await delay(1000 * attempt, undefined, { signal });
+      } catch {
+        if (error instanceof Error) (error as Error & { admitAttempts?: number }).admitAttempts = attempt;
+        throw error;
+      }
+    }
+  }
+}
+
 async function pollLocalRun(route: string, signal: AbortSignal): Promise<LocalRun> {
   for (let attempt = 0; ; attempt++) {
     try { return await apiFetch<LocalRun>(route, { signal }); }
     catch (error) {
-      const transient = error instanceof TypeError || (error instanceof ApiError && (error.status >= 500 || [408, 429].includes(error.status)));
-      if (!transient || signal.aborted || attempt === 2) throw error;
-      process.stderr.write("Review status is temporarily unavailable; retrying the read.\n");
-      await delay(500 * (attempt + 1), undefined, { signal });
+      if (!isTransientReadError(error) || signal.aborted || attempt === 8) throw error;
+      process.stderr.write(`Review status is temporarily unavailable (${errorDetail(error)}); retrying the read.\n`);
+      await delay(Math.min(5000, 500 * 2 ** attempt), undefined, { signal });
     }
   }
 }
+
+// A deep local review runs for the repository's max-minutes (at most 45);
+// the wait adds capture and up to 10 minutes of queue time.
+const LOCAL_DEEP_DEFAULT_TIMEOUT_SECONDS = 45 * 60 + 10 * 60 + 5 * 60;
+const LOCAL_MAX_TIMEOUT_SECONDS = 3600;
 
 export async function cmdReviewLocal(options: LocalOptions): Promise<void> {
   if (options.staged && options.base) throw new Error("--staged and --base cannot be used together");
@@ -267,8 +396,9 @@ export async function cmdReviewLocal(options: LocalOptions): Promise<void> {
   const profile = options.profile ?? "quick";
   if (!["quick", "standard", "deep"].includes(profile)) throw new Error("--profile must be quick, standard or deep");
   if (options.requestId) { try { runPath(options.requestId); } catch { throw new Error("--request-id must be a UUID"); } }
-  // A deep run may wait up to 10 minutes queued and then run 15 (DITTO-2455).
-  const timeout = intFlag("--timeout", options.timeout ?? (profile === "deep" ? "1800" : "1200"), 1, 1800) * 1000;
+  // A deep run may wait up to 10 minutes queued and then run for the
+  // repository's max-minutes, at most 45 (DITTO-2455, FB-132 / DITTO-2835).
+  const timeout = intFlag("--timeout", options.timeout ?? (profile === "deep" ? String(LOCAL_DEEP_DEFAULT_TIMEOUT_SECONDS) : "1200"), 1, LOCAL_MAX_TIMEOUT_SECONDS) * 1000;
   const context = options.contextFile ? new TextDecoder("utf-8", { fatal: true }).decode(await readFile(options.contextFile)) : undefined;
   if (context && (Buffer.byteLength(context) > 16000 || context.includes("\0"))) throw new Error("--context-file must contain at most 16000 UTF-8 bytes without NUL characters");
   const issueKey = options.issue?.trim().toUpperCase();
@@ -277,8 +407,8 @@ export async function cmdReviewLocal(options: LocalOptions): Promise<void> {
   const trace: AgentTrace | undefined = options.trace ? await readAgentTrace(options.trace) : undefined;
   const linked = { ...(issueKey ? { issueKey } : {}), ...(trace ? { trace } : {}) };
   // Preview deliberately has no auth or network dependency.
-  const company = options.preview ? undefined : await resolveScope(options);
-  const repos = options.preview ? [] : await listReviewRepositories(company);
+  const company = options.preview ? undefined : await retryTransientRead(() => resolveScope(options), "workspace lookup");
+  const repos = options.preview ? [] : await retryTransientRead(() => listReviewRepositories(company), "repository list");
   const controller = new AbortController();
   let interrupted = 0, timedOut = false, runId: string | undefined, posted = false, capturedRoot: string | undefined;
   const interrupt = (signal: NodeJS.Signals) => { interrupted = signal === "SIGTERM" ? 143 : 130; controller.abort(); };
@@ -337,16 +467,18 @@ export async function cmdReviewLocal(options: LocalOptions): Promise<void> {
     process.stderr.write(`Uploading ${snapshot.changedPaths.length} changed paths with ${snapshot.headFiles.length} context files (${preview.payloadBytes} bytes) for ${profile} review; omitted context: ${snapshot.omittedContext.length}.\nRequest: ${requestId}\n`);
     if (controller.signal.aborted) throw controller.signal.reason;
     posted = true;
-    // Complete the admission response even on Ctrl-C so a returned run can be
-    // cancelled. An uncertain POST is never retried automatically.
-    let run = await apiFetch<LocalRun>(`/api/v5/review/repositories/${encodeURIComponent(repo.id)}/local${scopeQuery(company)}`, {
-      method: "POST", body: { requestId, snapshot, profile, ...(context ? { context } : {}), ...linked }, signal: AbortSignal.timeout(30000),
-    });
+    const admitted = await admitLocalRun(
+      `/api/v5/review/repositories/${encodeURIComponent(repo.id)}/local${scopeQuery(company)}`,
+      { requestId, snapshot, profile, ...(context ? { context } : {}), ...linked },
+      controller.signal,
+    );
+    let run = admitted.run;
     try { runPath(run?.runId); } catch { throw new Error("Review API returned no valid run ID"); }
     runId = run.runId;
     process.stderr.write(`Local review run: ${runId}\n`);
     const route = `/api/v5/review/local/runs/${encodeURIComponent(runId)}`;
     let prior = "";
+    let polls = 0;
     for (;;) {
       if (controller.signal.aborted) throw controller.signal.reason;
       if (!run || typeof run !== "object" || typeof run.status !== "string") throw new Error("Review API returned a malformed run (no status); no recommendation was produced");
@@ -358,10 +490,12 @@ export async function cmdReviewLocal(options: LocalOptions): Promise<void> {
           const current = await captureReviewSnapshot({ staged: options.staged, base: options.base, cwd: captured.root, signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10000)]) });
           run.workspaceCurrent = current.snapshot.digest === snapshot.digest;
         } catch { run.workspaceCurrent = null; run.workspaceCurrentReason = "Snapshot could not be recaptured"; }
-        const recommendation = printLocalRun(run, options);
+        const changedSet = new Set(snapshot.changedPaths);
+        const skippedChanged = snapshot.skipped.some(f => changedSet.has(f.path));
+        const recommendation = printLocalRun(run, options, { skippedChanged, changedPaths: snapshot.changedPaths });
         if (interrupted) process.exitCode = interrupted;
         else if (options.gate) process.exitCode = gateExitCode(recommendation);
-        else if (["failed", "cancelled", "partial"].includes(run.status) || (run.status === "completed" && run.result?.complete !== true) || malformedLocalRun(run).length) process.exitCode = 1;
+        else if (recommendation.verdict !== "approve" && (["failed", "cancelled", "partial"].includes(run.status) || (run.status === "completed" && run.result?.complete !== true) || malformedLocalRun(run).length)) process.exitCode = 1;
         // Without --gate only completeness and the linked issue's written scope
         // set the exit status (findings alone keep 0, as before), by the rule
         // --gate uses: 2 for an unmet requirement, 1 for a scope not fully checked.
@@ -370,7 +504,8 @@ export async function cmdReviewLocal(options: LocalOptions): Promise<void> {
         return;
       }
       if (!ACTIVE_REVIEW_STATUSES.has(run.status)) throw new Error(`unknown local review status: ${run.status}`);
-      await delay(500, undefined, { signal: controller.signal });
+      await delay(polls < 4 ? 500 : 2000, undefined, { signal: controller.signal });
+      polls++;
       run = await pollLocalRun(`${route}${scopeQuery(company)}`, controller.signal);
     }
   } catch (error) {
@@ -380,9 +515,13 @@ export async function cmdReviewLocal(options: LocalOptions): Promise<void> {
         process.stderr.write(`Cancellation requested for ${runId}.\n`);
       } catch { process.stderr.write(`Could not confirm cancellation of ${runId}; use heyditto review local-status ${runId}${options.org ? ` --org ${options.org}` : ""} to inspect it.\n`); }
     }
+    const admitAttempts = error instanceof Error ? ((error as Error & { admitAttempts?: number }).admitAttempts ?? 1) : 1;
+    const retryNote = admitAttempts > 1
+      ? `Changed source, profile or context is refused; ${admitAttempts - 1} idempotent ${admitAttempts - 1 === 1 ? "retry" : "retries"} with the same request ID also failed.`
+      : "Changed source, profile or context is refused; no automatic retry was made.";
     if (interrupted || timedOut) {
       process.stderr.write(`${timedOut ? "Local review timed out" : "Local review interrupted"}${runId ? ` (run ${runId})` : posted ? `; admission outcome is unknown (request ${requestId})` : ""}.\n`);
-      if (posted && !runId) process.stderr.write(`Recover the same admission: ${await recovery()}\nChanged source, profile or context is refused; no automatic retry was made.\n`);
+      if (posted && !runId) process.stderr.write(`Recover the same admission: ${await recovery()}\n${retryNote}\n`);
       if (isJSON(options)) {
         const status = timedOut ? "timed_out" : "interrupted";
         writeJSON({ status, requestId, ...(runId ? { runId } : {}), recommendation: { verdict: "none", approved: false, reasons: [timedOut ? "local review timed out; a timed-out run is never approval" : "local review interrupted; an interrupted run is never approval"], blocking: 0, nits: 0 } satisfies Recommendation });
@@ -390,11 +529,11 @@ export async function cmdReviewLocal(options: LocalOptions): Promise<void> {
       process.exitCode = interrupted || 124;
       return;
     }
-    if (posted && !runId && error instanceof ApiError && error.status >= 400 && error.status < 500) {
+    if (posted && !runId && error instanceof ApiError && error.status >= 400 && error.status < 500 && error.status !== 408) {
       if (error.status === 404) throw new Error("The local review endpoint is unavailable on this Ditto backend; no local review was admitted.");
       throw new Error(`Ditto refused the local review request (HTTP ${error.status}${refusalDetail(error.body)}). No review was admitted and nothing was approved.`);
     }
-    if (posted && !runId) throw new Error(`${error instanceof Error ? error.message : String(error)}\nAdmission outcome is unknown; request ${requestId}.\nRecover the same admission: ${await recovery()}\nChanged source, profile or context is refused; no automatic retry was made.`);
+    if (posted && !runId) throw new Error(`${errorDetail(error)}\nAdmission outcome is unknown; request ${requestId}.\nRecover the same admission: ${await recovery()}\n${retryNote}`);
     throw error;
   } finally {
     clearTimeout(timer); process.removeListener("SIGINT", onInt); process.removeListener("SIGTERM", onTerm);
@@ -464,6 +603,32 @@ function printRun(detail: ReviewDetail, options: ScopeOptions): void {
   if (r.reviewUrl) process.stdout.write(`Review: ${r.reviewUrl}\n`);
   if (r.summary) process.stdout.write(`Summary: ${JSON.stringify(r.summary)}\n`);
   if (r.error) process.stdout.write(`Error: ${r.error}\n`);
+}
+
+interface ReviewQueue {
+  queue: { id: string; kind: string; status: string; fullName: string; prNumber: number; headSha: string; createdAt: string; source: string }[];
+  truncated: boolean;
+  securityVisible: boolean;
+  automaticIntervalSeconds: number;
+}
+
+export async function cmdReviewQueue(fullName: string | undefined, options: ScopeOptions): Promise<void> {
+  const company = await resolveScope(options);
+  const query = new URLSearchParams(scopeQuery(company));
+  query.set("queue", "true");
+  if (fullName) query.set("repository", fullName.trim());
+  const out = await apiFetch<ReviewQueue>(`/api/v5/review?${query}`);
+  if (!Array.isArray(out.queue)) throw new Error("This server does not support the review queue yet.");
+  if (isJSON(options)) return writeJSON(out);
+  process.stdout.write(`Automatic code review starts at most once every ${out.automaticIntervalSeconds}s per repository.\n`);
+  if (!out.securityVisible) process.stdout.write("Security Review is unavailable in this workspace.\n");
+  if (!out.queue.length) process.stdout.write("No queued or active reviews.\n");
+  for (const r of out.queue) {
+    const seconds = Math.max(0, Math.floor((Date.now() - Date.parse(r.createdAt)) / 1000));
+    const target = r.prNumber ? `${r.fullName} #${r.prNumber}` : r.fullName;
+    process.stdout.write(`${r.kind}  ${r.status}  ${target}  ${r.headSha.slice(0, 7)}  ${seconds}s old  ${r.source}  ${r.id}\n`);
+  }
+  if (out.truncated) process.stdout.write("Showing the oldest 500 entries. Filter by repository for a narrower view.\n");
 }
 
 export async function cmdReviewRuns(fullName: string | undefined, options: ScopeOptions): Promise<void> {
@@ -624,6 +789,7 @@ export function reviewRepositoryInput(repo: ReviewRepository): Record<string, un
   return {
     ifRevision: repo.revision,
     ...(repo.skipRules !== undefined ? { skipRules: repo.skipRules } : {}),
+    ...(repo.efficientMode !== undefined ? { efficientMode: repo.efficientMode } : {}),
     fullName: repo.fullName,
     endpointId: repo.endpointId,
     enabled: repo.enabled,
@@ -671,6 +837,15 @@ export async function cmdReviewSet(fullName: string, options: SetOptions): Promi
     if (options.fast !== "on" && options.fast !== "off") throw new Error("--fast must be on or off");
     changes.fastMode = options.fast === "on";
   }
+  if (options.efficient !== undefined) {
+    if (options.efficient !== "on" && options.efficient !== "off") throw new Error("--efficient must be on or off");
+    changes.efficientMode = options.efficient === "on";
+  }
+  if (options.mode !== undefined) {
+    const mode = options.mode.trim().toLowerCase();
+    if (!(REVIEW_MODES as readonly string[]).includes(mode)) throw new Error("--mode must be suggest or autofix");
+    changes.mode = mode;
+  }
   if (Object.keys(changes).length === 0) {
     throw new Error("nothing to change; pass at least one --flag (see `heyditto review set --help`)");
   }
@@ -694,6 +869,9 @@ export async function cmdReviewSet(fullName: string, options: SetOptions): Promi
       throw new Error("Skip rules were not saved by this backend. Update the backend and retry.");
     }
   }
+  if ("mode" in changes && saved.mode !== changes.mode) {
+    throw new Error(`Mode was not saved (the backend kept ${saved.mode}). Update the backend and retry.`);
+  }
   if (isJSON(options)) return writeJSON(saved);
   const after = { ...repo, ...changes } as ReviewRepository;
   const lines = [`Saved ${repo.fullName}:`];
@@ -701,6 +879,9 @@ export async function cmdReviewSet(fullName: string, options: SetOptions): Promi
   if ("maxMinutes" in changes) lines.push(`  time limit  ${repo.maxMinutes} → ${after.maxMinutes} min`);
   if ("budgetCents" in changes) lines.push(`  budget/run  ${money(repo.budgetCents)} → ${money(after.budgetCents)}`);
   if ("enabled" in changes) lines.push(`  enabled     ${repo.enabled ? "on" : "off"} → ${after.enabled ? "on" : "off"}`);
+  if ("mode" in changes) {
+    lines.push(`  mode        ${repo.mode} → ${saved.mode}${saved.mode === "suggest" ? " (comments only; Ditto pushes no fix commits)" : " (Ditto may push fix commits to pull requests)"}`);
+  }
   if ("fastMode" in changes) {
     if (saved.fastMode === undefined) {
       lines.push("  fast mode   not saved: this Ditto backend does not support fast mode yet");
@@ -708,7 +889,56 @@ export async function cmdReviewSet(fullName: string, options: SetOptions): Promi
       lines.push(`  fast mode   ${repo.fastMode ? "on" : "off"} → ${saved.fastMode ? "on" : "off"}${saved.fastMode ? " (GLM-5.3-FlashX: faster, about 2.5× the per-token cost)" : ""}`);
     }
   }
+  if ("efficientMode" in changes) {
+    if (saved.efficientMode === undefined) {
+      lines.push("  efficient   not saved: this Ditto backend does not support token efficiency mode yet");
+    } else {
+      lines.push(`  efficient   ${(repo.efficientMode ?? true) ? "on" : "off"} → ${saved.efficientMode ? "on" : "off"}${saved.efficientMode ? " (fewer lenses, lower round cap, final-only PR updates)" : " (all lenses, live progress comment updates)"}`);
+    }
+  }
   process.stdout.write(`${lines.join("\n")}\n`);
+}
+
+function formatPRGate(report: PRGateReport): string {
+  const short = (sha?: string) => (sha ? sha.slice(0, 7) : "");
+  const latest = report.review.latestState
+    ? `${report.review.latestState}${report.review.latestCommit ? `@${short(report.review.latestCommit)}` : ""}`
+    : "none";
+  const runInfo = report.review.runStatus
+    ? `  run=${report.review.runStatus}${report.review.runId ? `(${report.review.runId.slice(0, 8)})` : ""}`
+    : "";
+  const reqSummary = report.checks.required.length ? String(report.checks.required.length) : "none";
+  const lines = [
+    `STATUS: ${report.status}  head=${report.headSha}  base=${report.baseRef}  state=${report.state} draft=${report.draft} mergeable=${report.mergeable} autoMerge=${report.autoMerge}`,
+    `MERGE:  methods=${report.merge.methods.join(",") || "none"}  deleteBranchOnMerge=${report.merge.deleteBranchOnMerge}`,
+    `REVIEW: exactHeadApproved=${report.review.exactHeadApproved}  inProgress=${report.review.inProgress}  latest=${latest}${runInfo}`,
+    `CHECKS: required=${reqSummary}  passed=${report.checks.passed}  pending=[${report.checks.pending.join(",")}]  failed=[${report.checks.failed.join(",")}]  missing=[${report.checks.missing.join(",")}]  (allRuns=${report.checks.allRuns}, nonTerminal=${report.checks.nonTerminal}, failedAny=[${report.checks.failedAny.join(",")}])`,
+    `THREADS: unresolved=${report.threads.unresolved}/${report.threads.total} (complete=${report.threads.complete})`,
+  ];
+  if (report.branchRules.warning) lines.push(`RULES_WARNING: ${report.branchRules.warning}`);
+  for (const b of report.blocking) lines.push(`BLOCKING: ${b}`);
+  for (const w of report.waiting) lines.push(`WAITING: ${w}`);
+  return `${lines.join("\n")}\n`;
+}
+
+export async function cmdReviewGate(prArg: string, options: GateOptions): Promise<void> {
+  const pr = intFlag("<pr-number>", prArg, 1, 1_000_000_000);
+  let repo = options.repository?.trim();
+  if (!repo) {
+    const cwd = path.resolve(options.directory ?? ".");
+    repo = repositoryFromRemote((await reviewGit(cwd, ["remote", "get-url", "origin"])).toString("utf8"));
+  }
+  if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo)) {
+    throw new Error(`${repo} is not a repository; pass --repository owner/name`);
+  }
+  const company = await resolveScope(options);
+  const params = new URLSearchParams({ repository: repo, pr: String(pr) });
+  if (company) params.set("company", company.id);
+  const report = await apiFetch<PRGateReport>(`/api/v5/review/pr-gate?${params.toString()}`);
+  if (isJSON(options)) writeJSON(report);
+  else process.stdout.write(formatPRGate(report));
+  if (report.status === "WAITING") process.exitCode = 2;
+  else if (report.status !== "READY") process.exitCode = 1;
 }
 
 interface AddOptions extends ScopeOptions {
@@ -716,6 +946,7 @@ interface AddOptions extends ScopeOptions {
   maxMinutes?: string;
   budgetCents?: string;
   fast?: string;
+  efficient?: string;
   verdicts?: string;
   open?: boolean;
 }
@@ -751,6 +982,7 @@ export async function cmdReviewAdd(fullName: string, options: AddOptions): Promi
   const budgetCents =
     options.budgetCents === undefined ? ADD_DEFAULT_BUDGET_CENTS : intFlag("--budget-cents", options.budgetCents, 1, MAX_BUDGET_CENTS);
   const fast = onOff("--fast", options.fast);
+  const efficient = onOff("--efficient", options.efficient);
   const verdicts = onOff("--verdicts", options.verdicts) ?? ADD_DEFAULT_VERDICTS;
   const company = await resolveScope(options);
   const repos = await listReviewRepositories(company);
@@ -780,6 +1012,7 @@ export async function cmdReviewAdd(fullName: string, options: AddOptions): Promi
     budgetCents,
     maxMinutes,
     ...(fast !== undefined ? { fastMode: fast } : {}),
+    ...(efficient !== undefined ? { efficientMode: efficient } : {}),
     reviewVerdicts: verdicts,
   };
   const put = () => apiFetch<ReviewRepository>(`/api/v5/review/repositories${scopeQuery(company)}`, { method: "PUT", body });
@@ -811,6 +1044,7 @@ export async function cmdReviewAdd(fullName: string, options: AddOptions): Promi
   ];
   if (saved.reviewVerdicts !== undefined) lines.push(`  verdicts    ${saved.reviewVerdicts ? "on (approve or request changes)" : "off (comments only)"}`);
   if (saved.fastMode !== undefined) lines.push(`  fast mode   ${saved.fastMode ? "on" : "off"}`);
+  if (saved.efficientMode !== undefined) lines.push(`  efficient   ${saved.efficientMode ? "on" : "off"}`);
   lines.push(`Change any setting: heyditto review set ${saved.fullName ?? name} --help`);
   process.stdout.write(`${lines.join("\n")}\n`);
 }
@@ -832,7 +1066,7 @@ export function registerReviewCommands(
       .addOption(orgOption())
       .addOption(outputOption())
       .action(cmdReviewRepos),
-    `  heyditto review repos --org omni-aura
+    `  heyditto review repos --org acme
   heyditto review repos --output json`,
   );
   const scoped = (command: Command): Command => command.addOption(orgOption()).addOption(outputOption());
@@ -845,13 +1079,13 @@ export function registerReviewCommands(
     .option("--repository <owner/name>", "Review repository (default: current checkout's GitHub origin)")
     .option("--directory <directory>", "checkout to review (default: current directory)")
     .option("--preview", "inspect selected paths and upload size locally; no auth, upload or inference")
-    .option("--timeout <seconds>", "cancel after this many seconds including capture and queue time (1-1800; default 1200, 1800 for deep)")
+    .option("--timeout <seconds>", `cancel after this many seconds including capture and queue time (1-${LOCAL_MAX_TIMEOUT_SECONDS}; default 1200, ${LOCAL_DEEP_DEFAULT_TIMEOUT_SECONDS} for deep)`)
     .option("--request-id <uuid>", "recover an uncertain admission with exactly the same source, profile and context")
     .option("--gate", "exit 0 only on an approve recommendation, 2 on changes requested, 1 when there is no recommendation; a timeout (124) or interrupt (130/143) keeps its own code and is never approval")
     .option("--trace <file>", "the coding agent's session (Claude Code or Codex JSONL): its prompt and steps become review input, and its linked issue's written requirements are checked; read only, never deleted")
     .option("--issue <key>", "the Jira issue this change delivers (default: a [KEY-1] tag or tracker link in the trace prompt or context)"))
     .action(cmdReviewLocal),
-    `  heyditto review local --preview\n  heyditto review local --staged --profile quick --org omniaura\n  heyditto review local --base main --context-file .tmp/task.md --output json\n  heyditto review local --base main --trace ~/.claude/projects/<project>/<session>.jsonl --issue DITTO-2434\n\nExit status: 0 approved or no blocking issue, 1 incomplete or failed, ${REQUEST_CHANGES_EXIT} changes requested.`);
+    `  heyditto review local --preview\n  heyditto review local --staged --profile quick --org acme\n  heyditto review local --base main --context-file .tmp/task.md --output json\n  heyditto review local --base main --trace ~/.claude/projects/<project>/<session>.jsonl --issue DITTO-2434\n\nExit status: 0 approved or no blocking issue, 1 incomplete or failed, ${REQUEST_CHANGES_EXIT} changes requested.`);
   scoped(review.command("local-status").description("inspect a pre-PR review run without starting or retrying it")
     .argument("<run-id>", "local review run UUID")
     .option("--gate", "exit 0 only on approve (never, since status cannot verify the working tree), 2 on changes, 1 otherwise")).action(cmdReviewLocalStatus);
@@ -860,15 +1094,27 @@ export function registerReviewCommands(
   const watched = (command: Command): Command => command
     .option("--interval <seconds>", "poll interval (1-60 seconds)", "10")
     .option("--timeout <seconds>", "stop waiting after this many seconds (review continues)", "3600");
+  scoped(review.command("queue").description("show queued and active code reviews and visible Security Review runs")
+    .argument("[repository]", "filter by owner/name")).action(cmdReviewQueue);
   scoped(review.command("runs").description("list recent review runs in this workspace")
     .argument("[repository]", "filter by owner/name")).action(cmdReviewRuns);
   scoped(review.command("pulls").description("list open pull requests available to review")
     .argument("<repository>", "owner/name")).action(cmdReviewPulls);
   addExamples(
+    scoped(review.command("gate").description("check exact-head merge readiness for a PR (checks, rules, ditto-code approval, active run, threads) in one call")
+      .argument("<pr-number>", "pull request number")
+      .option("--repository <owner/name>", "GitHub repository (default: current checkout's origin remote)")
+      .option("--directory <directory>", "checkout directory for origin auto-detection (default: current directory)")),
+    `  heyditto review gate 303 --org omniaura
+  heyditto review gate 303 --repository acme/api --org acme --output json
+
+Exit status: 0 READY, 2 WAITING, 1 BLOCKED.`,
+  ).action(cmdReviewGate);
+  addExamples(
     watched(scoped(review.command("start").description("request a review of the current PR head (uses the repository's budget; re-reviews cost a new attempt)")
       .argument("<repository>", "owner/name").argument("<pr-number>", "open pull request number")
       .option("--watch", "follow the requested run until it finishes"))).action(cmdReviewStart),
-    `  heyditto review start ditto-assistant/console 88 --org omniaura --watch`,
+    `  heyditto review start acme/api 88 --org acme --watch`,
   );
   scoped(review.command("status").description("show run status; JSON includes results and prior attempts")
     .argument("<run-id>", "review run UUID")).action(cmdReviewStatus);
@@ -893,7 +1139,7 @@ export function registerReviewCommands(
       .addOption(outputOption())
       .action(cmdReviewAccess),
     `  heyditto review access
-  heyditto review access ditto-assistant/homebrew-tap --open
+  heyditto review access acme/homebrew-tap --open
   heyditto review access acme/api acme/web --wait --output json
   heyditto review access acme/api --all --open`,
   );
@@ -907,11 +1153,12 @@ export function registerReviewCommands(
       .option("--budget-cents <n>", `spend limit of one review, in cents (1-10000, default ${ADD_DEFAULT_BUDGET_CENTS})`)
       .option("--verdicts <on|off>", "approve or request changes after each review (default on)")
       .option("--fast <on|off>", "fast mode: review on GLM-5.3-FlashX (faster, about 2.5x the per-token cost)")
+      .option("--efficient <on|off>", "token efficiency mode: fewer lenses, lower round cap, final-only PR updates (default on)")
       .option("--open", "if the Ditto Code app cannot access the repository, open the GitHub page that grants it")
       .addOption(orgOption())
       .addOption(outputOption())
       .action(cmdReviewAdd),
-    `  heyditto review add ditto-assistant/ditto-cli --org omniaura
+    `  heyditto review add acme/api --org acme
   heyditto review add acme/docs --verdicts off
   heyditto review add acme/api --budget-cents 300 --max-minutes 20 --endpoint 44444444-…`,
   );
@@ -926,12 +1173,17 @@ export function registerReviewCommands(
       .option("--skip-rules-file <file>", "replace PR skip rules from a JSON file (headBranches, baseBranches, titles, authors, labels, bots)")
       .option("--clear-skip-rules", "remove all PR skip rules")
       .option("--fast <on|off>", "fast mode: review on GLM-5.3-FlashX (faster, about 2.5x the per-token cost)")
+      .option("--efficient <on|off>", "token efficiency mode: fewer lenses, lower round cap, final-only PR updates (default on)")
+      .addOption(new Option("--mode <mode>", "suggest: comment only; autofix: Ditto also pushes fix commits to the PR").choices([...REVIEW_MODES]))
       .addOption(orgOption())
       .addOption(outputOption())
       .action(cmdReviewSet),
-    `  heyditto review set ditto-assistant/console --max-minutes 20 --org omni-aura
+    `  heyditto review set acme/api --max-minutes 20 --org acme
   heyditto review set acme/api --budget-cents 300 --enabled on
-  heyditto review set acme/api --fast on --org omniaura`,
+  heyditto review set acme/api --fast on --org acme
+  heyditto review set acme/api --mode suggest --org acme   # turn autofix off
+  heyditto review set acme/api --mode autofix --org acme   # let Ditto push fix commits`,
   );
   registerReviewFindingCommands(review, addExamples, outputOption, orgOption);
+  registerReviewSecurityCommands(review, addExamples, outputOption, orgOption);
 }

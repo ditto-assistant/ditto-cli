@@ -25,7 +25,8 @@ test("global --help prints command list", () => {
   assert.match(result.stdout, /Commands:/);
   assert.match(result.stdout, /\bsave\b/);
   assert.match(result.stdout, /\bsearch\b/);
-  assert.match(result.stdout, /\bgraphs\b/);
+  assert.match(result.stdout, /\bspaces\|graphs\b/);
+  assert.match(result.stdout, /\btools\b/);
 });
 
 test("global -h prints help", () => {
@@ -82,20 +83,59 @@ test("update --help prints file and revision options", () => {
   assert.match(result.stdout, /--base-revision/);
 });
 
-test("graphs --help prints graph subcommands", () => {
-  const result = run(["graphs", "--help"]);
-  assert.equal(result.status, 0);
-  assert.match(result.stdout, /create/);
-  assert.match(result.stdout, /list/);
-  assert.match(result.stdout, /add/);
-  assert.match(result.stdout, /remove/);
-  assert.match(result.stdout, /subscribers/);
+test("spaces --help and graphs --help alias print space subcommands", () => {
+  for (const cmd of ["spaces", "graphs"]) {
+    const result = run([cmd, "--help"]);
+    assert.equal(result.status, 0);
+    assert.match(result.stdout, /create/);
+    assert.match(result.stdout, /available/);
+    assert.match(result.stdout, /list/);
+    assert.match(result.stdout, /add/);
+    assert.match(result.stdout, /remove/);
+    assert.match(result.stdout, /subscribers/);
+    assert.match(result.stdout, /sharing/);
+  }
 });
 
-test("graphs add --help prints subcommand help", () => {
-  const result = run(["graphs", "add", "--help"]);
+test("spaces create --help exposes description, parent, and app options", () => {
+  const result = run(["spaces", "create", "--help"]);
   assert.equal(result.status, 0);
-  assert.match(result.stdout, /Usage: heyditto graphs add/);
+  assert.match(result.stdout, /Usage: heyditto spaces create/);
+  assert.match(result.stdout, /--description/);
+  assert.match(result.stdout, /--parent/);
+  assert.match(result.stdout, /--app/);
+  const conflict = run(["spaces", "create", "Demo", "--parent", "acme/cases", "--app", "app-1"]);
+  assert.notEqual(conflict.status, 0);
+  assert.match(conflict.stderr, /either --parent or --app, not both/);
+  const emptyParent = run(["spaces", "create", "Demo", "--parent", "   "]);
+  assert.notEqual(emptyParent.status, 0);
+  assert.match(emptyParent.stderr, /--parent must not be empty/);
+  const emptyApp = run(["spaces", "create", "Demo", "--app", ""]);
+  assert.notEqual(emptyApp.status, 0);
+  assert.match(emptyApp.stderr, /--app must not be empty/);
+});
+
+test("explicitly empty --space or --kg fails before auth", () => {
+  for (const args of [
+    ["delete", "mem-1", "--confirm", "--space", ""],
+    ["delete", "mem-1", "--confirm", "--space", "   "],
+    ["delete", "mem-1", "--confirm", "--kg", ""],
+    ["search", "notes", "--space", ""],
+    ["archive", "mem-1", "--space", "  "],
+  ]) {
+    const result = run(args);
+    assert.notEqual(result.status, 0, args.join(" "));
+    assert.match(result.stderr, /must not be empty/, args.join(" "));
+  }
+});
+
+test("spaces add --help and graphs add --help print subcommand help", () => {
+  const result = run(["spaces", "add", "--help"]);
+  assert.equal(result.status, 0);
+  assert.match(result.stdout, /Usage: heyditto spaces add/);
+  const alias = run(["graphs", "add", "--help"]);
+  assert.equal(alias.status, 0);
+  assert.match(alias.stdout, /Usage: heyditto spaces add/);
 });
 
 test("new MCP-backed command help is exposed", () => {
@@ -108,6 +148,22 @@ test("new MCP-backed command help is exposed", () => {
   assert.match(result.stdout, /graph-sharing\|set_knowledge_graph_sharing/);
   assert.match(result.stdout, /delete\|delete_memory/);
   assert.match(result.stdout, /aggregate\|aggregate_memories/);
+});
+
+test("archive commands are exposed and validate before auth", () => {
+  const help = run(["--help"]);
+  assert.equal(help.status, 0);
+  assert.match(help.stdout, /archive\|archive_memory/);
+  assert.match(help.stdout, /unarchive\|unarchive_memory/);
+  const archiveHelp = run(["archive", "--help"]);
+  assert.equal(archiveHelp.status, 0);
+  assert.match(archiveHelp.stdout, /Restore with 'heyditto unarchive'/);
+  const missing = run(["archive"]);
+  assert.notEqual(missing.status, 0);
+  assert.match(missing.stderr, /missing required argument/);
+  const both = run(["my-memories", "--archived", "--include-archived"]);
+  assert.notEqual(both.status, 0);
+  assert.match(both.stderr, /only one of --archived or --include-archived/);
 });
 
 test("graph sharing help exposes enable and disable", () => {
@@ -123,10 +179,13 @@ test("delete requires explicit confirmation before auth", () => {
   assert.match(result.stderr, /required option '--confirm'/);
 });
 
-test("graphs available help exposes readable graph listing", () => {
-  const result = run(["graphs", "available", "--help"]);
+test("spaces available help exposes readable space listing", () => {
+  const result = run(["spaces", "available", "--help"]);
   assert.equal(result.status, 0);
-  assert.match(result.stdout, /list readable workspaces/);
+  assert.match(result.stdout, /list readable spaces/);
+  const alias = run(["graphs", "available", "--help"]);
+  assert.equal(alias.status, 0);
+  assert.match(alias.stdout, /list readable spaces/);
 });
 
 test("init help defaults to agent setup without showing legacy flag", () => {
@@ -148,6 +207,15 @@ test("init rejects conflicting name aliases before auth", () => {
   const result = run(["init", "--name", "one", "--agent-caller", "two", "--json"]);
   assert.notEqual(result.status, 0);
   assert.match(result.stderr, /use either --name or --agent-caller/);
+});
+
+test("login --help exposes headless, wait, no-open, and json options", () => {
+  const result = run(["login", "--help"]);
+  assert.equal(result.status, 0);
+  assert.match(result.stdout, /--headless/);
+  assert.match(result.stdout, /--wait/);
+  assert.match(result.stdout, /--no-open/);
+  assert.match(result.stdout, /--json/);
 });
 
 test("--version prints package version", () => {
@@ -216,4 +284,64 @@ test("endpoints set --help documents the enum choices it validates", () => {
   ]) {
     assert.ok(flat.includes(`(choices: ${choices})`), `endpoints set --help does not offer ${choices}`);
   }
+});
+
+test("tools and mcp --help expose personal-account default, endpoint attachment, schema, call, and download", () => {
+  const toolsHelp = run(["tools", "--help"]);
+  assert.equal(toolsHelp.status, 0);
+  assert.match(toolsHelp.stdout, /servers/);
+  assert.match(toolsHelp.stdout, /list/);
+  assert.match(toolsHelp.stdout, /describe/);
+  assert.match(toolsHelp.stdout, /call/);
+  assert.match(toolsHelp.stdout, /personal/i);
+  assert.match(toolsHelp.stdout, /--endpoint/);
+  assert.match(toolsHelp.stdout, /--personal/);
+
+  const serversHelp = run(["tools", "servers", "--help"]);
+  assert.equal(serversHelp.status, 0);
+  assert.match(serversHelp.stdout, /--endpoint/);
+  assert.match(serversHelp.stdout, /--personal/);
+  assert.match(serversHelp.stdout, /--profile/);
+
+  const callHelp = run(["tools", "call", "--help"]);
+  assert.equal(callHelp.status, 0);
+  assert.match(callHelp.stdout, /--json/);
+  assert.match(callHelp.stdout, /--stdin/);
+  assert.match(callHelp.stdout, /--arg/);
+  assert.match(callHelp.stdout, /--download/);
+  assert.match(callHelp.stdout, /--endpoint/);
+  assert.match(callHelp.stdout, /--personal/);
+
+  const mcpHelp = run(["mcp", "--help"]);
+  assert.equal(mcpHelp.status, 0);
+  assert.match(mcpHelp.stdout, /heyditto tools/);
+
+  const policyHelp = run(["tools", "policy", "set", "--help"]);
+  assert.equal(policyHelp.status, 0);
+  assert.match(policyHelp.stdout, /--approval-mode/);
+  assert.match(policyHelp.stdout, /--add-auto-approve/);
+  assert.match(policyHelp.stdout, /--client-approvals/);
+});
+
+test("subnet-discord --help exposes all subcommands and native MCP tool note", () => {
+  const result = run(["subnet-discord", "--help"]);
+  assert.equal(result.status, 0);
+  for (const sub of ["connect", "confirm", "status", "configure|bind", "channels", "read", "post", "thread", "disconnect"]) {
+    assert.ok(result.stdout.includes(sub), `subnet-discord --help missing ${sub}`);
+  }
+  assert.match(result.stdout, /subnet_discord_connect/);
+  assert.match(result.stdout, /subnet_discord_create_thread/);
+  assert.equal(result.stderr, "");
+
+  for (const sub of ["connect", "bind"]) {
+    const subHelp = run(["subnet-discord", sub, "--help"]);
+    assert.equal(subHelp.status, 0);
+    assert.match(subHelp.stdout, /--space <alias>/);
+    assert.match(subHelp.stdout, /--kg <kgId>/);
+  }
+
+  const agentsMoveHelp = run(["agents", "move", "--help"]);
+  assert.equal(agentsMoveHelp.status, 0);
+  assert.match(agentsMoveHelp.stdout, /--to <space>/);
+  assert.match(agentsMoveHelp.stdout, /--space <alias>/);
 });

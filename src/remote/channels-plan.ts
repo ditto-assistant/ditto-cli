@@ -3,10 +3,11 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import { writePrivateSettings } from "../agents/claude-mcp.js";
 import type { HarnessPlan } from "../agents/types.js";
+import type { RemoteAnnounceExtras } from "./protocol.js";
 
 /** A launch-scoped stdio server. Authentication stays in inherited config,
  * never argv, and the client must explicitly opt this custom channel in. */
-export function withChannelServer(plan: HarnessPlan, sessionId: string, cwd: string): HarnessPlan {
+export function withChannelServer(plan: HarnessPlan, sessionId: string, cwd: string, announce: RemoteAnnounceExtras = {}): HarnessPlan {
   const args: string[] = [];
   const config: { mcpServers: Record<string, unknown> } = { mcpServers: {} };
   let fromFile = false;
@@ -35,7 +36,12 @@ export function withChannelServer(plan: HarnessPlan, sessionId: string, cwd: str
   config.mcpServers["ditto-remote"] = {
     command: process.execPath,
     args: [fileURLToPath(new URL("./channel-server.js", import.meta.url))],
-    env: { DITTO_REMOTE_SESSION_ID: sessionId, DITTO_REMOTE_CWD: cwd },
+    env: {
+      DITTO_REMOTE_SESSION_ID: sessionId,
+      DITTO_REMOTE_CWD: cwd,
+      // v1.2: start request, model and route, announced with the session.
+      ...(Object.keys(announce).length ? { DITTO_REMOTE_ANNOUNCE: JSON.stringify(announce) } : {}),
+    },
   };
   args.push("--mcp-config", fromFile ? writePrivateSettings(JSON.stringify(config)) : JSON.stringify(config));
   args.push("--dangerously-load-development-channels", "server:ditto-remote");

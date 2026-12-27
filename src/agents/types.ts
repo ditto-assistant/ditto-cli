@@ -3,9 +3,9 @@
 import type { ClaudeHookAttachment } from "./claude-hooks.js";
 import type { ClaudeMcpAttachment } from "./claude-mcp.js";
 
-export type Harness = "claude" | "codex" | "grok" | "cursor" | "opencode";
+export type Harness = "claude" | "codex" | "grok" | "gemini" | "cursor" | "opencode" | "antigravity";
 
-export const HARNESSES: readonly Harness[] = ["claude", "codex", "grok", "cursor", "opencode"];
+export const HARNESSES: readonly Harness[] = ["claude", "codex", "grok", "gemini", "cursor", "opencode", "antigravity"];
 
 export const KEY_EXPIRIES = [
   "1h",
@@ -54,6 +54,12 @@ export interface PlanInput {
   mcpApiKey?: string;
   /** Direct CLIProxy inference; do not forward Router headers or auth overrides. */
   localInference?: boolean;
+  /**
+   * CLIProxy only: the dedicated model id Claude Code's Auto Mode classifier
+   * requests (CLAUDE_CODE_AUTO_MODE_MODEL), already checked against the
+   * proxy's catalog by cliProxyClassifierModel.
+   */
+  autoModeClassifierModel?: string;
   /** Ditto session id sent as X-Ditto-Session-Id. */
   sessionId: string;
   /**
@@ -83,7 +89,7 @@ export interface PlanInput {
   mcp?: ClaudeMcpAttachment;
   /** Ditto's own Claude Code hooks from the repository profile (claude-hooks.ts); Claude only. */
   hooks?: ClaudeHookAttachment;
-  /** Keep model inference on the user's native Claude Code account. */
+  /** Keep model inference on the user's native harness subscription/account (Ditto supplies MCP tools and remote control). */
   mcpOnly?: boolean;
   remoteTransport?: "cli" | "channels";
   /** Where the harness runs; relative paths in its passthrough argv mean files there. */
@@ -113,6 +119,7 @@ export function stripSeparator(args: string[]): string[] {
 /** Applies a plan's env changes to a copy of the given environment. */
 export function childEnv(plan: HarnessPlan, parent: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...parent };
+  delete env.DITTO_SESSION_ATTACH_TOKEN;
   for (const k of plan.envUnset) delete env[k];
   Object.assign(env, plan.envSet);
   return env;

@@ -26,8 +26,9 @@ const APP = {
 };
 const ENDPOINT = { id: "11111111-1111-1111-1111-111111111111", slug: "screener", name: "Screener", model: "openai/gpt-5.6-luna", status: "active", spendPeriod: "monthly" };
 
-function startStub() {
+function startStub({ failRevoke = false, failMint = false } = {}) {
   const calls = [];
+  let minted;
   const server = http.createServer((req, res) => {
     let body = "";
     req.on("data", (c) => (body += c));
@@ -42,6 +43,20 @@ function startStub() {
       if (u.startsWith("/api/v5/admin/apps") && req.headers.authorization !== "Bearer ditto_mcp_test") return json(401, { message: "unauthorized" });
       if (u === "/api/v5/admin/apps" && req.method === "GET") return json(200, { apps: [APP] });
       if (u === "/api/v5/admin/apps" && req.method === "POST") return json(200, { ...APP, appID: "newapp-1a2b", name: JSON.parse(body).name, appSecret: SECRET, consentRationale: undefined });
+      if (u === "/api/v5/admin/apps?company=org-1") return json(200, { apps: [APP] });
+      const base = `/api/v5/admin/apps/${APP.appID}`;
+      const key = { id: 17, name: "server", scopes: ["admin:users:write"], createdAt: APP.createdAt, revoked: false };
+      if (u === `${base}/keys` && req.method === "GET") return minted ? json(200, { keys: [{ ...minted, key: SECRET }] }) : json(204);
+      if (u === `${base}/keys` && req.method === "POST") {
+        minted = { ...key, ...JSON.parse(body) };
+        if (failMint) return json(500, { message: SECRET });
+        return json(200, { ...minted, key: SECRET, unexpected: SECRET });
+      }
+      if (u === `${base}/keys/17/revoke` && req.method === "POST") {
+        return failRevoke ? json(403, { message: SECRET }) : json(200, { id: 17, revoked: true });
+      }
+      if (u === `${base}/provisioning` && req.method === "GET") return json(200, { sponsorMemory: false, allowMemoryLinks: true });
+      if (u === `${base}/provisioning` && req.method === "PUT") return json(200, JSON.parse(body));
       if (u === `/api/v5/admin/apps/${APP.appID}` && req.method === "PATCH") return json(200, { ...APP, ...JSON.parse(body) });
       if (u === `/api/v5/admin/apps/${APP.appID}/rotate-secret` && req.method === "POST") return json(200, { appID: APP.appID, appSecret: SECRET });
       if (u === `/api/v5/admin/apps/${APP.appID}/verify-callback-origin` && req.method === "POST") {
@@ -260,4 +275,86 @@ test("apps endpoints detach asks for the slug unless --yes", async () => {
   } finally {
     await stub.close();
   }
+});
+
+const mint = ["apps", "admin-keys", "create", APP.appID, "--name", "server", "--scopes", "admin:users:write,admin:agents:write,admin:memory-links:write"];
+const destination = ["--store", "github", "--repo", "acme/server"];
+
+test("apps admin-keys uses scoped keys and exposes only metadata, even in JSON", async (t) => {
+  const stub = await startStub();
+  t.after(stub.close);
+  const fake = createFakeCLIs(["gh"]);
+  const env = { ...baseEnv(stub), ...fake.env() };
+  const issued = await run([...mint, ...destination, "--company", "org-1", "--yes", "--output", "json"], env);
+  assert.equal(issued.code, 0, issued.stderr);
+  assert.ok(!(issued.stdout + issued.stderr).includes(SECRET));
+  assert.equal(JSON.parse(issued.stdout).id, 17);
+  assert.equal(stub.calls[0].url, "/api/v5/admin/apps?company=org-1");
+  assert.deepEqual(stub.calls[2].body, { name: "server", scopes: mint.at(-1).split(",") });
+  assert.equal(fake.writes()[0].stdin, SECRET);
+  assert.ok(fake.writes()[0].args.includes("DITTO_ADMIN_KEY"));
+  assert.ok(fake.calls().every(c => !c.args.join(" ").includes(SECRET)));
+  const listed = await run(["apps", "admin-keys", "list", APP.appID, "--output", "json"], env);
+  assert.equal(listed.code, 0, listed.stderr);
+  assert.ok(!listed.stdout.includes(SECRET));
+  assert.equal(JSON.parse(listed.stdout).keys[0].id, 17);
+  const revoked = await run(["apps", "admin-keys", "revoke", APP.appID, "17", "--yes", "--output", "json"], env);
+  assert.equal(revoked.code, 0, revoked.stderr);
+  assert.equal(JSON.parse(revoked.stdout).revoked, true);
+  assert.equal(stub.calls.at(-1).method, "POST");
+  assert.equal(stub.calls.at(-1).url, `/api/v5/admin/apps/${APP.appID}/keys/17/revoke`);
+});
+
+test("apps admin-keys rejects unconfirmed writes, missing stores, invalid scopes and IDs before mutation", async (t) => {
+  const stub = await startStub();
+  t.after(stub.close);
+  const env = { ...baseEnv(stub), ...createFakeCLIs(["gh"]).env() };
+  for (const args of [
+    [...mint, ...destination], [...mint, "--yes"], [...mint.slice(0, -1), "*", ...destination, "--yes"],
+    ["apps", "admin-keys", "revoke", APP.appID, "17"],
+    ["apps", "admin-keys", "revoke", APP.appID, "17/../1", "--yes"],
+  ]) {
+    assert.notEqual((await run(args, env)).code, 0);
+  }
+  assert.ok(stub.calls.every(c => c.method === "GET"));
+});
+
+test("apps admin-keys revokes undelivered keys and never prints error bodies", async (t) => {
+  for (const scenario of [{}, { failRevoke: true }, { failMint: true }]) {
+    const stub = await startStub(scenario);
+    t.after(stub.close);
+    const fake = createFakeCLIs(["gh"]);
+    const out = await run([...mint, ...destination, "--yes"], { ...baseEnv(stub), ...fake.env({ FAKE_CLI_FAIL: "secret set" }) });
+    assert.notEqual(out.code, 0);
+    assert.ok(!(out.stdout + out.stderr).includes(SECRET));
+    if (scenario.failMint) {
+      assert.match(out.stderr, /HTTP 500.*Matching active key IDs: 17/);
+      const retry = await run([...mint, ...destination, "--yes"], { ...baseEnv(stub), ...fake.env() });
+      assert.notEqual(retry.code, 0);
+      assert.match(retry.stderr, /already uses this name/);
+      assert.equal(stub.calls.filter(c => c.method === "POST").length, 1);
+    } else {
+      assert.match(stub.calls.at(-1).url, /keys\/17\/revoke$/);
+      assert.match(out.stderr, scenario.failRevoke ? /admin-keys revoke .* 17/ : /revoked/i);
+    }
+  }
+});
+
+test("apps provisioning requires explicit policy and owner confirmation before spending", async (t) => {
+  const stub = await startStub();
+  t.after(stub.close);
+  const env = baseEnv(stub);
+  const shown = await run(["apps", "provisioning", "show", APP.appID, "--output", "json"], env);
+  assert.equal(shown.code, 0, shown.stderr);
+  assert.equal(JSON.parse(shown.stdout).sponsorMemory, false);
+  const set = ["apps", "provisioning", "set", APP.appID, "--sponsor-memory", "on", "--allow-memory-links", "off"];
+  assert.match((await run(set, env)).stderr, /--yes/);
+  assert.notEqual((await run([...set.slice(0, -2), "--yes"], env)).code, 0);
+  assert.notEqual((await run([...set.slice(0, -1), "maybe", "--yes"], env)).code, 0);
+  assert.ok(stub.calls.every(c => c.method === "GET"));
+  const updated = await run([...set, "--yes", "--output", "json"], env);
+  assert.equal(updated.code, 0, updated.stderr);
+  assert.equal(stub.calls.at(-1).method, "PUT");
+  assert.deepEqual(stub.calls.at(-1).body, { sponsorMemory: true, allowMemoryLinks: false });
+  assert.equal(JSON.parse(updated.stdout).sponsorMemory, true);
 });

@@ -42,6 +42,19 @@ function claudeProjectsDir(): string {
   return path.join(home, "projects");
 }
 
+/**
+ * Replaces paths inside JSON text, where a Windows path has its backslashes
+ * escaped. One pass, longest source first: a worktree lives inside its
+ * repository, so a second pass would rewrite the first one's result.
+ */
+export function moveJsonPaths(text: string, moves: Array<[from: string, to: string]>): string {
+  const inJson = (p: string) => JSON.stringify(p).slice(1, -1);
+  const targets = new Map([...moves].reverse().map(([from, to]) => [inJson(from), inJson(to)]));
+  const sources = [...targets.keys()].sort((a, b) => b.length - a.length);
+  const pattern = sources.map((s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
+  return text.replace(new RegExp(pattern, "g"), (hit) => targets.get(hit) ?? hit);
+}
+
 /** Copies a Claude transcript to a new session id (and, when the cwd moved, the new project slug). */
 async function forkClaudeTranscript(oldId: string, newId: string, fromCwd: string, toCwd: string): Promise<string> {
   const loc = await locateClaude(oldId, fromCwd);
@@ -54,7 +67,7 @@ async function forkClaudeTranscript(oldId: string, newId: string, fromCwd: strin
   if (!jsonl) throw new Error(`transcript ${oldId}.jsonl not found`);
   let text = await readFile(jsonl, "utf8");
   text = text.split(oldId).join(newId);
-  if (fromCanon !== toCanon) text = text.split(fromCanon).join(toCanon).split(fromCwd).join(toCwd);
+  if (fromCanon !== toCanon) text = moveJsonPaths(text, [[fromCanon, toCanon], [fromCwd, toCwd]]);
   const target = path.join(toDir, `${newId}.jsonl`);
   await writeFile(target, text);
   const subdir = path.join(path.dirname(jsonl), oldId);

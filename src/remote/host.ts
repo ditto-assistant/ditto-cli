@@ -1,15 +1,20 @@
 import os from "node:os";
-import { packageVersion } from "../config.js";
+import { authFilePath, packageVersion } from "../config.js";
 import { readStoredAuth, updateStoredAuth } from "../store.js";
 import {
   type CheckpointRequestFrame,
   HOST_WS_PATH,
   type HostCapabilities,
   type HostFrame,
+  type HostInventory,
   type PromptAnswerFrame,
   type ServerFrame,
   type SessionAnnounceFrame,
   type SessionCommandsFrame,
+  type SessionHandedOffFrame,
+  type SessionRestoreFrame,
+  type SessionStartFrame,
+  type SessionStartResultFrame,
   type SessionStatus,
   type TurnFinishedFrame,
   type TurnDeliverFrame,
@@ -32,6 +37,25 @@ export interface HostHandlers {
   onInterrupt: (turnId: string) => void;
   onCheckpoint: (request: CheckpointRequestFrame) => void;
   onPromptAnswer?: (answer: PromptAnswerFrame) => void;
+  onRestore?: (request: SessionRestoreFrame) => void;
+  onHandedOff?: (notice: SessionHandedOffFrame) => void;
+  /** v1.2: only hosts that advertise `capabilities.sessionStart` get these. */
+  onSessionStart?: (request: SessionStartFrame) => void;
+}
+
+/** Environment variable carrying a scoped attach token for a remote-started session. */
+export const SESSION_ATTACH_TOKEN_ENV = "DITTO_SESSION_ATTACH_TOKEN";
+
+/** A UUID host id from DITTO_HOST_ID: Ditto Desktop runs sessions as its own machine. */
+export function hostIdOverride(env: NodeJS.ProcessEnv = process.env): string | undefined {
+  const value = env.DITTO_HOST_ID?.trim();
+  return value && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value) ? value.toLowerCase() : undefined;
+}
+
+/** A scoped attach token from DITTO_SESSION_ATTACH_TOKEN for a remote-started session. */
+export function sessionAttachTokenOverride(env: NodeJS.ProcessEnv = process.env): string | undefined {
+  const value = env[SESSION_ATTACH_TOKEN_ENV]?.trim();
+  return value || undefined;
 }
 
 export interface HostClientOptions {
@@ -40,6 +64,12 @@ export interface HostClientOptions {
   capabilities: HostCapabilities;
   handlers: HostHandlers;
   name?: string;
+  /** Default "cli". */
+  kind?: "cli" | "desktop";
+  /** v1.2: the `session.start` request id this scoped session is answering. */
+  startRequestId?: string;
+  /** v1.2: short-lived scoped token issued for a remote-started session on an enrolled host. */
+  attachToken?: string;
   /** Called for status lines; defaults to silence. */
   log?: (line: string) => void;
   /**
@@ -69,6 +99,9 @@ function wsUrl(baseUrl: string): string {
 export class HostClient {
   readonly options: HostClientOptions;
   hostId?: string;
+  private pinnedHostId?: string;
+  private authPath?: string;
+  private pendingHostIdSave?: Promise<void>;
   private socket?: WebSocket;
   private connected = false;
   private closing = false;
@@ -98,7 +131,11 @@ export class HostClient {
 
   /** Starts connecting; resolves after the first `welcome` or after `timeoutMs` (still retrying in the background). */
   async start(timeoutMs = 4000): Promise<boolean> {
-    this.hostId = (await readStoredAuth())?.hostId;
+    // A session Ditto Desktop starts belongs to Desktop's machine identity,
+    // not to whatever host id this CLI install stored for itself.
+    this.authPath = authFilePath();
+    this.pinnedHostId = hostIdOverride();
+    this.hostId = this.pinnedHostId ?? (await readStoredAuth(this.authPath))?.hostId;
     void this.connectLoop();
     return new Promise<boolean>((resolve) => {
       const timer = setTimeout(() => resolve(false), timeoutMs);
@@ -146,14 +183,17 @@ export class HostClient {
         reject(new Error(message));
       };
       socket.addEventListener("open", () => {
+        const startRequestId = this.options.startRequestId?.trim();
+        const attachToken = this.options.attachToken?.trim();
         this.send({
           type: "hello",
-          kind: "cli",
+          kind: this.options.kind ?? "cli",
           name: this.options.name ?? os.hostname(),
           platform: `${process.platform}-${process.arch}`,
           version: packageVersion,
           capabilities: this.options.capabilities,
           ...(this.hostId ? { hostId: this.hostId } : {}),
+          ...(startRequestId && attachToken ? { startRequestId, attachToken } : {}),
         });
       });
       socket.addEventListener("message", (event) => {
@@ -208,14 +248,23 @@ export class HostClient {
   }
 
   private onWelcome(frame: WelcomeFrame): void {
+    if (this.closing) return;
     if (this.outageReported) this.options.log?.("remote control: reconnected");
     this.clearOutage();
     this.connected = true;
     this.attempt = 0;
     this.missedPongs = 0;
-    if (frame.hostId && frame.hostId !== this.hostId) {
+    // A pinned id (DITTO_HOST_ID) or scoped attachToken belongs to the parent
+    // host's machine identity: never replaced or persisted to auth.json.
+    const hasAttachToken = Boolean(this.options.attachToken?.trim());
+    if (frame.hostId && !this.pinnedHostId && !hasAttachToken && frame.hostId !== this.hostId) {
       this.hostId = frame.hostId;
-      void updateStoredAuth({ hostId: frame.hostId }).catch(() => undefined);
+      const targetPath = this.authPath ?? authFilePath();
+      const previous = this.pendingHostIdSave ?? Promise.resolve();
+      this.pendingHostIdSave = previous
+        .then(() => updateStoredAuth({ hostId: frame.hostId }, targetPath))
+        .then(() => undefined)
+        .catch(() => undefined);
     }
     this.startHeartbeat(frame.heartbeatSeconds || this.options.heartbeatSeconds || 30);
     for (const session of this.sessions.values()) {
@@ -256,6 +305,28 @@ export class HostClient {
       case "prompt.answer":
         this.options.handlers.onPromptAnswer?.(frame);
         return;
+      case "session.restore": {
+        const handler = this.options.handlers.onRestore;
+        if (!handler) {
+          this.send({ type: "session.restore.failed", handoffId: frame.handoffId, sessionId: frame.sessionId, error: "host cannot restore sessions" });
+          return;
+        }
+        handler(frame);
+        return;
+      }
+      case "session.handed_off":
+        this.options.handlers.onHandedOff?.(frame);
+        return;
+      case "session.fleet.start":
+      case "session.start": {
+        const handler = this.options.handlers.onSessionStart;
+        if (!handler || !this.options.capabilities.sessionStart) {
+          this.sessionStartResult({ requestId: frame.requestId, ok: false, error: { code: "disabled", message: "This connection does not start sessions." } });
+          return;
+        }
+        handler(frame);
+        return;
+      }
       default:
         return;
     }
@@ -294,6 +365,17 @@ export class HostClient {
     if (!socket || socket.readyState !== WebSocket.OPEN) return false;
     socket.send(JSON.stringify(frame));
     return true;
+  }
+
+  /** v1.2: replaces the inventory sent with hello and pushes it now. */
+  inventory(inventory: HostInventory): void {
+    this.options.capabilities.inventory = inventory;
+    this.send({ type: "host.inventory", inventory });
+  }
+
+  /** v1.2: answers a session.start. */
+  sessionStartResult(result: Omit<SessionStartResultFrame, "type">): void {
+    this.send({ type: "session.start.result", ...result });
   }
 
   announce(session: Omit<SessionAnnounceFrame, "type">): void {
@@ -368,10 +450,17 @@ export class HostClient {
       });
       if (!delivered) this.options.log?.("remote control: could not report the terminal's final state before disconnecting");
       this.close();
+      await this.pendingHostIdSave;
       return delivered;
     }
     this.close();
+    await this.pendingHostIdSave;
     return true;
+  }
+
+  /** Resolves once any in-flight hostId persistence write has settled. */
+  waitForPendingWrites(): Promise<void> {
+    return this.pendingHostIdSave ?? Promise.resolve();
   }
 
   /** Announces every session closed and stops reconnecting. */

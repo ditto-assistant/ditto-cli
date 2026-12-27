@@ -91,10 +91,73 @@ export async function resolveCliProxy(requested: string | true, env: NodeJS.Proc
   return { baseUrl, apiKey, models };
 }
 
-export function cliProxyModel(proxy: Pick<CliProxy, "models">, harness: "claude" | "codex", requested?: string): string {
+/**
+ * Environment fallback for `--auto-mode-classifier`, so a T3 launcher (or a
+ * shell profile) can opt every CLIProxy Claude launch in.
+ */
+export const AUTO_MODE_CLASSIFIER_ENV = "DITTO_AUTO_MODE_CLASSIFIER";
+
+/**
+ * Set beside CLAUDE_CODE_AUTO_MODE_MODEL when a launch applied the classifier
+ * id, so a later launch inside that session can tell the id it inherited from
+ * one the user chose, and drop only the former.
+ */
+export const CLASSIFIER_APPLIED_ENV = "DITTO_AUTO_MODE_CLASSIFIER_APPLIED";
+
+const CLASSIFIER_MODEL_ID = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+
+/**
+ * Syntax and dedication rules for a classifier id, without a proxy at hand.
+ * `source` names where the id came from, so an error points at the setting
+ * the user actually wrote.
+ */
+export function assertClassifierModelId(id: string, source = "--auto-mode-classifier"): string {
+  if (!CLASSIFIER_MODEL_ID.test(id)) throw new Error(`${source} needs a model id of lowercase letters, digits, '.', '_' or '-' (at most 64 characters)`);
+  if (id.startsWith("claude-")) throw new Error(`${source} needs a dedicated model id, not a Claude model id; CLIProxy serves claude-* ids from your subscriptions`);
+  return id;
+}
+
+/**
+ * The model id Claude Code's Auto Mode permission classifier should request
+ * through CLIProxy, or why it keeps Claude Code's default.
+ *
+ * Claude Code reads CLAUDE_CODE_AUTO_MODE_MODEL only for the classifier, so a
+ * dedicated id is the one structural signal that tells a proxy "this request
+ * is a permission check" without looking at prompt text. The id must be
+ * dedicated: a claude-* id would be served by the subscriptions under the
+ * same name, and the main model's id would send the main loop to the route.
+ * When CLIProxy does not list the id, nothing is set and the classifier stays
+ * on its default model: an id nobody serves would fail every check, and Claude
+ * Code blocks the action whenever its classifier cannot answer.
+ */
+export function cliProxyClassifierModel(proxy: Pick<CliProxy, "models">, requested: string | undefined, mainModel?: string, source = "--auto-mode-classifier"): { model?: string; notice?: string } {
+  const id = requested?.trim();
+  if (!id) return {};
+  assertClassifierModelId(id, source);
+  if (mainModel !== undefined && id === mainModel) throw new Error(`${source} cannot be the session's main model`);
+  if (!proxy.models.includes(id)) {
+    return { notice: `auto-mode classifier ${id} is not in CLIProxy's model catalog; permission checks keep Claude Code's default classifier model` };
+  }
+  return { model: id };
+}
+
+/** Gemini models in a CLIProxy catalog that are image/audio/embedding endpoints, not coding chat models. */
+const NON_CHAT_GEMINI = /(?:^|-)(?:image|imagen|nano-banana|embedding|tts)(?:$|-)/i;
+
+/** Whether a CLIProxy model id is a coding-capable Gemini model for Antigravity CLI. */
+export function isAntigravityCliProxyModel(id: string): boolean {
+  return /^gemini-/i.test(id) && !NON_CHAT_GEMINI.test(id);
+}
+
+export function cliProxyModel(proxy: Pick<CliProxy, "models">, harness: "claude" | "codex" | "antigravity", requested?: string): string {
   if (requested) {
     if (!proxy.models.includes(requested)) throw new Error("The requested model is not in CLIProxy's model catalog; select a model exposed by your local proxy");
     return requested;
+  }
+  if (harness === "antigravity") {
+    const model = proxy.models.find(isAntigravityCliProxyModel);
+    if (!model) throw new Error("CLIProxy has no default antigravity model; pass --model with an ID exposed by your local proxy");
+    return model;
   }
   const pattern = harness === "claude" ? /^claude-/ : /^(gpt-|o[1-9])/;
   const model = proxy.models.find((id) => pattern.test(id));

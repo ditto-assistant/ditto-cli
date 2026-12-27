@@ -1,6 +1,7 @@
 import { chmod } from "node:fs/promises";
 import { createRequire } from "node:module";
 import path from "node:path";
+import { resolveInvocation } from "../agents/executable.js";
 import type { Harness } from "../agents/types.js";
 import type { PromptDeliveryMode } from "./protocol.js";
 
@@ -104,8 +105,9 @@ export async function spawnInPty(command: string, args: string[], options: PtyOp
   const pty = loaded.pty;
   const cols = process.stdout.columns || 120;
   const rows = process.stdout.rows || 40;
+  const target = resolveInvocation(command, args, options.env);
   const spawnOnce = () =>
-    pty.spawn(command, args, { name: process.env.TERM || "xterm-256color", cols, rows, cwd: options.cwd, env: options.env });
+    pty.spawn(target.command, target.args, { name: process.env.TERM || "xterm-256color", cols, rows, cwd: options.cwd, env: options.env });
   let child: PtyProcess;
   try {
     child = spawnOnce();

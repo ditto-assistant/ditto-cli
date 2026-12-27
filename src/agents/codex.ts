@@ -80,25 +80,27 @@ export function planCodex(input: PlanInput): HarnessPlan {
     args.push("resume");
   }
 
-  args.push(
-    "-c",
-    `model_provider=${tomlString("ditto")}`,
-    "-c",
-    `model_providers.ditto.name=${tomlString(input.localInference ? "CLIProxy" : "Ditto")}`,
-    "-c",
-    `model_providers.ditto.base_url=${tomlString(input.baseUrl)}`,
-    "-c",
-    `model_providers.ditto.env_key=${tomlString(CODEX_KEY_ENV)}`,
-    "-c",
-    `model_providers.ditto.wire_api=${tomlString("responses")}`,
-    "-c",
-    `model_providers.ditto.http_headers=${tomlInlineTable(input.localInference ? [] : [
-      [SESSION_HEADER, input.sessionId],
-      ...harnessHeaders("codex", input.harnessVersion),
-      // The tools are attached below; the router must not inject them again.
-      ...(input.mcp ? [[TOOL_SURFACE_HEADER, TOOL_SURFACE_MCP] as [string, string]] : []),
-    ])}`,
-  );
+  if (!input.mcpOnly) {
+    args.push(
+      "-c",
+      `model_provider=${tomlString("ditto")}`,
+      "-c",
+      `model_providers.ditto.name=${tomlString(input.localInference ? "CLIProxy" : "Ditto")}`,
+      "-c",
+      `model_providers.ditto.base_url=${tomlString(input.baseUrl)}`,
+      "-c",
+      `model_providers.ditto.env_key=${tomlString(CODEX_KEY_ENV)}`,
+      "-c",
+      `model_providers.ditto.wire_api=${tomlString("responses")}`,
+      "-c",
+      `model_providers.ditto.http_headers=${tomlInlineTable(input.localInference ? [] : [
+        [SESSION_HEADER, input.sessionId],
+        ...harnessHeaders("codex", input.harnessVersion),
+        // The tools are attached below; the router must not inject them again.
+        ...(input.mcp ? [[TOOL_SURFACE_HEADER, TOOL_SURFACE_MCP] as [string, string]] : []),
+      ])}`,
+    );
+  }
   if (input.mcp) args.push(...codexMcpArgs(input.mcp, input.prompt !== undefined || Boolean(input.unattended)));
   if (input.model) args.push("-m", input.model);
 
@@ -123,8 +125,10 @@ export function planCodex(input: PlanInput): HarnessPlan {
   return {
     command: "codex",
     args,
-    envSet: { [CODEX_KEY_ENV]: input.apiKey, ...(input.mcp ? { [MCP_KEY_ENV]: input.mcpApiKey ?? input.apiKey } : {}) },
-    envUnset: [],
+    envSet: input.mcpOnly
+      ? (input.mcp ? { [MCP_KEY_ENV]: input.mcpApiKey ?? input.apiKey } : {})
+      : { [CODEX_KEY_ENV]: input.apiKey, ...(input.mcp ? { [MCP_KEY_ENV]: input.mcpApiKey ?? input.apiKey } : {}) },
+    envUnset: input.mcpOnly ? [CODEX_KEY_ENV] : [],
     installHint: "install Codex: npm i -g @openai/codex (or brew install codex)",
   };
 }
