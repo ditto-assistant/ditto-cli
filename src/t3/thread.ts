@@ -12,6 +12,8 @@ import { type T3Client, T3Error, type T3ModelSelection, type T3Project } from ".
 
 const MAX_RESPONSE = 65_536;
 const TERMINAL = new Set(["completed", "failed", "interrupted", "cancelled", "rolled_back"]);
+/** How long closing waits for a turn being stopped; T3 has to name the run first. */
+const STOP_WAIT_MS = 4000;
 const RECONNECT_DELAYS_MS = [250, 1000, 3000, 10_000, 20_000];
 
 /** Ditto's permission modes in T3's words. T3's own default is full access, so always send one. */
@@ -74,12 +76,14 @@ export interface T3ThreadOptions {
   ask: (prompt: HeadlessPrompt) => () => void;
   log: (line: string) => void;
   reconnectDelaysMs?: number[];
+  stopWaitMs?: number;
 }
 
 interface ActiveTurn {
   messageId: string;
   runId?: string;
   stopRequested: boolean;
+  exit: Promise<number>;
   settle: (outcome: { exitCode: number; response?: string; error?: string }) => void;
 }
 
@@ -162,7 +166,7 @@ export class T3Thread {
         resolve(outcome.exitCode);
       };
     });
-    const turn: ActiveTurn = { messageId: randomUUID(), stopRequested: false, settle: (outcome) => settle(outcome) };
+    const turn: ActiveTurn = { messageId: randomUUID(), stopRequested: false, exit, settle: (outcome) => settle(outcome) };
     this.turn = turn;
     void this.begin(turn, text).catch((err: unknown) => turn.settle({ exitCode: 1, error: message(err) }));
     return {
@@ -179,9 +183,14 @@ export class T3Thread {
   /** Stops a running turn, then disconnects. The thread stays in T3 Code. */
   async close(): Promise<void> {
     if (this.closed) return;
-    if (this.turn) {
-      this.turn.stopRequested = true;
-      await this.stopIfAsked();
+    const turn = this.turn;
+    if (turn) {
+      turn.stopRequested = true;
+      void this.stopIfAsked();
+      // The run may not be known yet. Leaving now would let it go on unattended.
+      let timer: NodeJS.Timeout | undefined;
+      await Promise.race([turn.exit, new Promise((resolve) => { timer = setTimeout(resolve, this.options.stopWaitMs ?? STOP_WAIT_MS); })]);
+      clearTimeout(timer);
     }
     this.closed = true;
     this.withdraw();
@@ -237,11 +246,16 @@ export class T3Thread {
   }
 
   private connected(): Promise<T3Client> {
-    if (this.client) return Promise.resolve(this.client);
+    // Never hand out a connection that is closing.
+    if (this.client?.connected) return Promise.resolve(this.client);
     this.connecting ??= this.options.connect().then(
-      (client) => {
-        this.client = client;
+      async (client) => {
         this.connecting = undefined;
+        if (this.closed) {
+          await client.close();
+          throw new T3Error("the session is closed");
+        }
+        this.client = client;
         void client.gone.then(() => this.onGone(client));
         if (this.threadId) this.follow(client);
         return client;
@@ -274,18 +288,31 @@ export class T3Thread {
   }
 
   private follow(client: T3Client): void {
+    let received = false;
     client
       .stream("orchestration.subscribeThread", { threadId: this.threadId }, (values) => {
         if (this.client !== client) return;
+        received = true;
         for (const value of values) this.apply(value);
         this.update();
       })
       .then(
-        () => undefined,
+        () => "T3 Code stopped sending updates for this thread",
         (err: unknown) => {
-          // A dropped socket is onGone's to repair.
-          if (this.client === client && client.connected && this.turn) this.turn.settle({ exitCode: 1, error: message(err) });
+          received = false;
+          return message(err);
         },
+      )
+      .then((error) => {
+        // A dropped socket is onGone's to repair.
+        if (this.client !== client || !client.connected) return;
+        // Without a subscription no turn on this client could ever finish.
+        // Closing it reconnects a running turn, unless T3 refused the
+        // subscription outright and would only do so again.
+        if (!received) this.turn?.settle({ exitCode: 1, error });
+        this.client = undefined;
+        void client.close();
+      },
       );
   }
 

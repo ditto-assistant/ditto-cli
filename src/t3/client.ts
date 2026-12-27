@@ -158,7 +158,10 @@ export class T3Client {
     const issued = JSON.parse(
       await cli(["auth", "session", "issue", "--json", "--ttl", "12h", "--label", "Ditto", "--scope", "orchestration:read", "--scope", "orchestration:operate"]),
     ) as { token?: unknown; sessionId?: unknown };
-    if (typeof issued.token !== "string" || typeof issued.sessionId !== "string") throw new T3Error("T3 Code did not issue a session");
+    if (typeof issued.token !== "string" || typeof issued.sessionId !== "string") {
+      if (typeof issued.sessionId === "string") await cli(["auth", "session", "revoke", issued.sessionId]).catch(() => undefined);
+      throw new T3Error("T3 Code did not issue a session");
+    }
     const { token, sessionId } = issued as { token: string; sessionId: string };
     try {
       const res = await fetch(`${server.origin}/api/auth/websocket-ticket`, {

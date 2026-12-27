@@ -233,6 +233,64 @@ test("a T3 restart mid-turn reconnects and picks up the result", async (t) => {
   await t3.close();
 });
 
+const endStream = (state, exit) => { for (const { ws, id } of state.subscribers.splice(0)) ws.send(JSON.stringify({ _tag: "Exit", requestId: id, exit })); };
+
+test("a subscription that ends is replaced, and one T3 refuses fails the turn", async (t) => {
+  const state = await fakeT3(t);
+  const { thread: t3 } = thread(state);
+  const turn = t3.runTurn("go");
+  await until(() => state.subscribers.length, "subscription");
+  endStream(state, { _tag: "Success" });
+  await until(() => state.subscribers.length, "a new subscription");
+  state.finish("run-1", "Still here.");
+  assert.equal(await turn.exit, 0);
+  assert.equal(turn.response, "Still here.");
+
+  const next = t3.runTurn("again");
+  await until(() => state.runs.has("run-2"), "second run");
+  endStream(state, { _tag: "Failure", cause: [{ _tag: "Fail", error: { message: "thread is gone" } }] });
+  assert.equal(await next.exit, 1);
+  assert.equal(next.error, "thread is gone");
+
+  // Later turns subscribe again rather than wait on the dead stream.
+  state.runs.delete("run-2");
+  const third = t3.runTurn("once more");
+  await until(() => state.runs.has("run-2") && state.subscribers.length, "third run");
+  state.finish("run-2", "Back.");
+  assert.equal(await third.exit, 0);
+  await t3.close();
+});
+
+test("closing stops a run T3 has not reported yet", async (t) => {
+  const state = await fakeT3(t);
+  const { thread: t3 } = thread(state);
+  t3.runTurn("go");
+  await until(() => state.launches.length, "launch");
+  await t3.close();
+  assert.deepEqual(state.commands.map((c) => [c.type, c.runId]), [["run.interrupt", "run-1"]]);
+});
+
+test("a connection that completes after closing is not left open", async (t) => {
+  const state = await fakeT3(t);
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  const { thread: t3 } = thread(state, { stopWaitMs: 10, connect: async () => { await gate; return state.connect(); } });
+  t3.runTurn("go");
+  await t3.close();
+  release();
+  await until(() => state.cli.includes("auth session revoke"), "revocation");
+  await until(() => state.sockets.size === 0, "socket close");
+  assert.equal(state.launches.length, 0);
+});
+
+test("a sign-in without a token is still revoked", async (t) => {
+  const state = await fakeT3(t);
+  const calls = [];
+  const cli = async (args) => { calls.push(args); return args[2] === "issue" ? '{"sessionId":"s9"}' : ""; };
+  await assert.rejects(T3Client.connect(readT3Server(state.root), cli), /did not issue/);
+  assert.deepEqual(calls[1], ["auth", "session", "revoke", "s9"]);
+});
+
 test("failures say why", async (t) => {
   const state = await fakeT3(t);
   const failing = thread(state);
