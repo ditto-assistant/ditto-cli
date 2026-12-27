@@ -158,7 +158,7 @@ export interface WorkflowDecl {
   space?: string;
   enabled?: boolean;
   /** Omitted = manual only. `event = true` runs it when a signed webhook or GitHub event arrives. */
-  schedule?: { cron?: string; timezone?: string; manual?: boolean; event?: boolean };
+  schedule?: { cron?: string; timezone?: string; manual?: boolean; event?: boolean; memory_hooks?: string[] };
   steps: WorkflowStepDecl[];
   /** Omitted = the steps run in order. Present = exactly these edges between step keys. */
   edges?: WorkflowEdgeDecl[];

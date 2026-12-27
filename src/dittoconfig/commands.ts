@@ -106,6 +106,8 @@ apply_workflow tool; see \`heyditto workflows apply --help\` for the schema.`,
             ? "manual"
             : w.schedule.event
               ? "on event"
+              : w.schedule.memory_hooks
+              ? `on ${w.schedule.memory_hooks.join(", ")}`
               : `${w.schedule.cron}${w.schedule.timezone ? ` (${w.schedule.timezone})` : ""}`;
           out(`  workflow ${slug}: ${w.name} -> ${w.space ?? "personal"}, ${w.steps.length} step(s), schedule ${sched}${w.enabled === false ? ", paused" : ""}${w.managed === false ? ", managed = false" : ""}`);
           for (const st of w.steps) {
