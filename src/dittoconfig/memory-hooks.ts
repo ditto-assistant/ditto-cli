@@ -23,6 +23,9 @@ export interface MemorySaveInput {
   sourceContext?: string;
   response?: string;
   vendorId?: string;
+  routing?: "auto" | "manual";
+  topic?: string;
+  relatedMemories?: string[];
   space?: string;
   metadata?: Record<string, unknown>;
 }
@@ -43,6 +46,7 @@ export interface MemoryUpdateInput {
   memoryId: string;
   content?: string;
   title?: string;
+  metadata?: Record<string, unknown>;
   sourceContext?: string;
   edits?: unknown;
   baseRevision?: number;
@@ -65,6 +69,7 @@ export interface MemorySearchInput {
   queries: string[];
   space?: string;
   limit?: number;
+  minSimilarity?: number;
   since?: string;
   until?: string;
   timezone?: string;
@@ -369,6 +374,9 @@ export function applyBeforeSaveResult(
   if (patch.sourceContext !== undefined) next.sourceContext = patch.sourceContext;
   if (patch.response !== undefined) next.response = patch.response;
   if (patch.vendorId !== undefined) next.vendorId = patch.vendorId;
+  if (patch.routing !== undefined) next.routing = patch.routing;
+  if (patch.topic !== undefined) next.topic = patch.topic;
+  if (patch.relatedMemories !== undefined) next.relatedMemories = patch.relatedMemories;
   if (patch.space !== undefined) next.space = patch.space;
   if (patch.metadata !== undefined) {
     if (typeof patch.metadata !== "object" || patch.metadata === null || Array.isArray(patch.metadata)) {
@@ -395,6 +403,12 @@ export function applyBeforeUpdateResult(
   const next: MemoryUpdateInput = { ...input };
   if (patch.content !== undefined) next.content = patch.content;
   if (patch.title !== undefined) next.title = patch.title;
+  if (patch.metadata !== undefined) {
+    if (typeof patch.metadata !== "object" || patch.metadata === null || Array.isArray(patch.metadata)) {
+      throw new Error("before_update hook: metadata must be a plain object");
+    }
+    next.metadata = patch.metadata;
+  }
   if (patch.sourceContext !== undefined) next.sourceContext = patch.sourceContext;
   if (patch.edits !== undefined) next.edits = patch.edits;
   if (patch.baseRevision !== undefined) next.baseRevision = patch.baseRevision;
@@ -420,6 +434,7 @@ export function applyBeforeSearchResult(
   }
   if (res.space !== undefined) next.space = res.space;
   if (res.limit !== undefined) next.limit = res.limit;
+  if (res.minSimilarity !== undefined) next.minSimilarity = res.minSimilarity;
   if (res.since !== undefined) next.since = res.since;
   if (res.until !== undefined) next.until = res.until;
   if (res.timezone !== undefined) next.timezone = res.timezone;

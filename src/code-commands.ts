@@ -682,6 +682,20 @@ export function registerCodeCommands(
     );
   });
 
+  code
+    .command("quota")
+    .description("check Ditto Code concurrency capacity, queue state, token balance, and recent spend")
+    .addOption(outputOption())
+    .addOption(jsonAlias())
+    .action(async (options: CodeOutputOptions) => {
+      await callRendered<CodeQuotaResult>(
+        "get_ditto_code_quota",
+        {},
+        resolveOutput(options),
+        printCodeQuota,
+      );
+    });
+
   addExamples(
     code,
     `  heyditto code run "Fix the failing unit test" --repo https://github.com/org/repo
@@ -692,9 +706,61 @@ export function registerCodeCommands(
   heyditto code files <job-id>
   heyditto code read-file <job-id> README.md
   heyditto code settle <thread-id>
+  heyditto code quota
   heyditto code machines
   heyditto code spawn "Fix the flaky test" --on mac-mini --on cloud --repo https://github.com/org/repo --worktree
   heyditto code tasks --online
   heyditto code prs <thread-id> --refresh`,
   );
+}
+
+interface CodeQuotaResult {
+  concurrency?: {
+    canLaunchNow?: boolean;
+    inUse?: number;
+    limit?: number;
+    available?: number;
+    blockedBy?: string;
+    globalAtCapacity?: boolean;
+  };
+  queue?: {
+    count?: number;
+    longestWaitSeconds?: number;
+  };
+  spend?: {
+    windowDays?: number;
+    computeMillicents?: number;
+    llmMillicents?: number;
+    jobCount?: number;
+  };
+  billing?: {
+    dittoTokenBalance?: number;
+    dittoTokensAvailable?: boolean;
+  };
+}
+
+function printCodeQuota(res: CodeQuotaResult): void {
+  const c = res.concurrency;
+  const q = res.queue;
+  const s = res.spend;
+  const b = res.billing;
+  if (!c && !q && !s && !b) {
+    out(JSON.stringify(res, null, 2));
+    return;
+  }
+  if (c) {
+    const state = c.canLaunchNow ? "ready" : `blocked${c.blockedBy ? ` (${c.blockedBy})` : ""}`;
+    out(`Concurrency: ${c.inUse ?? 0}/${c.limit ?? 0} in use, ${c.available ?? 0} free [${state}]`);
+  }
+  if (q) {
+    const wait = q.longestWaitSeconds ? ` (longest wait ${q.longestWaitSeconds}s)` : "";
+    out(`Queue:       ${q.count ?? 0} waiting${wait}`);
+  }
+  if (b && b.dittoTokenBalance !== undefined) {
+    out(`Tokens:      ${b.dittoTokenBalance}${b.dittoTokensAvailable === false ? " (insufficient)" : ""}`);
+  }
+  if (s) {
+    const totalUsd = (((s.computeMillicents ?? 0) + (s.llmMillicents ?? 0)) / 100_000).toFixed(4);
+    out(`Spend (${s.windowDays ?? 0}d): $${totalUsd} across ${s.jobCount ?? 0} job(s)`);
+  }
 }
