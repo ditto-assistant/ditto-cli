@@ -78,6 +78,8 @@ Run `heyditto --help` or `heyditto <command> --help` for full flags. Most comman
 
 ```bash
 heyditto save "Project X uses Bun + SolidJS" [--source document --source-context note.md --space <alias>]
+heyditto save "Keep the Report message button: Google Play requires it" --kind decision --importance 10 --repo acme/app
+heyditto list --repo acme/app --min-importance 8   # decisions to know before changing a repository
 heyditto search "typescript preferences" [--include-public --filter-username <u> --space <alias>]
 heyditto fetch <id>... [--memory-format full|outline|blocks --space <alias>]
 heyditto list [--username <u> --limit <n> --offset <n> --source <s> --space <alias>]
