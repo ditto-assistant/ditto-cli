@@ -253,6 +253,8 @@ export default function tag(context: { event: { input: { content: string } } }) 
 - `before_*` hooks run while the caller waits. The workflow is one script step of at most 10 seconds that can only use tools that read. It returns nothing, the input fields to change, or `{ skip: true, reason }`. If a `before_save` or `before_update` hook fails, nothing is written. If a `before_search` hook fails, the search runs as asked.
 - `after_*` hooks start a normal run of the workflow, with any steps. They get ids (`context.event.result.memoryId`), not the memory's text, and cannot change the result.
 - Memory calls a hook makes do not start hooks.
+- What a hook's script fails with is shown only to the hook's owner. To tell other members why a save was stopped, return `{ skip: true, reason }`.
+- Hooks under `[memory.hooks]` in `.ditto/config.toml` are separate: they run on your machine, for this CLI only, and before these. Field names and return values are the same.
 
 #### Decision steps (`kind = "decision"`)
 
