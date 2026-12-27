@@ -270,6 +270,31 @@ test("closing stops a run T3 has not reported yet", async (t) => {
   assert.deepEqual(state.commands.map((c) => [c.type, c.runId]), [["run.interrupt", "run-1"]]);
 });
 
+test("closing settles a turn T3 never confirms", async (t) => {
+  const state = await fakeT3(t);
+  const { thread: t3 } = thread(state, { stopWaitMs: 20 });
+  const turn = t3.runTurn("go");
+  await until(() => state.subscribers.length, "subscription");
+  state.refuse = "busy";
+  await t3.close();
+  assert.equal(await turn.exit, 1);
+  assert.match(turn.error, /may still be running/);
+});
+
+test("a server defect drops the connection and the turn recovers", async (t) => {
+  const state = await fakeT3(t);
+  const { thread: t3 } = thread(state);
+  const turn = t3.runTurn("go");
+  await until(() => state.subscribers.length, "subscription");
+  const [broken] = state.sockets;
+  broken.send(JSON.stringify({ _tag: "Defect", defect: "boom" }));
+  await until(() => state.subscribers.some((s) => s.ws !== broken), "a new connection");
+  state.finish("run-1", "Recovered.");
+  assert.equal(await turn.exit, 0);
+  assert.equal(turn.response, "Recovered.");
+  await t3.close();
+});
+
 test("a connection that completes after closing is not left open", async (t) => {
   const state = await fakeT3(t);
   let release;
@@ -337,6 +362,22 @@ test("the inventory offers T3 Code only while a compatible server runs", async (
   assert.equal((await probeT3({ ...env, T3CODE_HOME: "/none" }, "/none", which)).running, false);
   assert.equal((await probeT3(env, "/none", () => undefined)).installed, false);
   const newer = await fakeT3(t, { protocol: 3 });
+  await assert.rejects(newer.connect(), /does not support/);
+  assert.equal(newer.cli.length, 0, "no token is created for a server it cannot use");
+  // T3 is gone but its recorded process id and port now belong to something else.
+  const other = http.createServer((req, res) => { seen.push(req); res.end("{}"); });
+  const seen = [];
+  await new Promise((r) => other.listen(0, "127.0.0.1", r));
+  t.after(() => other.close());
+  const reused = realpathSync(mkdtempSync(path.join(os.tmpdir(), "heyditto-t3-")));
+  t.after(() => rmSync(reused, { recursive: true, force: true }));
+  mkdirSync(path.join(reused, "userdata"));
+  writeFileSync(path.join(reused, "userdata", "server-runtime.json"), JSON.stringify({ pid: process.pid, port: other.address().port }));
+  const issued = [];
+  await assert.rejects(T3Client.connect(readT3Server(reused), async (args) => { issued.push(args); return ""; }), /not responding/);
+  assert.equal(issued.length, 0);
+  assert.ok(seen.length > 0 && seen.every((req) => !req.headers.authorization), "nothing secret reaches another service");
+  assert.equal((await probeT3({ ...env, T3CODE_HOME: reused }, "/none", which)).detail, "T3 Code is not responding on this machine");
   assert.equal((await probeT3({ ...env, T3CODE_HOME: newer.root }, "/none", which)).compatible, false);
 
   const deps = { env, home: "/none", which, version: async () => undefined, cliproxy: async () => { throw new Error("off"); }, profile: async () => ({ name: "w", inference: "cliproxy" }), dittoSignedIn: async () => true };
@@ -368,7 +409,7 @@ test("a headless question is answered over the host connection", () => {
   answer("acceptAlways", "a1");
   assert.deepEqual(answers, []);
   assert.match(sent.find((f) => f.turnId === "a1" && f.type === "turn.finished").error, /offered/);
-  answer("accept", "a2");
+  answer("allow ONCE", "a2");
   assert.deepEqual(answers, ["accept"]);
   assert.ok(sent.some((f) => f.type === "session.status" && f.resolved === promptId));
   answer("accept", "a3");

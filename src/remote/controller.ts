@@ -549,12 +549,12 @@ export class RemoteSession {
     const pending = this.pending;
     if (!pending || pending.promptId !== answer.promptId) return "stale";
     if (pending.respond) {
-      const choice = pending.options?.find((o) => o.id === answer.value);
+      const choice = pending.options?.find((o) => o.id === answer.value) ?? pending.options?.find((o) => o.label.toLowerCase() === answer.value.trim().toLowerCase());
       if (pending.options && !choice) return "refused";
       if (!answer.value.trim()) return "refused";
       // Clear first: the answer may immediately raise the next question.
       this.clearPending();
-      pending.respond(answer.value);
+      pending.respond(choice?.id ?? answer.value);
       return "answered";
     }
     if (!this.pty) return "refused";

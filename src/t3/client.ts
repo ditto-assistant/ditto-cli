@@ -52,28 +52,37 @@ export function readT3Server(baseDir: string): T3Server | undefined {
   }
 }
 
+/** What answers on the recorded port, from T3's public descriptor; undefined when it is not T3 or does not answer. */
+async function describeT3(server: T3Server): Promise<{ compatible: boolean; version?: string } | undefined> {
+  try {
+    const res = await fetch(`${server.origin}/.well-known/t3/environment`, { signal: AbortSignal.timeout(2000) });
+    if (!res.ok) return undefined;
+    const descriptor = (await res.json()) as { serverVersion?: unknown; orchestrationProtocolVersion?: unknown } | null;
+    if (typeof descriptor?.orchestrationProtocolVersion !== "number") return undefined;
+    return {
+      compatible: descriptor.orchestrationProtocolVersion === T3_PROTOCOL_VERSION,
+      ...(typeof descriptor.serverVersion === "string" ? { version: descriptor.serverVersion } : {}),
+    };
+  } catch {
+    return undefined;
+  }
+}
+
 /** Whether T3 Code is here and usable. Reads its public descriptor only; signs in to nothing. */
 export async function probeT3(env: NodeJS.ProcessEnv = process.env, home: string = os.homedir(), which: (command: string, env: NodeJS.ProcessEnv) => string | undefined = whichSync): Promise<T3Status> {
   if (!which("t3", env)) return { installed: false, running: false, compatible: false, detail: "t3 is not on PATH" };
   const server = readT3Server(t3BaseDir(env, home));
   const stopped: T3Status = { installed: true, running: false, compatible: false, detail: "T3 Code is not running on this machine" };
   if (!server) return stopped;
-  try {
-    const res = await fetch(`${server.origin}/.well-known/t3/environment`, { signal: AbortSignal.timeout(2000) });
-    if (!res.ok) return stopped;
-    const descriptor = (await res.json()) as { serverVersion?: unknown; orchestrationProtocolVersion?: unknown };
-    const version = typeof descriptor.serverVersion === "string" ? descriptor.serverVersion : undefined;
-    const compatible = descriptor.orchestrationProtocolVersion === T3_PROTOCOL_VERSION;
-    return {
-      installed: true,
-      running: true,
-      compatible,
-      ...(version ? { version } : {}),
-      ...(compatible ? {} : { detail: "this heyditto does not support the installed T3 Code version; update both" }),
-    };
-  } catch {
-    return stopped;
-  }
+  const found = await describeT3(server);
+  if (!found) return { ...stopped, detail: "T3 Code is not responding on this machine" };
+  return {
+    installed: true,
+    running: true,
+    compatible: found.compatible,
+    ...(found.version ? { version: found.version } : {}),
+    ...(found.compatible ? {} : { detail: "this heyditto does not support the installed T3 Code version; update both" }),
+  };
 }
 
 export type T3Cli = (args: string[]) => Promise<string>;
@@ -155,6 +164,11 @@ export class T3Client {
   }
 
   static async connect(server: T3Server, cli: T3Cli = t3Cli(server.baseDir)): Promise<T3Client> {
+    // The recorded process and port can outlive T3 and be reused, so check who
+    // answers before a token exists to send there.
+    const found = await describeT3(server);
+    if (!found) throw new T3Error("T3 Code is not responding on this machine");
+    if (!found.compatible) throw new T3Error("this heyditto does not support the installed T3 Code version; update both");
     const issued = JSON.parse(
       await cli(["auth", "session", "issue", "--json", "--ttl", "12h", "--label", "Ditto", "--scope", "orchestration:read", "--scope", "orchestration:operate"]),
     ) as { token?: unknown; sessionId?: unknown };
@@ -259,6 +273,8 @@ export class T3Client {
     for (const frame of (Array.isArray(parsed) ? parsed : [parsed]) as RpcFrame[]) {
       if (frame?._tag === "Defect") {
         this.failAll(new T3Error("T3 Code reported an internal error"));
+        // Its later replies cannot be relied on; the thread reconnects.
+        this.socket.close();
         continue;
       }
       const call = frame?.requestId ? this.calls.get(frame.requestId) : undefined;

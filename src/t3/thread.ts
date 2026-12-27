@@ -193,6 +193,7 @@ export class T3Thread {
       clearTimeout(timer);
     }
     this.closed = true;
+    turn?.settle({ exitCode: 1, error: "T3 Code did not confirm the stop; the thread may still be running there" });
     this.withdraw();
     await this.client?.close();
   }
