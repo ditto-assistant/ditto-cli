@@ -55,7 +55,7 @@ function startStub({ statuses = ["completed"], refusal, detailDelay = 0, skipEch
         const saved = { ...REPO, ...JSON.parse(body), revision: 8 };
         if (skipEcho === "null") saved.skipRules = null;
         if (skipEcho === "omitted") delete saved.skipRules;
-        if (keepMode) saved.mode = REPO.mode;
+        if (keepMode) Object.assign(saved, { mode: REPO.mode, autofixMaxPushes: REPO.autofixMaxPushes });
         return json(200, saved);
       }
       const query = `?company=${COMPANY.id}`;
@@ -483,6 +483,40 @@ test("review set --mode fails, in text and JSON, when the backend does not save 
       assert.match(out.stderr, /Mode was not saved \(the backend kept suggest\)/);
       assert.equal(out.stdout, "", "nothing is reported as saved");
     }
+  } finally {
+    stub.close();
+  }
+});
+
+test("review set --autofix-max-pushes saves the push limit, keeping every other setting", async () => {
+  const stub = await startStub();
+  const set = (...args) => run(stub.base, ["review", "set", REPO.fullName, "--org", "omni-aura", ...args]);
+  try {
+    const limit = REPO.autofixMaxPushes === 1 ? 2 : 1;
+    const out = await set("--autofix-max-pushes", String(limit));
+    assert.equal(out.status, 0, out.stderr);
+    const put = stub.calls.find((c) => c.method === "PUT");
+    assert.equal(put.body.autofixMaxPushes, limit);
+    assert.equal(put.body.mode, REPO.mode);
+    assert.equal(put.body.ifRevision, REPO.revision);
+    assert.ok(out.stdout.includes(`push limit  ${REPO.autofixMaxPushes} → ${limit} per PR`), out.stdout);
+    for (const bad of ["0", "6", "1.5", "many"]) {
+      const refused = await set("--autofix-max-pushes", bad);
+      assert.notEqual(refused.status, 0);
+      assert.match(refused.stderr, /--autofix-max-pushes must be a whole number from 1 to 5/);
+    }
+    assert.equal(stub.calls.filter((c) => c.method === "PUT").length, 1, "an invalid limit sends nothing");
+  } finally {
+    stub.close();
+  }
+});
+
+test("review set --autofix-max-pushes fails when the backend does not save it", async () => {
+  const stub = await startStub({ keepMode: true });
+  try {
+    const out = await run(stub.base, ["review", "set", REPO.fullName, "--org", "omni-aura", "--autofix-max-pushes", REPO.autofixMaxPushes === 1 ? "2" : "1"]);
+    assert.notEqual(out.status, 0, out.stdout);
+    assert.match(out.stderr, /Push limit was not saved/);
   } finally {
     stub.close();
   }

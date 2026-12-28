@@ -413,6 +413,7 @@ heyditto review status|watch|retry|cancel <run-id> --org acme
 heyditto review set owner/repo --max-minutes 20 --skip-rules-file rules.json --org acme
 heyditto review set owner/repo --mode suggest --org acme   # autofix off: comments only
 heyditto review set owner/repo --mode autofix --org acme   # HeyDitto may push fix commits
+heyditto review set owner/repo --autofix-max-pushes 1 --org acme   # at most one fix push per PR (1-5)
 ```
 
 `review repos` shows each repository's `MODE` (`suggest` or `autofix`; `mode` in `--output json`).

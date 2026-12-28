@@ -82,6 +82,7 @@ interface SetOptions extends ScopeOptions {
   fast?: string;
   efficient?: string;
   mode?: string;
+  autofixMaxPushes?: string;
 }
 
 interface GateOptions extends ScopeOptions {
@@ -138,6 +139,8 @@ const REVIEW_MODES = ["suggest", "autofix"] as const;
 const MIN_MAX_MINUTES = 5;
 const MAX_MAX_MINUTES = 45;
 const MAX_BUDGET_CENTS = 10_000;
+/** The backend accepts 1-5 (autofixMaxPushes); off is --mode suggest. */
+const MAX_AUTOFIX_PUSHES = 5;
 
 function isJSON(options: { output?: string }): boolean {
   return options.output === "json" || options.output === "raw";
@@ -846,6 +849,7 @@ export async function cmdReviewSet(fullName: string, options: SetOptions): Promi
     if (!(REVIEW_MODES as readonly string[]).includes(mode)) throw new Error("--mode must be suggest or autofix");
     changes.mode = mode;
   }
+  if (options.autofixMaxPushes !== undefined) changes.autofixMaxPushes = intFlag("--autofix-max-pushes", options.autofixMaxPushes, 1, MAX_AUTOFIX_PUSHES);
   if (Object.keys(changes).length === 0) {
     throw new Error("nothing to change; pass at least one --flag (see `heyditto review set --help`)");
   }
@@ -872,6 +876,9 @@ export async function cmdReviewSet(fullName: string, options: SetOptions): Promi
   if ("mode" in changes && saved.mode !== changes.mode) {
     throw new Error(`Mode was not saved (the backend kept ${saved.mode}). Update the backend and retry.`);
   }
+  if ("autofixMaxPushes" in changes && saved.autofixMaxPushes !== changes.autofixMaxPushes) {
+    throw new Error(`Push limit was not saved (the backend kept ${saved.autofixMaxPushes}). Update the backend and retry.`);
+  }
   if (isJSON(options)) return writeJSON(saved);
   const after = { ...repo, ...changes } as ReviewRepository;
   const lines = [`Saved ${repo.fullName}:`];
@@ -882,6 +889,7 @@ export async function cmdReviewSet(fullName: string, options: SetOptions): Promi
   if ("mode" in changes) {
     lines.push(`  mode        ${repo.mode} → ${saved.mode}${saved.mode === "suggest" ? " (comments only; Ditto pushes no fix commits)" : " (Ditto may push fix commits to pull requests)"}`);
   }
+  if ("autofixMaxPushes" in changes) lines.push(`  push limit  ${repo.autofixMaxPushes} → ${saved.autofixMaxPushes} per PR${saved.mode === "suggest" ? " (applies to `@ditto fix` while the mode is suggest)" : ""}`);
   if ("fastMode" in changes) {
     if (saved.fastMode === undefined) {
       lines.push("  fast mode   not saved: this Ditto backend does not support fast mode yet");
@@ -1175,6 +1183,7 @@ Exit status: 0 READY, 2 WAITING, 1 BLOCKED.`,
       .option("--fast <on|off>", "fast mode: review on GLM-5.3-FlashX (faster, about 2.5x the per-token cost)")
       .option("--efficient <on|off>", "token efficiency mode: fewer lenses, lower round cap, final-only PR updates (default on)")
       .addOption(new Option("--mode <mode>", "suggest: comment only; autofix: Ditto also pushes fix commits to the PR").choices([...REVIEW_MODES]))
+      .option("--autofix-max-pushes <n>", `most fix commits and repair PRs Ditto makes per PR (1-${MAX_AUTOFIX_PUSHES}); to stop automatic ones use --mode suggest`)
       .addOption(orgOption())
       .addOption(outputOption())
       .action(cmdReviewSet),
@@ -1182,7 +1191,8 @@ Exit status: 0 READY, 2 WAITING, 1 BLOCKED.`,
   heyditto review set acme/api --budget-cents 300 --enabled on
   heyditto review set acme/api --fast on --org acme
   heyditto review set acme/api --mode suggest --org acme   # turn autofix off
-  heyditto review set acme/api --mode autofix --org acme   # let Ditto push fix commits`,
+  heyditto review set acme/api --mode autofix --org acme   # let Ditto push fix commits
+  heyditto review set acme/api --autofix-max-pushes 1 --org acme`,
   );
   registerReviewFindingCommands(review, addExamples, outputOption, orgOption);
   registerReviewSecurityCommands(review, addExamples, outputOption, orgOption);
