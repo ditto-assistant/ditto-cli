@@ -2166,7 +2166,8 @@ and are configured directly via \`heyditto config\`.`,
   heyditto tools call slack download_attachment -a source_id=F0123456789 --download ./downloads/
   heyditto tools call gmail search_messages --json '{"query":"from:alice"}' --output json
   echo '{"query":"roadmap"}' | heyditto tools call googledrive search_files --stdin --output json
-  heyditto tools call jira create_issue @issue.json --output json`,
+  heyditto tools call jira create_issue @issue.json --output json
+  heyditto tools call ditto search_instagram --arg hashtag=bittensor --arg num_results=5`,
   );
 
   const readResourceCmd = addProfileOption(

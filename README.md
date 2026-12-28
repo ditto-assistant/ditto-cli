@@ -514,6 +514,15 @@ heyditto feedback "<concise report>" --title "<title>" [--tool <name> --include-
 heyditto status | config | logout
 ```
 
+The `ditto` server includes social search. Each call spends your Ditto balance:
+
+```bash
+heyditto tools call ditto search_x --arg query="bittensor" --arg sort=latest
+heyditto tools call ditto search_instagram --arg hashtag=bittensor   # or from_user=<account>, or query=<account to find>
+heyditto tools call ditto search_facebook --arg from_page=nasa       # or query=<words in ads>
+heyditto tools call ditto search_tiktok --arg query="bittensor"      # only on accounts with TikTok search turned on
+```
+
 Inside a repository whose `.ditto/config.toml` sets `default_endpoint`, `heyditto tools`
 (`servers`, `list`, `describe`, `call`, `read-resource`) attaches to that Router endpoint
 automatically (matching `heyditto claude` and `heyditto codex`). Outside a configured
