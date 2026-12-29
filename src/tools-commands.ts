@@ -1899,10 +1899,15 @@ const PERSONAL_POLICY_MODE_STRICTNESS: Record<ToolApprovalMode, number> = {
   park: 2,
 };
 
+function canonicalRule(raw: string): string {
+  const norm = raw.trim().toLowerCase();
+  return norm.startsWith("mcp__ditto__") ? norm.slice("mcp__ditto__".length) : norm;
+}
+
 function normalizedRuleSet(rules: readonly string[] | undefined): Set<string> {
   const out = new Set<string>();
   for (const raw of rules ?? []) {
-    const norm = raw.trim().toLowerCase();
+    const norm = canonicalRule(raw);
     if (norm) out.add(norm);
   }
   return out;
@@ -1916,13 +1921,15 @@ function applyRuleListPatch(
 ): Set<string> {
   if (replace !== undefined) return normalizedRuleSet(replace);
   const next = normalizedRuleSet(current);
-  for (const raw of remove ?? []) {
-    const norm = raw.trim().toLowerCase();
-    if (norm) next.delete(norm);
-  }
+  // Match backend applyCaseInsensitiveRuleDelta semantics: add first, then remove
+  // (remove overrides add when the same rule appears in both flags).
   for (const raw of add ?? []) {
-    const norm = raw.trim().toLowerCase();
+    const norm = canonicalRule(raw);
     if (norm) next.add(norm);
+  }
+  for (const raw of remove ?? []) {
+    const norm = canonicalRule(raw);
+    if (norm) next.delete(norm);
   }
   return next;
 }
@@ -2141,11 +2148,11 @@ Inside a repository whose \`.ditto/config.toml\` sets \`default_endpoint\`,
 \`heyditto tools\` defaults to your signed-in personal Ditto account (connected
 apps, personal custom MCP servers, and personal chat connectors).
 
-Configure your personal account's approval rules (such as auto-approving
-Discord tools) with \`heyditto tools policy\`. Endpoint mode mints a one-hour
-ephemeral key, never prints it, and revokes it on exit. Pass \`--personal\` to
-use your personal account even when inside a \`.ditto\` repository or when
-\`DITTO_PROFILE\` is set.
+Inspect or tighten your personal account's approval rules with \`heyditto tools
+policy\` (use the Developer Console to loosen rules or auto-approve tools).
+Endpoint mode mints a one-hour ephemeral key, never prints it, and revokes it on
+exit. Pass \`--personal\` to use your personal account even when inside a \`.ditto\`
+repository or when \`DITTO_PROFILE\` is set.
 
 Precedence: \`--personal\` (errors with \`--endpoint\` or \`--profile\`) >
 \`--endpoint\` > \`--profile\` / \`DITTO_PROFILE\` > repo \`.ditto/config.toml\`

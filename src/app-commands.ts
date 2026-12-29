@@ -213,7 +213,7 @@ async function cmdAdminKeysCreate(ref: string, options: KeysCreateOptions & Scop
       const app = await findApp(trimmedRef, options.company);
       resolvedAppID = app.appID;
     } catch {
-      if (/^[a-zA-Z0-9._-]+$/.test(trimmedRef)) {
+      if (trimmedRef !== "." && trimmedRef !== ".." && /^[a-zA-Z0-9._-]+$/.test(trimmedRef)) {
         resolvedAppID = trimmedRef;
       }
     }

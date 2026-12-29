@@ -25,6 +25,7 @@ import {
   sanitizeFilename,
   sanitizeSecret,
   sanitizeSecretValue,
+  wouldLoosenPersonalPolicy,
 } from "../dist/tools-commands.js";
 
 const cliPath = fileURLToPath(new URL("../dist/cli.js", import.meta.url));
@@ -2359,4 +2360,63 @@ test("heyditto tools policy set surfaces the backend --keys hint cleanly on 403"
     });
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("wouldLoosenPersonalPolicy matches backend remove-wins and canonicalization semantics", () => {
+  const base = {
+    toolApprovalMode: "park",
+    autoApproveTools: ["discord_*"],
+    toolDeny: ["discord_delete_*"],
+    clientApprovals: false,
+  };
+
+  // Mode transitions: park > warn > off.
+  assert.equal(wouldLoosenPersonalPolicy(base, { toolApprovalMode: "warn" }), true);
+  assert.equal(wouldLoosenPersonalPolicy(base, { toolApprovalMode: "off" }), true);
+  assert.equal(wouldLoosenPersonalPolicy(base, { toolApprovalMode: "park" }), false);
+  assert.equal(wouldLoosenPersonalPolicy({ ...base, toolApprovalMode: "warn" }, { toolApprovalMode: "off" }), true);
+  assert.equal(wouldLoosenPersonalPolicy({ ...base, toolApprovalMode: "warn" }, { toolApprovalMode: "park" }), false);
+  assert.equal(wouldLoosenPersonalPolicy({ ...base, toolApprovalMode: "off" }, { toolApprovalMode: "warn" }), false);
+
+  // Client approvals.
+  assert.equal(wouldLoosenPersonalPolicy(base, { clientApprovals: true }), true);
+  assert.equal(wouldLoosenPersonalPolicy({ ...base, clientApprovals: true }, { clientApprovals: false }), false);
+  assert.equal(wouldLoosenPersonalPolicy({ ...base, clientApprovals: true }, { clientApprovals: true }), false);
+
+  // Case-insensitive, whitespace, and mcp__ditto__ prefix equivalence (no-ops).
+  assert.equal(
+    wouldLoosenPersonalPolicy(base, { addAutoApproveTools: ["  mcp__ditto__DISCORD_*  "] }),
+    false,
+  );
+  assert.equal(
+    wouldLoosenPersonalPolicy(base, { toolDeny: ["  MCP__DITTO__discord_delete_* ", "gmail__send_*"] }),
+    false,
+  );
+
+  // Simultaneous add + remove of the same rule: backend is remove-wins.
+  assert.equal(
+    wouldLoosenPersonalPolicy(base, {
+      addToolDeny: ["discord_delete_*"],
+      removeToolDeny: ["discord_delete_*"],
+    }),
+    true,
+    "add+remove on an existing deny rule removes it on backend (loosening)",
+  );
+  assert.equal(
+    wouldLoosenPersonalPolicy(base, {
+      addAutoApproveTools: ["gmail__send_*"],
+      removeAutoApproveTools: ["gmail__send_*"],
+    }),
+    false,
+    "add+remove on a new auto-approve rule removes it on backend (no-op)",
+  );
+
+  // Replace subset/superset and clearing deny rules.
+  assert.equal(wouldLoosenPersonalPolicy(base, { autoApproveTools: [] }), false);
+  assert.equal(wouldLoosenPersonalPolicy(base, { autoApproveTools: ["discord_*", "jira__*"] }), true);
+  assert.equal(wouldLoosenPersonalPolicy(base, { toolDeny: [] }), true);
+  assert.equal(
+    wouldLoosenPersonalPolicy(base, { toolDeny: ["discord_delete_*", "jira__delete_*"] }),
+    false,
+  );
 });
