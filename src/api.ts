@@ -879,6 +879,13 @@ export async function listApps(companyId?: string): Promise<DeveloperApp[]> {
 }
 
 /** Resolves an app by app id, slug or (unique) name. */
+export class AppNotFoundError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "AppNotFoundError";
+  }
+}
+
 export async function findApp(ref: string, companyId?: string): Promise<DeveloperApp> {
   const apps = await listApps(companyId);
   const wanted = ref.trim().toLowerCase();
@@ -888,7 +895,7 @@ export async function findApp(ref: string, companyId?: string): Promise<Develope
   if (matches.length === 1) return matches[0];
   if (matches.length === 0) {
     const known = apps.map((a) => a.appID).join(", ") || "(none)";
-    throw new Error(`no app "${ref}". Known apps: ${known}`);
+    throw new AppNotFoundError(`no app "${ref}". Known apps: ${known}`);
   }
   throw new Error(`"${ref}" matches several apps (${matches.map((a) => a.appID).join(", ")}); pass the app id`);
 }

@@ -26,7 +26,7 @@ const APP = {
 };
 const ENDPOINT = { id: "11111111-1111-1111-1111-111111111111", slug: "screener", name: "Screener", model: "openai/gpt-5.6-luna", status: "active", spendPeriod: "monthly" };
 
-function startStub({ failRevoke = false, failMint = false } = {}) {
+function startStub({ failRevoke = false, failMint = false, apps = [APP], appsStatus = 200 } = {}) {
   const calls = [];
   let minted;
   const server = http.createServer((req, res) => {
@@ -41,9 +41,9 @@ function startStub({ failRevoke = false, failMint = false } = {}) {
       };
       const u = req.url;
       if (u.startsWith("/api/v5/admin/apps") && req.headers.authorization !== "Bearer ditto_mcp_test") return json(401, { message: "unauthorized" });
-      if (u === "/api/v5/admin/apps" && req.method === "GET") return json(200, { apps: [APP] });
+      if (u === "/api/v5/admin/apps" && req.method === "GET") return appsStatus === 200 ? json(200, { apps }) : json(appsStatus, { message: "apps lookup failed" });
       if (u === "/api/v5/admin/apps" && req.method === "POST") return json(200, { ...APP, appID: "newapp-1a2b", name: JSON.parse(body).name, appSecret: SECRET, consentRationale: undefined });
-      if (u === "/api/v5/admin/apps?company=org-1") return json(200, { apps: [APP] });
+      if (u === "/api/v5/admin/apps?company=org-1") return appsStatus === 200 ? json(200, { apps }) : json(appsStatus, { message: "apps lookup failed" });
       const base = `/api/v5/admin/apps/${APP.appID}`;
       const key = { id: 17, name: "server", scopes: ["admin:users:write"], createdAt: APP.createdAt, revoked: false };
       if (u === `${base}/keys` && req.method === "GET") return minted ? json(200, { keys: [{ ...minted, key: SECRET }] }) : json(204);
@@ -332,6 +332,68 @@ test("apps admin-keys create prints the Developer Console link without calling P
   assert.equal(JSON.parse(revoked.stdout).revoked, true);
   assert.equal(stub.calls.at(-1).method, "POST");
   assert.equal(stub.calls.at(-1).url, `/api/v5/admin/apps/${APP.appID}/keys/17/revoke`);
+});
+
+test("apps admin-keys create falls back only on confirmed not-found, and surfaces ambiguous or failed lookups", async (t) => {
+  const notFoundStub = await startStub();
+  t.after(notFoundStub.close);
+  const notFoundEnv = { ...baseEnv(notFoundStub), DITTO_DEVELOPER_BASE: "https://developer.example.test" };
+
+  // Confirmed no-match with a valid app-id-like ref still generates the Console link.
+  const unresolvedID = await run(["apps", "admin-keys", "create", "other-app-9999", "--output", "json"], notFoundEnv);
+  assert.equal(unresolvedID.code, 1);
+  assert.deepEqual(JSON.parse(unresolvedID.stdout), {
+    error: "browser_confirmation_required",
+    message: "Admin API keys are created in a signed-in browser session.",
+    url: "https://developer.example.test/apps/other-app-9999?tab=keys",
+    appID: "other-app-9999",
+  });
+
+  // Confirmed no-match with unsafe path traversal falls back to /apps without appID.
+  const unsafeRef = await run(["apps", "admin-keys", "create", "..", "--output", "json"], notFoundEnv);
+  assert.equal(unsafeRef.code, 1);
+  assert.deepEqual(JSON.parse(unsafeRef.stdout), {
+    error: "browser_confirmation_required",
+    message: "Admin API keys are created in a signed-in browser session.",
+    url: "https://developer.example.test/apps",
+  });
+
+  // Ambiguous app name must fail and NOT fabricate a Console link from the raw ref.
+  const dupStub = await startStub({
+    apps: [
+      { ...APP, appID: "shared-1111", name: "Shared", slug: "shared-a" },
+      { ...APP, appID: "shared-2222", name: "Shared", slug: "shared-b" },
+    ],
+  });
+  t.after(dupStub.close);
+  const dupOut = await run(["apps", "admin-keys", "create", "Shared"], {
+    ...baseEnv(dupStub),
+    DITTO_DEVELOPER_BASE: "https://developer.example.test",
+  });
+  assert.equal(dupOut.code, 1);
+  assert.match(dupOut.stderr, /matches several apps/i);
+  assert.doesNotMatch(dupOut.stderr, /developer\.example\.test/);
+
+  // Auth failure (401) must surface the failure instead of treating the raw ref as an app ID.
+  const unauthOut = await run(["apps", "admin-keys", "create", "dittobench-3f9a"], {
+    ...baseEnv(notFoundStub),
+    DITTO_API_KEY: "ditto_mcp_wrong",
+    DITTO_DEVELOPER_BASE: "https://developer.example.test",
+  });
+  assert.equal(unauthOut.code, 1);
+  assert.match(unauthOut.stderr, /unauthorized|401/i);
+  assert.doesNotMatch(unauthOut.stderr, /developer\.example\.test/);
+
+  // Upstream 500 lookup failure must also surface rather than falling back to the raw ref.
+  const errStub = await startStub({ appsStatus: 500 });
+  t.after(errStub.close);
+  const errOut = await run(["apps", "admin-keys", "create", "dittobench-3f9a"], {
+    ...baseEnv(errStub),
+    DITTO_DEVELOPER_BASE: "https://developer.example.test",
+  });
+  assert.equal(errOut.code, 1);
+  assert.match(errOut.stderr, /apps lookup failed|500/i);
+  assert.doesNotMatch(errOut.stderr, /developer\.example\.test/);
 });
 
 test("apps admin-keys revoke rejects unconfirmed writes and invalid IDs before mutation", async (t) => {

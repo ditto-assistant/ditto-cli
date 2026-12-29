@@ -2,6 +2,7 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { Command, Option } from "commander";
 import {
+  AppNotFoundError,
   type AppProvisioning,
   appProvisioning,
   listAppAdminKeys,
@@ -212,7 +213,10 @@ async function cmdAdminKeysCreate(ref: string, options: KeysCreateOptions & Scop
     try {
       const app = await findApp(trimmedRef, options.company);
       resolvedAppID = app.appID;
-    } catch {
+    } catch (err) {
+      if (!(err instanceof AppNotFoundError)) {
+        throw err;
+      }
       if (trimmedRef !== "." && trimmedRef !== ".." && /^[a-zA-Z0-9._-]+$/.test(trimmedRef)) {
         resolvedAppID = trimmedRef;
       }
