@@ -1,6 +1,5 @@
 import type { Command, Option } from "commander";
 import {
-  approveToolApproval,
   type Company,
   type CompanyMember,
   createMCPConnection,
@@ -26,6 +25,7 @@ import {
 } from "./api.js";
 import { createInterface } from "node:readline/promises";
 import { openInBrowser } from "./browser.js";
+import { approvalsURL } from "./config.js";
 import { startLoopbackRelay } from "./oauth-loopback.js";
 import { cmdMCPRefresh } from "./mcp-refresh-command.js";
 import { addProfileOption } from "./profiles.js";
@@ -699,22 +699,20 @@ export async function cmdApprovals(
     return;
   }
   process.stderr.write(
-    "\n  heyditto approvals allow <id>\n  heyditto approvals deny <id>\n" +
-      "  heyditto approvals allow --request <request-id>   (everything one script held)\n",
+    `\nApprove in your browser:\n  ${approvalsURL()}\n\n` +
+      "Or deny from the shell:\n" +
+      "  heyditto approvals deny <id>\n" +
+      "  heyditto approvals deny --request <request-id>   (everything one script held)\n",
   );
 }
 
-async function decide(
+async function rejectIDs(
   ids: string[],
-  allow: boolean,
   options: ScopeOptions,
 ): Promise<ToolApproval[]> {
   const decided: ToolApproval[] = [];
   for (const id of ids) {
-    // Sequential, not parallel: each of these has a side effect on someone
-    // else's system, and a half-applied batch is easier to reason about when
-    // the order is the order you asked for.
-    decided.push(allow ? await approveToolApproval(id) : await rejectToolApproval(id));
+    decided.push(await rejectToolApproval(id));
   }
   if (isJSON(options)) writeJSON({ approvals: decided });
   return decided;
@@ -742,18 +740,44 @@ export async function cmdApprovalAllow(
   id: string | undefined,
   options: ScopeOptions & { request?: string; endpoint?: string },
 ): Promise<void> {
-  const ids = await resolveIDs(id, options);
-  const decided = await decide(ids, true, options);
-  if (isJSON(options)) return;
-  for (const approval of decided) {
-    if (approval.status === "failed") {
-      process.stderr.write(
-        `${approvalLabel(approval)} failed: ${approval.error || "no reason given"}\n`,
-      );
-      continue;
-    }
-    process.stderr.write(`${approvalLabel(approval)} ran.\n`);
+  const queueURL = approvalsURL();
+  const trimmedID = id?.trim();
+  let links: Array<{ id: string; url: string }> = [];
+  if (trimmedID) {
+    links = [{ id: trimmedID, url: approvalsURL(trimmedID) }];
+  } else if (options.request) {
+    const ids = await resolveIDs(undefined, options);
+    links = ids.map((item) => ({ id: item, url: approvalsURL(item) }));
   }
+
+  const primaryURL = links.length === 1 ? links[0]!.url : queueURL;
+  const message = "Tool approvals are confirmed in a signed-in browser session.";
+  if (isJSON(options)) {
+    writeJSON({
+      error: "browser_approval_required",
+      message,
+      url: primaryURL,
+      approvals: links,
+    });
+    process.exitCode = 1;
+    return;
+  }
+
+  process.stderr.write(`${message}\n\nOpen in your browser to review and approve:\n`);
+  if (links.length === 1) {
+    process.stderr.write(`  ${links[0]!.url}\n\nTo deny from the shell instead:\n  heyditto approvals deny ${links[0]!.id}\n`);
+  } else if (links.length > 1) {
+    for (const link of links) {
+      process.stderr.write(`  ${link.id}: ${link.url}\n`);
+    }
+    process.stderr.write(
+      `\nOr open the full queue:\n  ${queueURL}\n\n` +
+        `To deny this request from the shell instead:\n  heyditto approvals deny --request ${options.request}\n`,
+    );
+  } else {
+    process.stderr.write(`  ${queueURL}\n`);
+  }
+  process.exitCode = 1;
 }
 
 export async function cmdApprovalDeny(
@@ -761,7 +785,7 @@ export async function cmdApprovalDeny(
   options: ScopeOptions & { request?: string; endpoint?: string },
 ): Promise<void> {
   const ids = await resolveIDs(id, options);
-  const decided = await decide(ids, false, options);
+  const decided = await rejectIDs(ids, options);
   if (isJSON(options)) return;
   for (const approval of decided) {
     process.stderr.write(`${approvalLabel(approval)} was not run.\n`);
@@ -978,9 +1002,9 @@ sandboxed script that made the call.`,
   addExamples(
     approvals
       .command("allow")
-      .description("run one held call now")
+      .description("show the browser link to review and approve a held call")
       .argument("[id]", "approval id")
-      .option("--request <id>", "allow every call one request held")
+      .option("--request <id>", "show links for every call one request held")
       .option("--endpoint <id>", "scope --request to one endpoint")
       .addOption(orgOption())
       .addOption(outputOption())

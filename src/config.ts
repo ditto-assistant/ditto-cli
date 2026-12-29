@@ -65,6 +65,12 @@ export function endpointURL(id?: string): string {
   return id ? `${base}/${encodeURIComponent(id)}` : base;
 }
 
+/** The approvals page in the developer console, or one approval when an id is given. */
+export function approvalsURL(id?: string): string {
+  const base = `${developerBaseURL()}/approvals`;
+  return id ? `${base}?id=${encodeURIComponent(id)}` : base;
+}
+
 export function agentSignupURL(): string {
   return `${apiBaseURL()}/api/v5/agents/signup`;
 }

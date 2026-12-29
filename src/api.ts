@@ -1421,7 +1421,7 @@ export interface ToolApprovalList {
    * Only ever false for `--endpoint` on an organization endpoint: any active
    * member may READ that queue, while deciding is an owner/admin action. Worth
    * reporting rather than letting someone read a row and then take a 404 from
-   * `approvals allow`.
+   * `approvals deny`.
    */
   canDecide: boolean;
 }
@@ -1440,19 +1440,6 @@ export async function listToolApprovals(opts: {
   // A backend that predates the field only ever served queues the caller could
   // act on, so absent means yes.
   return { approvals: out.approvals ?? [], canDecide: out.canDecide ?? true };
-}
-
-/**
- * Run one held tool now.
- *
- * It does NOT resume the run that parked it: that request is over, and on a
- * Code Mode endpoint the sandboxed script and its workspace are gone. The
- * result is recorded on the approval.
- */
-export async function approveToolApproval(id: string): Promise<ToolApproval> {
-  return apiFetch<ToolApproval>(`/api/v5/tool-approvals/${encodeURIComponent(id)}/approve`, {
-    method: "POST",
-  });
 }
 
 export async function rejectToolApproval(id: string): Promise<ToolApproval> {
