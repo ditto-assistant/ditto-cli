@@ -4,7 +4,6 @@ import { Command, Option } from "commander";
 import {
   type AppProvisioning,
   appProvisioning,
-  createAppAdminKey,
   listAppAdminKeys,
   revokeAppAdminKey,
   type AppAccess,
@@ -36,6 +35,7 @@ import {
   verifyCallbackOrigin,
 } from "./api.js";
 import { type KeysCreateOptions, confirmTyped, isJSON, printTable, shorthandsOf } from "./commands.js";
+import { appAdminKeysURL } from "./config.js";
 import { terminalSafe } from "./terminal-text.js";
 import { STORE_IDS, VERCEL_TARGETS, deliver, selectStore } from "./secret-stores/index.js";
 
@@ -205,37 +205,39 @@ async function cmdAdminKeysList(ref: string, options: ScopeOptions): Promise<voi
   printTable(["ID", "NAME", "STATUS", "SCOPES"], keys.map(k => [String(k.id), terminalSafe(k.name), k.revoked ? "revoked" : "active", terminalSafe(k.scopes.join(", "))]));
 }
 
-async function cmdAdminKeysCreate(ref: string, options: KeysCreateOptions & ScopeOptions & { name: string; scopes: string }): Promise<void> {
-  const name = options.name.trim();
-  const scopes = [...new Set(options.scopes.split(",").map(s => s.trim()))];
-  if (!name) throw new Error("Provide a non-empty --name for the key.");
-  if (scopes.some(s => !/^admin:[a-z-]+(?::[a-z-]+)*$/.test(s))) {
-    throw new Error("Provide explicit comma-separated admin scopes such as admin:users:write. Wildcards are not accepted.");
-  }
-  const prepared = prepareSecretStore(options, "DITTO_ADMIN_KEY");
-  const { appID } = await findApp(ref, options.company);
-  await confirmTyped({
-    action: `mint an admin key for ${appID}`, expected: appID, label: "the app id", yes: options.yes,
-    preview: `Grant ${scopes.join(", ")}. Store ${prepared.secretName} in ${prepared.target.describe}.`,
-  });
-  const issued = await createAppAdminKey(appID, name, scopes);
-  const { id } = issued;
-  let secretStored;
-  try {
-    if (typeof issued.key !== "string" || !issued.key.trim()) throw new Error("Missing key.");
-    secretStored = deliverPrepared(prepared, issued.key, "the admin key");
-  } catch {
-    // A store CLI can echo its input to stderr. Never propagate that failure.
+async function cmdAdminKeysCreate(ref: string, options: KeysCreateOptions & ScopeOptions & { name?: string; scopes?: string }): Promise<void> {
+  const trimmedRef = ref.trim();
+  let resolvedAppID: string | undefined;
+  if (trimmedRef) {
     try {
-      await revokeAppAdminKey(appID, id);
+      const app = await findApp(trimmedRef, options.company);
+      resolvedAppID = app.appID;
     } catch {
-      const company = options.company ? ` --company ${options.company}` : "";
-      throw new Error(`Could not store or confirm revocation of admin key ${id}. Run heyditto apps admin-keys revoke ${appID} ${id}${company} immediately.`);
+      if (/^[a-zA-Z0-9._-]+$/.test(trimmedRef)) {
+        resolvedAppID = trimmedRef;
+      }
     }
-    throw new Error(`Could not store the admin key. Revoked key ${id} on ${appID}.`);
   }
-  if (isJSON(options)) return writeJSON({ appID, id, name, scopes, secretStored });
-  process.stdout.write(`Created admin key ${id} for ${appID}.\n`);
+  const url = appAdminKeysURL(resolvedAppID);
+  const message = "Admin API keys are created in a signed-in browser session.";
+  if (isJSON(options)) {
+    writeJSON({
+      error: "browser_confirmation_required",
+      message,
+      url,
+      ...(resolvedAppID ? { appID: resolvedAppID } : {}),
+    });
+    process.exitCode = 1;
+    return;
+  }
+  const target = resolvedAppID || "<app>";
+  process.stderr.write(
+    `${message}\n\nOpen in your browser to create an admin key:\n  ${url}\n\n` +
+      "To inspect or revoke existing keys from the shell:\n" +
+      `  heyditto apps admin-keys list ${target}\n` +
+      `  heyditto apps admin-keys revoke ${target} <key-id>\n`,
+  );
+  process.exitCode = 1;
 }
 
 async function cmdAdminKeysRevoke(ref: string, keyID: string, options: ScopeOptions & { yes?: boolean }): Promise<void> {
@@ -701,10 +703,10 @@ export function registerAppCommands(program: Command, addExamples: (command: Com
 
   const adminKeys = apps.command("admin-keys").description("scoped server keys for the Admin API");
   scoped(adminKeys.command("list").description("list key IDs, scopes and revocation status")).action(cmdAdminKeysList);
-  addStoreOptions(scoped(adminKeys.command("create").description("mint a scoped key directly into a secret store"))
-    .requiredOption("--name <label>", "key name for later inspection and revocation")
-    .requiredOption("--scopes <scopes>", "comma-separated grants, e.g. admin:users:write,admin:agents:write")
-    .option("--yes", "confirm creation and secret delivery"), "DITTO_ADMIN_KEY").action(cmdAdminKeysCreate);
+  addStoreOptions(scoped(adminKeys.command("create").description("print the Developer Console link to create an Admin API key"))
+    .option("--name <label>", "key name (configured in the Developer Console)")
+    .option("--scopes <scopes>", "comma-separated grants (configured in the Developer Console)")
+    .option("--yes", "unused; admin keys are created in the Developer Console"), "DITTO_ADMIN_KEY").action(cmdAdminKeysCreate);
   scoped(adminKeys.command("revoke").description("revoke one key by numeric id"))
     .argument("<key-id>").option("--yes", "confirm revocation").action(cmdAdminKeysRevoke);
 

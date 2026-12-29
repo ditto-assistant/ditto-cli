@@ -277,27 +277,56 @@ test("apps endpoints detach asks for the slug unless --yes", async () => {
   }
 });
 
-const mint = ["apps", "admin-keys", "create", APP.appID, "--name", "server", "--scopes", "admin:users:write,admin:agents:write,admin:memory-links:write"];
-const destination = ["--store", "github", "--repo", "acme/server"];
-
-test("apps admin-keys uses scoped keys and exposes only metadata, even in JSON", async (t) => {
+test("apps admin-keys create prints the Developer Console link without calling POST, while list and revoke still work", async (t) => {
   const stub = await startStub();
   t.after(stub.close);
-  const fake = createFakeCLIs(["gh"]);
-  const env = { ...baseEnv(stub), ...fake.env() };
-  const issued = await run([...mint, ...destination, "--company", "org-1", "--yes", "--output", "json"], env);
-  assert.equal(issued.code, 0, issued.stderr);
-  assert.ok(!(issued.stdout + issued.stderr).includes(SECRET));
-  assert.equal(JSON.parse(issued.stdout).id, 17);
-  assert.equal(stub.calls[0].url, "/api/v5/admin/apps?company=org-1");
-  assert.deepEqual(stub.calls[2].body, { name: "server", scopes: mint.at(-1).split(",") });
-  assert.equal(fake.writes()[0].stdin, SECRET);
-  assert.ok(fake.writes()[0].args.includes("DITTO_ADMIN_KEY"));
-  assert.ok(fake.calls().every(c => !c.args.join(" ").includes(SECRET)));
+  const env = { ...baseEnv(stub), DITTO_DEVELOPER_BASE: "https://developer.example.test" };
+
+  // Text mode resolves app slug to appID and prints the Admin keys tab link.
+  const textOut = await run(["apps", "admin-keys", "create", "dittobench", "--company", "org-1"], env);
+  assert.equal(textOut.code, 1);
+  assert.equal(textOut.stdout, "");
+  assert.match(textOut.stderr, /https:\/\/developer\.example\.test\/apps\/dittobench-3f9a\?tab=keys/);
+  assert.match(textOut.stderr, /heyditto apps admin-keys list dittobench-3f9a/);
+  assert.ok(!stub.calls.some((c) => c.method === "POST"), "create must never POST /keys");
+
+  // JSON mode accepts legacy --name/--scopes/--store/--yes flags and returns the same Console URL.
+  const jsonOut = await run(
+    [
+      "apps",
+      "admin-keys",
+      "create",
+      APP.appID,
+      "--company",
+      "org-1",
+      "--name",
+      "server",
+      "--scopes",
+      "admin:users:write",
+      "--store",
+      "github",
+      "--repo",
+      "acme/server",
+      "--yes",
+      "--output",
+      "json",
+    ],
+    env,
+  );
+  assert.equal(jsonOut.code, 1);
+  assert.deepEqual(JSON.parse(jsonOut.stdout), {
+    error: "browser_confirmation_required",
+    message: "Admin API keys are created in a signed-in browser session.",
+    url: "https://developer.example.test/apps/dittobench-3f9a?tab=keys",
+    appID: "dittobench-3f9a",
+  });
+  assert.ok(!stub.calls.some((c) => c.method === "POST"), "create must never POST /keys");
+
+  // list and revoke remain functional on the CLI.
   const listed = await run(["apps", "admin-keys", "list", APP.appID, "--output", "json"], env);
   assert.equal(listed.code, 0, listed.stderr);
-  assert.ok(!listed.stdout.includes(SECRET));
-  assert.equal(JSON.parse(listed.stdout).keys[0].id, 17);
+  assert.deepEqual(JSON.parse(listed.stdout), { appID: APP.appID, keys: [] });
+
   const revoked = await run(["apps", "admin-keys", "revoke", APP.appID, "17", "--yes", "--output", "json"], env);
   assert.equal(revoked.code, 0, revoked.stderr);
   assert.equal(JSON.parse(revoked.stdout).revoked, true);
@@ -305,39 +334,17 @@ test("apps admin-keys uses scoped keys and exposes only metadata, even in JSON",
   assert.equal(stub.calls.at(-1).url, `/api/v5/admin/apps/${APP.appID}/keys/17/revoke`);
 });
 
-test("apps admin-keys rejects unconfirmed writes, missing stores, invalid scopes and IDs before mutation", async (t) => {
+test("apps admin-keys revoke rejects unconfirmed writes and invalid IDs before mutation", async (t) => {
   const stub = await startStub();
   t.after(stub.close);
-  const env = { ...baseEnv(stub), ...createFakeCLIs(["gh"]).env() };
+  const env = baseEnv(stub);
   for (const args of [
-    [...mint, ...destination], [...mint, "--yes"], [...mint.slice(0, -1), "*", ...destination, "--yes"],
     ["apps", "admin-keys", "revoke", APP.appID, "17"],
     ["apps", "admin-keys", "revoke", APP.appID, "17/../1", "--yes"],
   ]) {
     assert.notEqual((await run(args, env)).code, 0);
   }
-  assert.ok(stub.calls.every(c => c.method === "GET"));
-});
-
-test("apps admin-keys revokes undelivered keys and never prints error bodies", async (t) => {
-  for (const scenario of [{}, { failRevoke: true }, { failMint: true }]) {
-    const stub = await startStub(scenario);
-    t.after(stub.close);
-    const fake = createFakeCLIs(["gh"]);
-    const out = await run([...mint, ...destination, "--yes"], { ...baseEnv(stub), ...fake.env({ FAKE_CLI_FAIL: "secret set" }) });
-    assert.notEqual(out.code, 0);
-    assert.ok(!(out.stdout + out.stderr).includes(SECRET));
-    if (scenario.failMint) {
-      assert.match(out.stderr, /HTTP 500.*Matching active key IDs: 17/);
-      const retry = await run([...mint, ...destination, "--yes"], { ...baseEnv(stub), ...fake.env() });
-      assert.notEqual(retry.code, 0);
-      assert.match(retry.stderr, /already uses this name/);
-      assert.equal(stub.calls.filter(c => c.method === "POST").length, 1);
-    } else {
-      assert.match(stub.calls.at(-1).url, /keys\/17\/revoke$/);
-      assert.match(out.stderr, scenario.failRevoke ? /admin-keys revoke .* 17/ : /revoked/i);
-    }
-  }
+  assert.ok(stub.calls.every((c) => c.method === "GET"));
 });
 
 test("apps provisioning requires explicit policy and owner confirmation before spending", async (t) => {
