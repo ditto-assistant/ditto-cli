@@ -97,6 +97,20 @@ heyditto spaces create <name...> [--description <text> --parent <alias>|--app <a
 heyditto spaces available | list | add <@user> | remove <@user> | subscribers | sharing   # alias: graphs
 ```
 
+### Private spaces for local agents (`sovereign`)
+
+An end-to-end encrypted space is readable only on its owner's devices, so agents that connect to Ditto by web address can't open it. This command gives one agent on this computer access to one such space. The keys are made and kept here, and Ditto's servers see only encrypted text. It needs no `heyditto login`.
+
+```bash
+heyditto sovereign connect [--name <name>]              # prints a connect code to paste into the Ditto app
+heyditto sovereign confirm <check-code> [--name <name>] # the code that the app shows after the approval
+heyditto sovereign mcp [--name <name>]                  # MCP server on stdio: search, list, save, update, delete
+heyditto sovereign status
+heyditto sovereign disconnect [--name <name>]           # deletes the keys from this computer
+```
+
+For Claude Code: `claude mcp add ditto-private -- heyditto sovereign mcp`. The agent sends what it reads from the space to its own model provider. Keys are in `sovereign/` in the CLI's config directory, readable only by your user. Removing the agent in the Ditto app ends its access to anything written afterwards; it may keep what it already read.
+
 ### Space files (`files`)
 
 Use `heyditto spaces available` to find your Space aliases. With your HeyDitto account login, browse files across agents, read Markdown, HTML or CSV, and copy a specific revision to another Space. Listing, reading and copying stay in the signed-in primary account, even when other accounts are linked. A copy has its own ID. The original and its share link stay in place. Members of the destination Space can access the copy.

@@ -89,6 +89,7 @@ import { registerSubnetDiscordCommands } from "./subnet-discord-commands.js";
 import { registerGammaCommands, addChatOptions, checkChatOptions } from "./gamma/commands.js";
 import { registerAccountCommands, cmdApproveLoginCode, cmdHotkeyLogin, revokeAllSessions, type HotkeyLoginOptions } from "./gamma/account-commands.js";
 import { registerLocalSlackCommands } from "./local-slack/commands.js";
+import { registerSovereignCommands } from "./sovereign/commands.js";
 import { registerSpaceManagementCommands } from "./space-commands.js";
 import { registerAgentManageCommands } from "./agent-manage-commands.js";
 import { apiKeyOnlyMessage, resolveCredential } from "./gamma/credential.js";
@@ -2246,6 +2247,7 @@ your own space or an app space.`,
   registerGammaCommands(program, addExamples);
   registerAccountCommands(program, addExamples);
   registerLocalSlackCommands(program, addExamples, outputOption);
+  registerSovereignCommands(program, addExamples, outputOption);
 
   addExamples(
     addChatOptions(program
