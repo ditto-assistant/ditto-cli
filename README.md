@@ -97,9 +97,9 @@ heyditto spaces create <name...> [--description <text> --parent <alias>|--app <a
 heyditto spaces available | list | add <@user> | remove <@user> | subscribers | sharing   # alias: graphs
 ```
 
-### Private spaces for local agents (`sovereign`)
+### Sovereign spaces for local agents (`sovereign`)
 
-An end-to-end encrypted space is readable only on its owner's devices, so agents that connect to Ditto by web address can't open it. This command gives one agent on this computer access to one such space. The keys are made and kept here, and Ditto's servers see only encrypted text. It needs no `heyditto login`.
+A sovereign space is encrypted on its owner's devices, and Ditto has no key to it, so agents that connect to Ditto by web address can't open it. This command gives one agent on this computer access to one such space. The keys are made and kept here, and Ditto's servers see only encrypted text. It needs no `heyditto login`.
 
 ```bash
 heyditto sovereign connect [--name <name>]              # prints a connect code to paste into the Ditto app

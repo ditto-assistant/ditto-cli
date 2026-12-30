@@ -8,14 +8,17 @@ function print(format: string | undefined, data: unknown, text: string): void {
   process.stdout.write(`${format === "json" || format === "raw" ? JSON.stringify(data, null, 2) : text}\n`);
 }
 
+/** As the Ditto app shows it in the space's list of agents. */
+const shortId = (agentId: string) => agentId.replace("dev_", "").slice(0, 8);
+
 /**
- * `heyditto sovereign`: let an agent on this computer work in one end-to-end
- * encrypted space. It needs no Ditto sign-in: the space's owner approves it.
+ * `heyditto sovereign`: let an agent on this computer work in one
+ * sovereign space. It needs no Ditto sign-in: the space's owner approves it.
  */
 export function registerSovereignCommands(program: Command, addExamples: AddExamples, outputOption: () => Option): void {
   const sovereign = program
     .command("sovereign")
-    .description("connect an agent on this computer to one end-to-end encrypted Ditto space");
+    .description("connect an agent on this computer to one sovereign Ditto space");
   const named = (command: Command) => command.option("--name <name>", "which connection, if this computer has several", "default");
   const flag = (name: string) => (name === "default" ? "" : ` --name ${name}`);
 
@@ -35,7 +38,7 @@ export function registerSovereignCommands(program: Command, addExamples: AddExam
                 "",
                 space.connectCode,
                 "",
-                "1. In the Ditto app, open the private space's settings and paste this code to approve the agent.",
+                "1. In the Ditto app, open Settings, Privacy & security, choose the sovereign space and paste this code.",
                 `2. The app then shows a check code. Run: heyditto sovereign confirm <check code>${flag(space.name)}`,
               ].join("\n"),
         );
@@ -74,16 +77,16 @@ export function registerSovereignCommands(program: Command, addExamples: AddExam
           listConnections().map(async (name) => {
             try {
               const space = await SovereignSpace.open(name);
-              if (!space.confirmed) return { name, status: "waiting for its check code" };
+              if (!space.confirmed) return { name, agent: shortId(space.agentId), status: "waiting for its check code" };
               await space.refresh();
-              return { name, status: "connected" };
+              return { name, agent: shortId(space.agentId), status: "connected" };
             } catch (error) {
               if (!(error instanceof SovereignSpaceError)) throw error;
               return { name, status: error.message };
             }
           }),
         );
-        print(options.output, { connections: rows }, rows.length ? rows.map((row) => `${row.name}\t${row.status}`).join("\n") : "No connections. Run: heyditto sovereign connect");
+        print(options.output, { connections: rows }, rows.length ? rows.map((row) => [row.name, row.agent, row.status].filter(Boolean).join("\t")).join("\n") : "No connections. Run: heyditto sovereign connect");
       }),
     "  heyditto sovereign status",
   );
