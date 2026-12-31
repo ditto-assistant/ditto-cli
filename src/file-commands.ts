@@ -4,8 +4,9 @@ import type { WithMcp } from "./dittoconfig/commands.js";
 import type { McpCall } from "./dittoconfig/workflows.js";
 import { terminalSafe, terminalSafeJSON } from "./terminal-text.js";
 import { cmdToolsCall } from "./tools-commands.js";
-import { ApiError, apiFetch } from "./api.js";
-import { readFile } from "node:fs/promises";
+import { ApiError, apiFetch, apiFetchBytes } from "./api.js";
+import { readFile, writeFile } from "node:fs/promises";
+import { basename } from "node:path";
 import {
   destination, inFolder, normalizeFolder, parsePlan, renderTree, resolvePlan, suggestFolders, suggestionPlan,
   type PlannedMove,
@@ -228,6 +229,21 @@ export function registerFileCommands(
   );
 
   addExamples(
+    format(files.command("download <id>").description("download any private or Space artifact's raw bytes (images, PDFs, audio, Markdown, HTML, etc.)")
+      .option("--space <alias>", "source Space alias or kg_id", "main")
+      .option("--agent <id>", "owning agent", "main")
+      .option("-o, --out <file>", "destination file path, or - for stdout (default: artifact filename in current directory)")
+      .option("--force", "overwrite an existing destination file"))
+      .action(async (id: string, o: Options & { out?: string; force?: boolean }) => {
+        const result = await downloadFile(withMcp, id, o);
+        if (result.stdout) return;
+        if (o.output === "json") process.stdout.write(terminalSafeJSON(result) + "\n");
+        else process.stdout.write(`Downloaded ${result.size_bytes} bytes (${field(result.content_type)}) to ${field(result.out_path!)}\n`);
+      }),
+    "  heyditto files download 3f1c... -o photo.jpg\n  heyditto files download 3f1c... --space acme/research --out report.pdf\n  heyditto files download 3f1c... -o - > photo.jpg",
+  );
+
+  addExamples(
     format(files.command("read <id>").description("read a Markdown, HTML or CSV file as UTF-8")
       .option("--space <alias>", "source Space", "main")
       .option("--agent <id>", "owning agent")
@@ -315,6 +331,95 @@ async function findFile(call: McpCall, space: string, id: string, agent?: string
     cursor = listed.next_cursor;
   }
   throw new Error(`file ${id} not found in the first ${FIND_FILE_PAGES * 100} files of ${space}; pass --agent and --base-revision to skip the lookup`);
+}
+
+export interface DownloadResult {
+  id: string;
+  agent_id: string;
+  space: string;
+  kg_id?: string;
+  out_path?: string;
+  stdout?: boolean;
+  size_bytes: number;
+  content_type: string;
+  filename?: string;
+  revision?: number;
+}
+
+function safeDefaultDownloadName(filename: string | undefined, id: string): string {
+  const base = basename((filename ?? "").replace(/\\/g, "/")).replace(/[^\w.-]/g, "_").replace(/^\.+/, "");
+  return base || `artifact-${id.replace(/[^\w.-]/g, "_")}`;
+}
+
+/** Downloads raw bytes of any private or Space artifact through GET /api/v5/agents/{agent}/artifacts/{id}/content. */
+export async function downloadFile(
+  withMcp: WithMcp,
+  id: string,
+  o: { space: string; agent?: string; out?: string; force?: boolean; output?: "text" | "json" },
+): Promise<DownloadResult> {
+  const fileID = required(id, "file ID");
+  const space = required(o.space, "--space");
+  const agent = required(o.agent ?? "main", "--agent");
+  const toStdout = o.out === "-";
+  if (toStdout && o.output === "json") {
+    throw new Error("cannot combine --out - with --output json");
+  }
+  let kgID: string | undefined;
+  const lowerSpace = space.toLowerCase();
+  if (lowerSpace !== "main" && lowerSpace !== "me" && lowerSpace !== "self") {
+    if (space.startsWith("app_") || space.startsWith("user_memories_")) {
+      kgID = space;
+    } else {
+      kgID = await withMcp(call => spaceGraphID(call, space));
+    }
+  }
+  const query = kgID ? `?kg=${encodeURIComponent(kgID)}` : "";
+  const url = `/api/v5/agents/${encodeURIComponent(agent)}/artifacts/${encodeURIComponent(fileID)}/content${query}`;
+  let fetched;
+  try {
+    fetched = await apiFetchBytes(url);
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 403 && err.body.includes("cli_permission_required")) {
+      throw new Error("this sign-in may not read files. Approve it once with: heyditto login --permission files:read");
+    }
+    throw err;
+  }
+  if (toStdout) {
+    await new Promise<void>((resolve, reject) => {
+      process.stdout.write(fetched.bytes, err => (err ? reject(err) : resolve()));
+    });
+    return {
+      id: fileID,
+      agent_id: agent,
+      space,
+      ...(kgID && { kg_id: kgID }),
+      stdout: true,
+      size_bytes: fetched.bytes.length,
+      content_type: fetched.contentType,
+      ...(fetched.filename && { filename: fetched.filename }),
+      ...(fetched.revision !== undefined && { revision: fetched.revision }),
+    };
+  }
+  const outPath = o.out !== undefined ? required(o.out, "--out") : safeDefaultDownloadName(fetched.filename, fileID);
+  try {
+    await writeFile(outPath, fetched.bytes, { flag: o.force ? "w" : "wx" });
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === "EEXIST") {
+      throw new Error(`destination ${outPath} already exists (pass --force to overwrite)`);
+    }
+    throw err;
+  }
+  return {
+    id: fileID,
+    agent_id: agent,
+    space,
+    ...(kgID && { kg_id: kgID }),
+    out_path: outPath,
+    size_bytes: fetched.bytes.length,
+    content_type: fetched.contentType,
+    ...(fetched.filename && { filename: fetched.filename }),
+    ...(fetched.revision !== undefined && { revision: fetched.revision }),
+  };
 }
 
 /** Moves one Space file to the trash (restorable from the Space). */

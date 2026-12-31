@@ -55,6 +55,36 @@ async function requireKey(): Promise<string> {
   return key;
 }
 
+async function throwApiError(method: string, path: string, response: Response): Promise<never> {
+  const text = await response.text().catch(() => "");
+  let detail = text;
+  let explained = false;
+  try {
+    const parsed = JSON.parse(text) as { message?: unknown; error?: unknown; code?: unknown };
+    // Only string fields are prose; a malformed body (an object or number in
+    // `error`) must not crash error reporting and hide the HTTP status.
+    const nested = parsed.error && typeof parsed.error === "object" ? (parsed.error as { message?: unknown }).message : undefined;
+    const prose = [parsed.message, parsed.error, nested].find((v): v is string => typeof v === "string" && v.length > 0);
+    detail = prose ?? text;
+    // A coded refusal (api_key_limited, a Review permission or billing refusal)
+    // carries its own next step; a generic hint would contradict it.
+    explained = typeof parsed.code === "string" && prose !== undefined;
+  } catch {
+    /* raw body */
+  }
+  const hint =
+    response.status === 401
+      ? " (is the saved key valid? run `heyditto login`)"
+      : response.status === 403 && !explained
+        ? " (your account or key is not allowed to perform this action)"
+        : "";
+  throw new ApiError(
+    `${method} ${path} failed: HTTP ${response.status}${detail ? ` - ${detail.slice(0, 300)}` : ""}${hint}${await planLimitSuffix(text, response.status)}`,
+    response.status,
+    text,
+  );
+}
+
 export async function apiFetch<T>(
   path: string,
   init: { method?: string; body?: unknown; form?: FormData; auth?: boolean; signal?: AbortSignal; base?: string } = {},
@@ -67,47 +97,63 @@ export async function apiFetch<T>(
   if (init.body !== undefined && init.form !== undefined) throw new Error("apiFetch: pass body or form, not both");
   if (init.body !== undefined) headers["Content-Type"] = "application/json";
   if (init.auth !== false) headers.Authorization = `Bearer ${await requireKey()}`;
+  const method = init.method ?? "GET";
   // `base` sends one request to another Ditto origin the API advertised (the
   // DNS-only upload host), with the same key and error handling.
   const response = await fetch(`${(init.base ?? apiBase()).replace(/\/+$/, "")}${path}`, {
-    method: init.method ?? "GET",
+    method,
     headers,
     // A FormData body sets its own multipart boundary header.
     body: init.form ?? (init.body === undefined ? undefined : JSON.stringify(init.body)),
     signal: init.signal,
   });
   noteUpgradeNotice(response);
-  if (!response.ok) {
-    const text = await response.text().catch(() => "");
-    let detail = text;
-    let explained = false;
-    try {
-      const parsed = JSON.parse(text) as { message?: unknown; error?: unknown; code?: unknown };
-      // Only string fields are prose; a malformed body (an object or number in
-      // `error`) must not crash error reporting and hide the HTTP status.
-      const nested = parsed.error && typeof parsed.error === "object" ? (parsed.error as { message?: unknown }).message : undefined;
-      const prose = [parsed.message, parsed.error, nested].find((v): v is string => typeof v === "string" && v.length > 0);
-      detail = prose ?? text;
-      // A coded refusal (api_key_limited, a Review permission or billing refusal)
-      // carries its own next step; a generic hint would contradict it.
-      explained = typeof parsed.code === "string" && prose !== undefined;
-    } catch {
-      /* raw body */
-    }
-    const hint =
-      response.status === 401
-        ? " (is the saved key valid? run `heyditto login`)"
-        : response.status === 403 && !explained
-          ? " (your account or key is not allowed to perform this action)"
-          : "";
-    throw new ApiError(
-      `${init.method ?? "GET"} ${path} failed: HTTP ${response.status}${detail ? ` - ${detail.slice(0, 300)}` : ""}${hint}${await planLimitSuffix(text, response.status)}`,
-      response.status,
-      text,
-    );
-  }
+  if (!response.ok) await throwApiError(method, path, response);
   if (response.status === 204) return undefined as T;
   return (await response.json()) as T;
+}
+
+export interface BinaryFetchResult {
+  bytes: Buffer;
+  contentType: string;
+  filename?: string;
+  revision?: number;
+}
+
+function parseContentDispositionFilename(header: string | null): string | undefined {
+  if (!header) return undefined;
+  const quoted = /filename="([^"]+)"/i.exec(header);
+  if (quoted?.[1]) return quoted[1];
+  const bare = /filename=([^;\s]+)/i.exec(header);
+  return bare?.[1];
+}
+
+export async function apiFetchBytes(
+  path: string,
+  init: { auth?: boolean; signal?: AbortSignal; base?: string } = {},
+): Promise<BinaryFetchResult> {
+  const headers: Record<string, string> = {
+    Accept: "*/*",
+    "User-Agent": userAgent(),
+    ...clientHeaders(),
+  };
+  if (init.auth !== false) headers.Authorization = `Bearer ${await requireKey()}`;
+  const response = await fetch(`${(init.base ?? apiBase()).replace(/\/+$/, "")}${path}`, {
+    method: "GET",
+    headers,
+    signal: init.signal,
+  });
+  noteUpgradeNotice(response);
+  if (!response.ok) await throwApiError("GET", path, response);
+  const bytes = Buffer.from(await response.arrayBuffer());
+  const revHeader = response.headers.get("X-Artifact-Revision");
+  const parsedRev = revHeader && /^\d+$/.test(revHeader) ? Number(revHeader) : undefined;
+  return {
+    bytes,
+    contentType: response.headers.get("Content-Type") || "application/octet-stream",
+    filename: parseContentDispositionFilename(response.headers.get("Content-Disposition")),
+    revision: parsedRev && Number.isSafeInteger(parsedRev) ? parsedRev : undefined,
+  };
 }
 
 // ===== Inference endpoints =====
