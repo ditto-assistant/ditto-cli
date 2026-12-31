@@ -420,6 +420,21 @@ heyditto review set owner/repo --autofix-max-pushes 1 --org acme   # at most one
 `review set` changes only the flags you pass; every other setting is kept as saved. Only
 organization owners and admins can change settings.
 
+#### Merge queue
+
+For a repository with `[merge_queue]` in `.ditto/config.toml`. Add a pull request once, as early as you
+like, and leave: HeyDitto merges it when Ditto Review has approved the current commit and its checks pass.
+Migration numbers that clash get the next free one.
+
+```bash
+heyditto merge 303                          # add the pull request to the line
+heyditto merge status                       # the whole line, and why it is held if it is
+heyditto merge status 303 --output json     # exit 0 merged, 2 waiting, 1 needs you
+heyditto merge add 303 --fixes-base         # repairs the default branch: may merge while the line is held
+heyditto merge leave 303
+heyditto merge resume --reason "rollout fixed by hand"
+```
+
 ### Compute Router VMs (`vm` / `sandbox`)
 
 Run Boat-style remote build/dev VMs backed by HeyDitto's Compute Router (Cathedral SN94, Boat, E2B, Hippius):

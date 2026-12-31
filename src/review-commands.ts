@@ -68,7 +68,7 @@ export interface ReviewRepository {
   lastError?: string;
 }
 
-interface ScopeOptions {
+export interface ScopeOptions {
   org?: string;
   output?: string;
 }
@@ -142,11 +142,11 @@ const MAX_BUDGET_CENTS = 10_000;
 /** The backend accepts 1-5 (autofixMaxPushes); off is --mode suggest. */
 const MAX_AUTOFIX_PUSHES = 5;
 
-function isJSON(options: { output?: string }): boolean {
+export function isJSON(options: { output?: string }): boolean {
   return options.output === "json" || options.output === "raw";
 }
 
-async function resolveScope(options: ScopeOptions): Promise<Company | undefined> {
+export async function resolveScope(options: ScopeOptions): Promise<Company | undefined> {
   const wanted = options.org?.trim() || (await readStoredAuth())?.defaultCompany;
   if (!wanted) return undefined;
   return resolveCompany(wanted);
@@ -594,7 +594,7 @@ async function findReviewRepository(fullName: string, company: Company | undefin
   return repo;
 }
 
-function writeJSON(value: unknown): void {
+export function writeJSON(value: unknown): void {
   process.stdout.write(`${JSON.stringify(value, null, 2)}\n`);
 }
 
@@ -819,7 +819,7 @@ export function reviewRepositoryInput(repo: ReviewRepository): Record<string, un
   };
 }
 
-function intFlag(flag: string, value: string, min: number, max: number): number {
+export function intFlag(flag: string, value: string, min: number, max: number): number {
   const n = Number(value);
   if (!Number.isInteger(n) || n < min || n > max) throw new Error(`${flag} must be a whole number from ${min} to ${max}`);
   return n;
@@ -929,8 +929,8 @@ function formatPRGate(report: PRGateReport): string {
   return `${lines.join("\n")}\n`;
 }
 
-export async function cmdReviewGate(prArg: string, options: GateOptions): Promise<void> {
-  const pr = intFlag("<pr-number>", prArg, 1, 1_000_000_000);
+/** The repository a command is about: --repository, or the checkout's origin. */
+export async function checkoutRepository(options: { repository?: string; directory?: string }): Promise<string> {
   let repo = options.repository?.trim();
   if (!repo) {
     const cwd = path.resolve(options.directory ?? ".");
@@ -939,6 +939,12 @@ export async function cmdReviewGate(prArg: string, options: GateOptions): Promis
   if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo)) {
     throw new Error(`${repo} is not a repository; pass --repository owner/name`);
   }
+  return repo;
+}
+
+export async function cmdReviewGate(prArg: string, options: GateOptions): Promise<void> {
+  const pr = intFlag("<pr-number>", prArg, 1, 1_000_000_000);
+  const repo = await checkoutRepository(options);
   const company = await resolveScope(options);
   const params = new URLSearchParams({ repository: repo, pr: String(pr) });
   if (company) params.set("company", company.id);
