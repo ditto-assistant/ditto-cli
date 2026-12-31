@@ -47,7 +47,7 @@ async function tryReclaimStaleLock(lockPath: string): Promise<boolean> {
  * concurrent promises in the same process and separate CLI processes (e.g. a
  * detached headless-login worker and an interactive command).
  */
-async function withAuthFileLock<T>(filePath: string, fn: () => Promise<T>): Promise<T> {
+export async function withAuthFileLock<T>(filePath: string, fn: () => Promise<T>): Promise<T> {
   const key = resolve(filePath);
   const previous = inProcessLocks.get(key) ?? Promise.resolve();
   let releaseInProcess!: () => void;
@@ -207,7 +207,7 @@ export async function readStoredKey(): Promise<string | undefined> {
   return key && key.length > 0 ? key : undefined;
 }
 
-async function writeConfigFileAtomically(filePath: string, payload: StoredAuth): Promise<void> {
+export async function writeConfigFileAtomically(filePath: string, payload: object): Promise<void> {
   await mkdir(dirname(filePath), { recursive: true, mode: 0o700 });
   const tmpPath = `${filePath}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
   await writeFile(tmpPath, `${JSON.stringify(payload, null, 2)}\n`, { mode: 0o600 });
