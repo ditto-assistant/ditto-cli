@@ -126,10 +126,14 @@ test("files download fetches personal and Space binary artifacts via GET /conten
     auth: "Bearer ditto_mcp_test",
   });
 
-  // 4. --out - writes exact binary bytes to stdout; combining with --output json fails cleanly.
+  // 4. --out - (including padded " - ") writes exact binary bytes to stdout; combining with --output json fails cleanly.
   const rStdout = await run(["files", "download", "art-jpg-1", "-o", "-"]);
   assert.equal(rStdout.code, 0, rStdout.err);
   assert.deepEqual(rStdout.outBuf, jpeg);
+  const rStdoutPadded = await run(["files", "download", "art-jpg-1", "--out", " - "]);
+  assert.equal(rStdoutPadded.code, 0, rStdoutPadded.err);
+  assert.deepEqual(rStdoutPadded.outBuf, jpeg);
+  await assert.rejects(() => readFile(join(dir, "-")));
   const rBadCombo = await run(["files", "download", "art-jpg-1", "-o", "-", "--output", "json"]);
   assert.equal(rBadCombo.code, 1);
   assert.match(rBadCombo.err, /cannot combine --out - with --output json/);

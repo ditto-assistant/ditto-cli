@@ -360,7 +360,7 @@ export async function downloadFile(
   const fileID = required(id, "file ID");
   const space = required(o.space, "--space");
   const agent = required(o.agent ?? "main", "--agent");
-  const toStdout = o.out === "-";
+  const toStdout = o.out?.trim() === "-";
   if (toStdout && o.output === "json") {
     throw new Error("cannot combine --out - with --output json");
   }
