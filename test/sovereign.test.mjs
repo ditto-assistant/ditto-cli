@@ -15,8 +15,11 @@ import {
   connectCode,
   decodeEnvelope,
   newAgentIdentity,
+  newChain,
+  openGrant,
   requestHeaders,
   sameCheckCode,
+  sealEnvelope,
   verifyRoster,
 } from "../dist/sovereign/wire.js";
 
@@ -207,6 +210,27 @@ test("follows a key change, also in the middle of a write", async (t) => {
   const texts = (await fresh.list(100)).map((memory) => memory.text);
   assert.ok(texts.includes("The client meets on Tuesday."), "the old memories are in the new epoch too");
   assert.equal((await fresh.search("written during"))[0].id, saved.id);
+});
+
+test("limits how far ahead an agent's write counts, as the app does", async (t) => {
+  const { relay, space } = await setUp(t);
+  const { userId, envelopes } = relay.page;
+  const agent = pages.connection;
+  const grant = relay.page.agents.find((row) => row.agentId === agent.agentId);
+  const header = { userId, namespaceId: Buffer.from(relay.page.namespaceId, "base64").toString("hex") };
+  const { raw } = sealEnvelope({
+    agent,
+    header: { ...header, table: "memory_pairs", opKind: 1 },
+    chain: newChain(openGrant(grant, agent, userId), { ...header, epoch: grant.epoch, deviceId: agent.agentId }),
+    ops: [{ id: "memory:ahead", value: { text: "from a wrong clock" } }],
+    now: Number.MAX_VALUE,
+  });
+  envelopes.push({ envelope: raw.toString("base64"), relayCursor: envelopes.at(-1).relayCursor + 1, deviceId: agent.agentId, epoch: grant.epoch, seq: 0 });
+  const [ahead] = await space.search("wrong clock");
+  assert.equal(ahead.updatedAt, "2100-01-01T00:00:00.000Z");
+  // The app would not count a later time, so this can't pretend to work.
+  await assert.rejects(space.update(ahead.id, "x"), { code: "too_far_ahead" });
+  assert.equal(relay.pushes.length, 0);
 });
 
 test("says so when its access ended", async (t) => {
