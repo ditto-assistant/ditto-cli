@@ -130,6 +130,7 @@ export class SovereignSpace {
     const file = fileFor(name);
     const data = await withAuthFileLock(file, async () => {
       if (existsSync(file)) return SovereignSpace.#read(file, name);
+      // The lock above has made the directory if it was missing.
       await chmod(connectionsDir(), 0o700);
       const made: ConnectionFile = { version: 1, apiBase: apiBaseURL(), createdAt: new Date().toISOString(), ...newAgentIdentity() };
       await writeConfigFileAtomically(file, made);
@@ -453,7 +454,10 @@ export class SovereignSpace {
     } catch {
       throw new SovereignSpaceError("Could not reach Ditto. Check the connection and try again.", "offline");
     }
-    if (response.ok) return response.json();
+    if (response.ok)
+      return response.json().catch(() => {
+        throw new SovereignSpaceError("Ditto's answer could not be read. Try again.", "bad_response");
+      });
     const code = await response.json().then((data) => String((data as { code?: unknown } | null)?.code ?? ""), () => "");
     throw new SovereignSpaceError(MESSAGES[code] ?? `Ditto refused the request (${response.status}).`, code || `http_${response.status}`);
   }

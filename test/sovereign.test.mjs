@@ -113,6 +113,20 @@ test("connect makes a private key file once and prints only public keys", async 
   assert.ok(!Buffer.from(first.connectCode.slice(5), "base64url").includes(seed));
 });
 
+test("the first connection makes its private directory", async (t) => {
+  const { dir } = await setUp(t);
+  fs.rmSync(path.join(dir, "sovereign"), { recursive: true });
+  await SovereignSpace.create("first");
+  assert.ok(fs.existsSync(path.join(dir, "sovereign", "first.json")));
+  if (process.platform !== "win32") assert.equal(fs.statSync(path.join(dir, "sovereign")).mode & 0o777, 0o700);
+});
+
+test("an answer that isn't JSON is a readable error", async (t) => {
+  const { relay, space } = await setUp(t);
+  relay.refuse = { status: 200, body: undefined };
+  await assert.rejects(space.list(), { code: "bad_response" });
+});
+
 test("trusts only the space behind the check code", async (t) => {
   const { relay, space } = await setUp(t, { confirmed: false });
   await assert.rejects(space.list(), /isn't confirmed yet/);
