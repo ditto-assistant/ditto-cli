@@ -10,7 +10,8 @@ import { effectiveUpdatePolicy, newerVersion, privateDirectory, readUpdateJSON, 
 const NAME = "@heyditto/cli";
 const REGISTRY = "https://registry.npmjs.org";
 const LATEST = `${REGISTRY}/%40heyditto%2Fcli/latest`;
-export const UPDATE_LIMITS = { timeoutMs: 60000, metadataBytes: 1024 * 1024, archiveBytes: 24 * 1024 * 1024, downloadBytes: 128 * 1024 * 1024, unpackedBytes: 512 * 1024 * 1024, archiveUnpackedBytes: 96 * 1024 * 1024, cacheBytes: 2 * 1024 * 1024 * 1024, files: 50000, packages: 256 };
+export const UPDATE_LIMITS = { timeoutMs: 60000, metadataBytes: 1024 * 1024, archiveBytes: 24 * 1024 * 1024, downloadBytes: 128 * 1024 * 1024, unpackedBytes: 512 * 1024 * 1024, archiveUnpackedBytes: 96 * 1024 * 1024, cacheBytes: 2 * 1024 * 1024 * 1024, files: 50000, packages: 512 };
+const DOWNLOAD_CONCURRENCY = 6;
 
 interface LockedPackage { path: string; name: string; version: string; resolved: string; integrity: string; optional?: boolean; os?: string[]; cpu?: string[]; libc?: string[] }
 interface UpdateLock { version: number; bootstrap: number; name: string; packageVersion: string; packages: LockedPackage[] }
@@ -67,13 +68,23 @@ export async function unpackArchive(bytes: Buffer, limits = UPDATE_LIMITS): Prom
   catch { throw new Error("invalid or oversized compressed update archive"); }
   const files = new Map<string, ArchiveFile>(), names = new Set<string>();
   let total = 0;
+  let rootDirectory: string | undefined;
   await new Promise<void>((resolve, reject) => {
     const parser = new Parser({ strict: true, maxMetaEntrySize: 65536, onReadEntry(entry) {
       try {
-        const full = entry.path.replace(/\/$/, "");
-        if (full === "package" && entry.type === "Directory") { entry.resume(); return; }
-        if (!full.startsWith("package/")) throw new Error("archive is not an npm package");
-        const relative = safeRelative(full.slice(8));
+        if ((entry.path === "." || entry.path === "./") && entry.type === "Directory") { entry.resume(); return; }
+        const trimmed = entry.path.replace(/\/$/, "");
+        const unprefixed = trimmed.startsWith("./") ? trimmed.slice(2) : trimmed;
+        const full = safeRelative(unprefixed);
+        const slash = full.indexOf("/");
+        const top = slash === -1 ? full : full.slice(0, slash);
+        if (rootDirectory === undefined) rootDirectory = top;
+        else if (top !== rootDirectory) throw new Error("archive is not an npm package");
+        if (slash === -1) {
+          if (entry.type === "Directory") { entry.resume(); return; }
+          throw new Error("archive is not an npm package");
+        }
+        const relative = safeRelative(full.slice(slash + 1));
         if (entry.type === "Directory") { entry.resume(); return; }
         if (!["File", "OldFile"].includes(entry.type) || entry.linkpath) throw new Error("update archives cannot contain links or special files");
         const key = relative.normalize("NFC").toLowerCase();
@@ -270,16 +281,24 @@ export async function runUpdate(options: WorkerOptions): Promise<UpdateResult> {
     let unpacked = [...rootFiles.values()].reduce((n, f) => n + f.data.length, 0), fileCount = rootFiles.size;
     if (unpacked > limits.unpackedBytes || existingBytes + unpacked > limits.cacheBytes || fileCount > limits.files) throw new Error("update exceeds cache capacity; manual cleanup is needed");
     await writeArchive(packageRoot, rootFiles, controller.signal);
-    for (const item of lock.packages) {
-      check(); if (!selected.has(item.path)) continue;
-      const archive = await download(item.resolved, limits.archiveBytes); verifyIntegrity(archive, item.integrity);
-      const files = await unpackArchive(archive, limits), dependency = parseJSON<PackageJSON>(files, "package.json");
-      if (dependency.name !== item.name || dependency.version !== item.version) throw new Error("dependency archive identity differs from the lock");
-      if (!platformMatches(dependency.os, platform) || !platformMatches(dependency.cpu, arch) || !platformMatches(dependency.libc, libc)) throw new Error("dependency archive does not support this platform");
-      if (dependency.engines?.node && !supportsNode(dependency.engines.node, options.nodeVersion)) throw new Error("dependency does not support this Node runtime");
-      unpacked += [...files.values()].reduce((n, f) => n + f.data.length, 0); fileCount += files.size;
-      if (unpacked > limits.unpackedBytes || existingBytes + unpacked > limits.cacheBytes || fileCount > limits.files) throw new Error("update exceeds cache capacity; manual cleanup is needed");
-      packages.set(item.path, dependency); await writeArchive(path.join(packageRoot, item.path), files, controller.signal);
+    const selectedItems = lock.packages.filter(item => selected.has(item.path));
+    for (let offset = 0; offset < selectedItems.length; offset += DOWNLOAD_CONCURRENCY) {
+      check();
+      const batch = selectedItems.slice(offset, offset + DOWNLOAD_CONCURRENCY);
+      const unpackedBatch = await Promise.all(batch.map(async item => {
+        const archive = await download(item.resolved, limits.archiveBytes); verifyIntegrity(archive, item.integrity);
+        const files = await unpackArchive(archive, limits), dependency = parseJSON<PackageJSON>(files, "package.json");
+        if (dependency.name !== item.name || dependency.version !== item.version) throw new Error("dependency archive identity differs from the lock");
+        if (!platformMatches(dependency.os, platform) || !platformMatches(dependency.cpu, arch) || !platformMatches(dependency.libc, libc)) throw new Error("dependency archive does not support this platform");
+        if (dependency.engines?.node && !supportsNode(dependency.engines.node, options.nodeVersion)) throw new Error("dependency does not support this Node runtime");
+        return { item, files, dependency };
+      }));
+      for (const { item, files, dependency } of unpackedBatch) {
+        check();
+        unpacked += [...files.values()].reduce((n, f) => n + f.data.length, 0); fileCount += files.size;
+        if (unpacked > limits.unpackedBytes || existingBytes + unpacked > limits.cacheBytes || fileCount > limits.files) throw new Error("update exceeds cache capacity; manual cleanup is needed");
+        packages.set(item.path, dependency); await writeArchive(path.join(packageRoot, item.path), files, controller.signal);
+      }
     }
     validateDependencies(packageRoot, packages, all, selected);
     const receipt = { version: pkg.version, rootIntegrity: metadata.dist?.integrity, target, nodeRanges: [...new Set([...packages.values()].map(value => value.engines?.node).filter((range): range is string => typeof range === "string"))] };

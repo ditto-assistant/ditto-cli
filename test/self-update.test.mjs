@@ -25,11 +25,12 @@ const runtimeCache = config => path.join(config, "updates", runtimeTarget);
 const selectCachedRelease = (cache, bundled, policy) => selectRuntimeCachedRelease(cache, bundled, policy, process.versions.node, fixtureTarget);
 const sri = bytes => "sha512-" + createHash("sha512").update(bytes).digest("base64");
 
-function tarball(entries) {
+function tarball(entries, prefix = "package") {
   const blocks = [];
   for (const [name, value] of Object.entries(entries)) {
     const data = Buffer.from(typeof value === "string" ? value : value.data ?? "");
-    const header = new Header({ path: name.startsWith("/") ? name : `package/${name}`, size: data.length, mode: typeof value === "string" ? 0o644 : value.mode ?? 0o644, type: typeof value === "string" ? "File" : value.type ?? "File", linkpath: typeof value === "string" ? undefined : value.linkpath });
+    const entryPath = name.startsWith("/") || prefix === "" ? name : `${prefix}/${name}`;
+    const header = new Header({ path: entryPath, size: data.length, mode: typeof value === "string" ? 0o644 : value.mode ?? 0o644, type: typeof value === "string" ? "File" : value.type ?? "File", linkpath: typeof value === "string" ? undefined : value.linkpath });
     header.encode();
     blocks.push(header.block, data, Buffer.alloc((512 - data.length % 512) % 512));
   }
@@ -137,6 +138,15 @@ test("archive validation rejects traversal, links, duplicate names, special file
     { fifo: { type: "FIFO" } }, { FOO: "a", foo: "b" }, { file: "a", "file/child": "b" },
   ]) await assert.rejects(unpackArchive(tarball({ "package.json": pkg, ...record })));
   await assert.rejects(unpackArchive(tarball({ "package.json": pkg, huge: "x".repeat(200000) }), { ...UPDATE_LIMITS, archiveUnpackedBytes: 1024 }));
+  // Real npm packages such as DefinitelyTyped (@types/bn.js, @types/node) pack
+  // under a single non-`package/` root directory; mixed roots and bare files must still fail.
+  const customRoot = await unpackArchive(tarball({ "bn.js/": { type: "Directory" }, "bn.js/package.json": pkg, "bn.js/index.d.ts": "export {};" }, ""));
+  assert.equal(customRoot.get("package.json").data.toString("utf8"), pkg);
+  assert.equal(customRoot.get("index.d.ts").data.toString("utf8"), "export {};");
+  const dotPrefixed = await unpackArchive(tarball({ "./": { type: "Directory" }, "./node/package.json": pkg }, ""));
+  assert.equal(dotPrefixed.get("package.json").data.toString("utf8"), pkg);
+  await assert.rejects(unpackArchive(tarball({ "a/package.json": pkg, "b/index.js": "export {};" }, "")), /archive is not an npm package/);
+  await assert.rejects(unpackArchive(tarball({ "package.json": pkg }, "")), /archive is not an npm package/);
 });
 
 test("required graph failures, download/disk bounds and unsupported Node keep the current CLI", async t => {
@@ -169,7 +179,9 @@ test("disabled or pinned policies do not contact the registry; a mid-download di
 test("manager ownership and explicit launch contexts cannot be overridden by cache or environment credentials", () => {
   const root = "/home/person/.nvm/versions/node/v24/lib/node_modules/@heyditto/cli";
   assert.equal(updateEligibility(root, {}, []), undefined);
-  for (const env of [{ CI: "true" }, { npm_command: "exec" }, { npm_lifecycle_event: "test" }, { DITTO_CLI_PINNED: "1" }, { DITTO_CLI_AUTO_UPDATE: "0" }]) assert.ok(updateEligibility(root, env, []));
+  for (const env of [{ CI: "true" }, { npm_command: "exec" }, { npm_lifecycle_event: "test" }, { DITTO_CLI_PINNED: "1" }, { DITTO_CLI_AUTO_UPDATE: "0" }, { HEYDITTO_NO_UPDATE: "1" }, { HEYDITTO_INSTALL_METHOD: "homebrew" }]) assert.ok(updateEligibility(root, env, []));
+  assert.match(updateEligibility(root, { HEYDITTO_INSTALL_METHOD: "homebrew" }, []), /brew upgrade ditto-assistant\/tap\/heyditto/);
+  assert.match(updateEligibility("/opt/homebrew/Cellar/heyditto/3.88.0/libexec", {}, []), /brew upgrade ditto-assistant\/tap\/heyditto/);
   for (const manager of ["/opt/homebrew/Cellar/heyditto/2/lib/node_modules/@heyditto/cli", "/nix/store/abc/lib/node_modules/@heyditto/cli", "/usr/share/heyditto", "/project/node_modules/@heyditto/cli", "/home/person/.npm/_npx/hash/lib/node_modules/@heyditto/cli"]) assert.ok(updateEligibility(manager, {}, []));
   assert.deepEqual(cleanUpdateEnvironment({ PATH: "/project/bin", HOME: "/home/person", NODE_OPTIONS: "--require=evil", DITTO_API_KEY: "secret", AWS_SECRET_ACCESS_KEY: "secret", npm_config_userconfig: "/private/npmrc", LANG: "C" }), { LANG: "C" });
   assert.equal(supportsNode("^24.22.1 || ^26.12.1", "24.22.1"), true);
@@ -395,6 +407,7 @@ test("disable controls never weaken installed pins, CI, ephemeral execution or m
   const global = "/home/person/prefix/lib/node_modules/@heyditto/cli";
   const denials = [
     { root: global, env: { DITTO_CLI_PINNED: "1" } }, { root: global, env: { CI: "true" } },
+    { root: global, env: { HEYDITTO_INSTALL_METHOD: "homebrew" } },
     { root: global, env: { npm_command: "exec" } }, { root: global, env: { npm_lifecycle_event: "test" } },
     { root: "/project/node_modules/@heyditto/cli", env: {} },
     { root: "/opt/homebrew/Cellar/heyditto/2/lib/node_modules/@heyditto/cli", env: {} },
@@ -402,7 +415,7 @@ test("disable controls never weaken installed pins, CI, ephemeral execution or m
     { root: "/home/person/.npm/_npx/hash/node_modules/@heyditto/cli", env: {} },
   ];
   let inspected = 0;
-  for (const disable of [{ env: { DITTO_CLI_AUTO_UPDATE: "0" }, args: [] }, { env: { DISABLE_AUTOUPDATER: "1" }, args: [] }, { env: {}, args: ["--no-auto-update"] }]) {
+  for (const disable of [{ env: { DITTO_CLI_AUTO_UPDATE: "0" }, args: [] }, { env: { DISABLE_AUTOUPDATER: "1" }, args: [] }, { env: { HEYDITTO_NO_UPDATE: "1" }, args: [] }, { env: {}, args: ["--no-auto-update"] }]) {
     assert.equal(updateEligibility(global, disable.env, disable.args), "disabled for this invocation");
     for (const denied of denials) {
       const reason = updateEligibility(denied.root, { ...denied.env, ...disable.env }, disable.args);
@@ -410,7 +423,7 @@ test("disable controls never weaken installed pins, CI, ephemeral execution or m
       inspected++;
     }
   }
-  assert.equal(inspected, 24);
+  assert.equal(inspected, 36);
 });
 
 test("disable plus installed pin cannot delegate a cached CLI, and project manual checks cannot gain permission", async t => {
