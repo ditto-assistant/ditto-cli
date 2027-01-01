@@ -32,9 +32,9 @@ const replies = {
     { id: "agent-triage", name: "Feedback Triage", main_thread_id: "agent-triage", status: "active", thread_count: 1 },
   ], ...(args.space ? { space: args.space } : {}) }),
   list_agent_threads: () => ({ agent: "agent-triage", threads: [{ id: "agent-triage", title: "Feedback Triage", kind: "main", url: "https://app.heyditto.ai/chat/agent-triage" }] }),
-  get_agent_thread: (args) => ({ thread_id: args.thread ?? "main", url: "https://app.heyditto.ai/chat/agent-triage", next_cursor: "older-page", exchanges: [{ pair_id: "pair-1", message: "Which issue?", answer: "ditto-app#2137\u001b[2J has the most reporters." }, { pair_id: "pair-0", message: "Show it", answer: "", note: "Answered with a card." }] }),
+  get_agent_thread: (args) => ({ thread_id: args.thread ?? "main", url: "https://app.heyditto.ai/chat/agent-triage", next_cursor: "older-page", exchanges: [{ pair_id: "pair-1", written_by: "A teammate", message: "Which issue?", answer: "ditto-app#2137\u001b[2J has the most reporters." }, { pair_id: "pair-0", message: "Show it", answer: "", note: "Answered with a card." }], failed_messages: [{ message_id: "failed-1", timestamp: "2026-06-20T12:00:00Z", message: "Retry this request", failure: { code: "temporarily_unavailable", message: "The agent could not answer." } }] }),
   send_message_to_agent: (args) => args.message === "fail"
-    ? { message_id: "m-2", status: "failed", failure: { code: "insufficient_credits", message: "Add credits to keep chatting.", ref: "ref-1" } }
+    ? { message_id: "m-2", status: "failed", failure: { code: "insufficient_credits", message: "Add credits to keep chatting.", ref: "ref-1" }, out_of_balance: { message: "Add credits to continue.", billingUrl: "https://app.heyditto.ai/settings/billing", pricingUrl: "https://heyditto.ai/pricing" } }
     : args.output_schema && args.message === "prose"
       ? { message_id: "m-3", status: "completed", answer: "I could not check.", structured_error: "the answer holds no JSON object" }
     : args.output_schema
@@ -103,18 +103,21 @@ test("agents commands call the MCP agent-chat tools", async () => {
     assert.deepEqual(last().arguments, { thread: "thread-1", agent: "agent-triage", space: "omniaura/feedback-triager", limit: 5, cursor: "previous" });
     assert.match(r.stdout, /Which issue\?\n\nditto-app#2137\[2J has the most reporters\./);
     assert.match(r.stdout, /Show it\n\nAnswered with a card\./);
+    assert.match(r.stdout, /Written by: A teammate/);
+    assert.match(r.stdout, /Failed message failed-1.*The agent could not answer/s);
+    assert.match(r.stdout, /Retry this request/);
     assert.match(r.stdout, /Older exchanges: --cursor older-page/);
 
-    r = await run(["agents", "send", "--space", "omniaura/feedback-triager", "--agent", "agent-triage", "--wait", "300", "which", "issue?"], base, dir);
+    r = await run(["agents", "send", "--space", "omniaura/feedback-triager", "--agent", "agent-triage", "--wait", "90", "which", "issue?"], base, dir);
     assert.equal(r.code, 0, r.stderr);
     assert.equal(last().name, "send_message_to_agent");
-    assert.deepEqual(last().arguments, { space: "omniaura/feedback-triager", agent: "agent-triage", wait_seconds: 300, message: "which issue?" });
+    assert.deepEqual(last().arguments, { space: "omniaura/feedback-triager", agent: "agent-triage", wait_seconds: 90, message: "which issue?" });
     assert.equal(r.stdout.trim(), "ditto-app#2137 has the most reporters.");
 
     r = await run(["agents", "send", "--wait", "0", "hi"], base, dir);
     assert.equal(r.code, 0, r.stderr);
     assert.match(r.stdout, /pending: message m-1/);
-    assert.match(r.stdout, /heyditto agents message m-1 --wait 300/);
+    assert.match(r.stdout, /heyditto agents message m-1 --wait 90/);
 
     // --output-schema takes a file or inline JSON, prints only the JSON, and
     // fails when the answer did not fit, keeping its words off stdout.
@@ -148,6 +151,8 @@ test("agents commands call the MCP agent-chat tools", async () => {
     r = await run(["agents", "send", "fail"], base, dir);
     assert.equal(r.code, 1);
     assert.match(r.stderr, /Add credits to keep chatting\. \(ref ref-1\)/);
+    assert.match(r.stderr, /Add credits to continue\./);
+    assert.match(r.stderr, /Billing: https:\/\/app\.heyditto\.ai\/settings\/billing/);
     // A failed turn fails scripts reading JSON too.
     r = await run(["agents", "send", "--output", "json", "fail"], base, dir);
     assert.equal(r.code, 1);
@@ -163,11 +168,11 @@ test("agents commands call the MCP agent-chat tools", async () => {
     assert.match(r.stderr, /completed but returned no answer/);
 
     // Out-of-range waits are refused before anything is called.
-    for (const wait of ["-100", "301", "1.5", "1e2", ""]) {
+    for (const wait of ["-100", "91", "1.5", "1e2", ""]) {
       const before = calls.length;
       r = await run(["agents", "send", "--wait", wait, "hi"], base, dir);
       assert.notEqual(r.code, 0, `--wait ${wait}`);
-      assert.match(r.stderr, /--wait must be a whole number of seconds from 0 to 300/);
+      assert.match(r.stderr, /--wait must be a whole number of seconds from 0 to 90/);
       assert.equal(calls.length, before, `--wait ${wait} called a tool`);
     }
 

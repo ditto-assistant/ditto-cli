@@ -527,7 +527,7 @@ async function callToolRendered<T>(
   render: (out: T) => number | void,
 ): Promise<void> {
   const client = await getClient();
-  // The server may hold a call open for wait_seconds (up to 300): the SDK's
+  // The server may hold a call open for wait_seconds (up to 90): the SDK's
   // 60 s default request timeout would cut a long --wait short.
   const wait = typeof args.wait_seconds === "number" ? args.wait_seconds : 45;
   let result: Awaited<ReturnType<Client["callTool"]>>;
@@ -615,11 +615,11 @@ async function readOutputSchema(value: string): Promise<Record<string, unknown>>
   return schema as Record<string, unknown>;
 }
 
-/** --wait for the agent tools: whole seconds, 0 (return at once) to 300. */
+/** --wait for the agent tools: whole seconds, 0 (return at once) to 90. */
 function parseAgentWait(value: string | undefined): number | undefined {
   if (value === undefined) return undefined;
   const n = /^\d+$/.test(value) ? Number(value) : Number.NaN;
-  if (!Number.isInteger(n) || n < 0 || n > 300) throw new Error("--wait must be a whole number of seconds from 0 to 300");
+  if (!Number.isInteger(n) || n < 0 || n > 90) throw new Error("--wait must be a whole number of seconds from 0 to 90");
   return n;
 }
 
@@ -2378,7 +2378,7 @@ your own space or an app space.`,
       .option("--agent <id>", "agent id from heyditto agents (default: main)")
       .option("--thread <id>", "continue a specific thread of the agent")
       .addOption(spaceOption())
-      .option("--wait <seconds>", "how long to wait for the answer (default 45, max 300; 0 returns at once)")
+      .option("--wait <seconds>", "how long to wait for the answer (default 45, max 90; 0 returns at once)")
       .option("--client-message-id <id>", "idempotency key: re-sending the same id does not queue a second message")
       .option("--output-schema <json|file>", "ask for the answer as JSON matching this JSON Schema object, and print that JSON")
       .addOption(outputOption())
@@ -2389,14 +2389,14 @@ your own space or an app space.`,
         await callToolRendered<AgentMessageResult>("send_message_to_agent", args, parseOutputFormat(options.output), printAgentMessage);
       }),
     `  heyditto agents send "what should I work on today?"
-  heyditto agents send --space acme/research --wait 300 "what changed this week?"
+  heyditto agents send --space acme/research --wait 90 "what changed this week?"
   heyditto agents send --agent agent-seo --output-schema seo.schema.json "keywords for our launch post?"`,
   );
   addExamples(
     agents
       .command("message <message-id>")
       .description("check a message sent with heyditto agents send, and print the answer once it is ready")
-      .option("--wait <seconds>", "wait up to this many seconds (max 300) for the answer")
+      .option("--wait <seconds>", "wait up to this many seconds (max 90) for the answer")
       .addOption(outputOption())
       .action(async (messageId: string, options: AgentChatOptions) => {
         const args: Record<string, unknown> = { message_id: messageId };
@@ -2404,7 +2404,7 @@ your own space or an app space.`,
         if (wait !== undefined) args.wait_seconds = wait;
         await callToolRendered<AgentMessageResult>("get_agent_message", args, parseOutputFormat(options.output), printAgentMessage);
       }),
-    `  heyditto agents message 6f1c2a8e-3b4d-4e5f-8a9b-0c1d2e3f4a5b --wait 300`,
+    `  heyditto agents message 6f1c2a8e-3b4d-4e5f-8a9b-0c1d2e3f4a5b --wait 90`,
   );
   addExamples(
     agents

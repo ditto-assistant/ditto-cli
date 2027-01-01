@@ -1808,20 +1808,28 @@ export function printAgentThreads(out: { threads?: { id: string; title?: string;
   );
 }
 
-/** get_agent_thread result: answered exchanges, newest first. */
+/** get_agent_thread result: answered exchanges and failed messages, newest first. */
 export interface AgentThreadResult {
   thread_id: string;
   url?: string;
   next_cursor?: string;
-  exchanges?: { timestamp?: string; pair_id: string; message?: string; answer?: string; note?: string }[];
+  exchanges?: { timestamp?: string; pair_id: string; written_by?: string; message?: string; answer?: string; note?: string }[];
+  failed_messages?: { timestamp?: string; message_id: string; message?: string; failure?: { code?: string; message?: string; ref?: string } }[];
 }
 
 export function printAgentThread(out: AgentThreadResult): void {
   const exchanges = out.exchanges ?? [];
-  if (exchanges.length === 0) process.stdout.write("No answered exchanges.\n");
+  const failed = out.failed_messages ?? [];
+  if (exchanges.length === 0 && failed.length === 0) process.stdout.write("No recent messages.\n");
   for (const e of exchanges) {
     const when = e.timestamp ? ` (${e.timestamp})` : "";
-    process.stdout.write(`## ${e.pair_id}${when}\n\n${terminalSafe(e.message, Infinity)}\n\n${terminalSafe(e.answer || e.note, Infinity) || "No text answer."}\n\n`);
+    const writer = e.written_by ? `\nWritten by: ${terminalSafe(e.written_by, Infinity)}` : "";
+    process.stdout.write(`## ${e.pair_id}${when}${writer}\n\n${terminalSafe(e.message, Infinity)}\n\n${terminalSafe(e.answer || e.note, Infinity) || "No text answer."}\n\n`);
+  }
+  for (const message of failed) {
+    const when = message.timestamp ? ` (${message.timestamp})` : "";
+    const failure = message.failure?.message ? `: ${terminalSafe(message.failure.message, Infinity)}` : "";
+    process.stdout.write(`## Failed message ${message.message_id}${when}${failure}\n\n${terminalSafe(message.message, Infinity)}\n\n`);
   }
   if (out.next_cursor) process.stdout.write(`Older exchanges: --cursor ${out.next_cursor}\n`);
   if (out.url) process.stdout.write(`Thread: ${out.url}\n`);
@@ -1835,6 +1843,9 @@ export interface AgentMessageResult {
   agent_id?: string;
   url?: string;
   answer?: string;
+  job_id?: string;
+  pair_id?: string;
+  out_of_balance?: { message?: string; billingUrl?: string; pricingUrl?: string; agentInstructions?: string };
   /** The answer as the JSON object output_schema asked for, or why there is none. */
   structured?: Record<string, unknown>;
   structured_error?: string;
@@ -1866,15 +1877,21 @@ export function printAgentMessage(out: AgentMessageResult): number {
   if (out.status === "failed") {
     const f = out.failure;
     process.stderr.write(`error: the agent could not answer${f?.message ? `: ${f.message}` : ""}${f?.ref ? ` (ref ${f.ref})` : ""}\n`);
+    if (out.out_of_balance) {
+      process.stderr.write(`${terminalSafe(out.out_of_balance.message, Infinity)}\n`);
+      if (out.out_of_balance.billingUrl) process.stderr.write(`Billing: ${out.out_of_balance.billingUrl}\n`);
+      if (out.out_of_balance.pricingUrl) process.stderr.write(`Plans: ${out.out_of_balance.pricingUrl}\n`);
+    }
     return 1;
   }
   if (out.status === "pending" || out.status === "running" || out.status === "queued") {
     process.stdout.write(`${out.status}: message ${out.message_id}\n`);
-    process.stdout.write(`collect the answer with: heyditto agents message ${out.message_id} --wait 300\n`);
+    process.stdout.write(`collect the answer with: heyditto agents message ${out.message_id} --wait 90\n`);
     if (out.url) process.stdout.write(`or open: ${out.url}\n`);
     return 0;
   }
   process.stdout.write(`${out.status}${out.instructions ? `: ${out.instructions}` : ""}\n`);
+  if (out.job_id) process.stdout.write(`Job: ${out.job_id}\n`);
   if (out.url) process.stdout.write(`${out.url}\n`);
   return 0;
 }
