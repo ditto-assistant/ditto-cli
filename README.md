@@ -593,7 +593,7 @@ just local-status     # smoke against http://localhost:3400
 | `plugins/ditto-remote/` | Remote-control plugin assets (`npm run plugin:build`) |
 | `scripts/` | Build lock, remote plugin build, and Claude router launcher |
 | `docs/` | T3 Code, Claude hooks, channel approvals, and remote input docs |
-| `.depot/workflows/ci.yml` | Depot CI runs typecheck, build, `npm test`, and pack dry-run on PRs and `main` |
+| `.github/workflows/ci.yml` | Runs typecheck, build, `npm test`, and pack dry-run on PRs and `main` |
 | `.github/workflows/publish.yml` | Versions with `semantic-release`, then stages the package on npm for 2FA approval |
 
 ## Agent Guidance
@@ -603,7 +603,7 @@ Read [AGENTS.md](AGENTS.md) and [CLAUDE.md](CLAUDE.md) before opening a PR. Non-
 - **Conventional commits & PR titles are mandatory**: `feat:` (minor), `fix:` (patch), `BREAKING CHANGE:` footer (major — do not rely on `feat!:` alone), `docs:`/`chore:`/`refactor:`/`test:`/`ci:` (no release).
 - **Squash merge only**: PR title becomes the squash commit header consumed by `semantic-release`.
 - **Never edit `package.json` `version`, create tags, or commit `dist/`**: `semantic-release` computes versions and rebuilds via `prepack`.
-- **CI preflight**: run `depot ci run --workflow .depot/workflows/ci.yml --job verify` before pushing code changes.
+- **CI preflight**: run `npm run verify` before pushing code changes.
 
 ## License
 

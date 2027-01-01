@@ -1,6 +1,6 @@
 name: Windows launch
 
-# The Depot CI job runs on Linux only, so nothing else exercises named pipes,
+# The CI job runs on Linux only, so nothing else exercises named pipes,
 # ConPTY or npm's .cmd shims. Limited to the files that affect a launch.
 on:
   pull_request:
