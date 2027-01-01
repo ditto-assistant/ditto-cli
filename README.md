@@ -11,7 +11,13 @@ Manage your HeyDitto memory graph, Router inference endpoints, coding-agent laun
 Install locally with `npm i @heyditto/cli`. For a global install or a one-time run, use the commands below.
 
 ```bash
+# Homebrew (macOS / Linux)
+brew tap ditto-assistant/tap
+brew install ditto-assistant/tap/heyditto
+
+# npm (global)
 npm install -g @heyditto/cli
+
 # or one-shot without global install
 npx -y --package @heyditto/cli heyditto search "what did I say about X"
 ```

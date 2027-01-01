@@ -92,12 +92,13 @@ export function updateEligibility(root: string, env: NodeJS.ProcessEnv = process
   if (env.DITTO_CLI_PINNED === "1") return "explicit installed-version pin";
   if (env.CI || env.GITHUB_ACTIONS || env.GITLAB_CI || env.BUILD_NUMBER) return "CI execution";
   if (env.npm_lifecycle_event || env.npm_command === "exec" || env.npm_config_package || /\/(?:_npx|\.pnpm|\.yarn)\//.test(normalized)) return "ephemeral or package-script execution";
-  if (/\/(?:Cellar|Caskroom|nix\/store|snap)\//i.test(normalized) || /^\/(?:usr\/(?:share|lib)|nix|snap)\//.test(normalized)) return "package-manager-owned installation";
+  if (env.HEYDITTO_INSTALL_METHOD === "homebrew" || /\/(?:Cellar|Caskroom)\//i.test(normalized)) return "Homebrew-managed installation (upgrade with: brew upgrade ditto-assistant/tap/heyditto)";
+  if (/\/(?:nix\/store|snap)\//i.test(normalized) || /^\/(?:usr\/(?:share|lib)|nix|snap)\//.test(normalized)) return "package-manager-owned installation";
   const windowsGlobal = process.platform === "win32" && env.APPDATA && normalized === path.join(env.APPDATA, "npm/node_modules/@heyditto/cli").replaceAll("\\", "/");
   if (!normalized.endsWith("/lib/node_modules/@heyditto/cli") && !windowsGlobal) return "project or unmanaged installation";
   // Disabling checks does not grant ownership or permission to delegate. Only
   // an otherwise eligible installation may retain its selected cached version.
-  if (env.DITTO_CLI_AUTO_UPDATE === "0" || env.DISABLE_AUTOUPDATER === "1" || args.includes("--no-auto-update")) return "disabled for this invocation";
+  if (env.DITTO_CLI_AUTO_UPDATE === "0" || env.DISABLE_AUTOUPDATER === "1" || env.HEYDITTO_NO_UPDATE === "1" || args.includes("--no-auto-update")) return "disabled for this invocation";
   return undefined;
 }
 
