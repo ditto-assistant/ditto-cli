@@ -41,6 +41,12 @@ const BASE = "/api/v6/sovereign/agent/";
 const MEMORY_PREFIX = "memory:";
 /** Which space this is. Only the owner's devices may write it. */
 const SPACE_INFO_PREFIX = "space-info:";
+/**
+ * The latest time that counts for something an agent wrote, so that the owner
+ * can always write a later one. The app has the same limit (`MAX_AGENT_TIME`):
+ * both must order the same writes in the same way.
+ */
+const MAX_AGENT_TIME = Date.UTC(2100, 0);
 const TIMEOUT_MS = 30_000;
 
 export class SovereignSpaceError extends Error {
@@ -338,12 +344,16 @@ export class SovereignSpace {
     this.#receivers.set(key, opened.chain);
     for (const op of opened.ops) {
       if (writer.isAgent && op.id.startsWith(SPACE_INFO_PREFIX)) continue;
+      const by = writer.isAgent ? envelope.deviceId : (op.by ?? envelope.deviceId);
+      const at = op.at ?? opened.writtenAt;
+      // A device also passes on what agents wrote, some of them removed since.
+      const author = writers.get(by);
       this.#merge({
         id: op.id,
         value: op.deleted ? null : op.value,
         deleted: op.deleted === true,
-        updatedAt: op.at ?? opened.writtenAt,
-        by: writer.isAgent ? envelope.deviceId : (op.by ?? envelope.deviceId),
+        updatedAt: author && !author.isAgent ? at : Math.min(at, MAX_AGENT_TIME),
+        by,
       });
     }
   }
@@ -364,6 +374,11 @@ export class SovereignSpace {
   async #write(op: Op): Promise<void> {
     await this.refresh();
     const now = Math.max(Date.now(), (this.#rows.get(op.id)?.updatedAt ?? 0) + 1);
+    if (now > MAX_AGENT_TIME)
+      throw new SovereignSpaceError(
+        "This memory is dated too far ahead for an agent to change. Check this computer's clock, or change the memory in the Ditto app.",
+        "too_far_ahead",
+      );
     for (let sealed = false; !sealed; ) {
       // Another process of this agent may have something on its way. That goes
       // first, or its place in the chain would be missing.
