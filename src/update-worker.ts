@@ -285,15 +285,16 @@ export async function runUpdate(options: WorkerOptions): Promise<UpdateResult> {
     for (let offset = 0; offset < selectedItems.length; offset += DOWNLOAD_CONCURRENCY) {
       check();
       const batch = selectedItems.slice(offset, offset + DOWNLOAD_CONCURRENCY);
-      const unpackedBatch = await Promise.all(batch.map(async item => {
-        const archive = await download(item.resolved, limits.archiveBytes); verifyIntegrity(archive, item.integrity);
+      const downloadedBatch = await Promise.allSettled(batch.map(async item => ({ item, archive: await download(item.resolved, limits.archiveBytes) })));
+      for (const result of downloadedBatch) if (result.status === "rejected") throw result.reason;
+      for (const result of downloadedBatch) {
+        if (result.status !== "fulfilled") continue;
+        const { item, archive } = result.value;
+        verifyIntegrity(archive, item.integrity);
         const files = await unpackArchive(archive, limits), dependency = parseJSON<PackageJSON>(files, "package.json");
         if (dependency.name !== item.name || dependency.version !== item.version) throw new Error("dependency archive identity differs from the lock");
         if (!platformMatches(dependency.os, platform) || !platformMatches(dependency.cpu, arch) || !platformMatches(dependency.libc, libc)) throw new Error("dependency archive does not support this platform");
         if (dependency.engines?.node && !supportsNode(dependency.engines.node, options.nodeVersion)) throw new Error("dependency does not support this Node runtime");
-        return { item, files, dependency };
-      }));
-      for (const { item, files, dependency } of unpackedBatch) {
         check();
         unpacked += [...files.values()].reduce((n, f) => n + f.data.length, 0); fileCount += files.size;
         if (unpacked > limits.unpackedBytes || existingBytes + unpacked > limits.cacheBytes || fileCount > limits.files) throw new Error("update exceeds cache capacity; manual cleanup is needed");
