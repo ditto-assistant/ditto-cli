@@ -478,17 +478,14 @@ heyditto apps provisioning show "$APP_ID" --company "$COMPANY" --output json
 heyditto apps admin-keys list "$APP_ID" --company "$COMPANY" --output json
 ```
 
-The following example enables both controls and stores a server key as a GitHub Actions secret. Run it only after the owner approves the charges, memory links, and destination. Pass `off` to disable either control. Omit `--yes` for typed confirmation.
+The following example enables both controls. Run it only after the owner approves the charges and memory links. Pass `off` to disable either control. Omit `--yes` for typed confirmation.
 
 ```bash
 heyditto apps provisioning set "$APP_ID" --company "$COMPANY" \
   --sponsor-memory on --allow-memory-links on --yes --output json
-heyditto apps admin-keys create "$APP_ID" --company "$COMPANY" --name server \
-  --scopes admin:users:write,admin:agents:write,admin:memory-links:write \
-  --store github --secret DITTO_ADMIN_KEY --repo "$REPO" --yes --output json
 ```
 
-Grant only `admin:users:write` for user creation alone. Use a unique name for each active key. The CLI checks for a matching name before minting. Avoid concurrent requests with the same name. Check the list before retrying and use `heyditto apps admin-keys revoke "$APP_ID" "$KEY_ID" --company "$COMPANY"` to retire a key. The [provisioning guide](https://developer.heyditto.ai/docs/apps) covers server requests. Keep the admin key on your server and separate from the OIDC client secret and customer MCP credentials.
+Create Admin API keys in a signed-in browser session at `https://developer.heyditto.ai/apps/$APP_ID?tab=keys`, then store the key as `DITTO_ADMIN_KEY` in your deployment secret store. Grant only `admin:users:write` for user creation alone. Use `heyditto apps admin-keys list "$APP_ID" --company "$COMPANY"` to inspect active keys and `heyditto apps admin-keys revoke "$APP_ID" "$KEY_ID" --company "$COMPANY"` to retire a key. The [provisioning guide](https://developer.heyditto.ai/docs/apps) covers server requests. Keep the admin key on your server and separate from the OIDC client secret and customer MCP credentials.
 
 ### Bittensor Subnet Discord Gateway (`subnet-discord`)
 
@@ -532,7 +529,7 @@ heyditto code list | status <job-id> | events <job-id> | artifacts <job-id> | fi
 heyditto code settle <thread-id> | unsettle <thread-id> | prs <thread-id> [--refresh]
 heyditto tools [servers] [--endpoint <slug> | --personal] [--json]
 heyditto tools list [server] [--search <q>] [--endpoint <slug> | --personal] | describe <server> <tool> | call <server> <tool> [--arg k=v] [--download <path>] | read-resource <server> <uri> [--download <path>] | refresh [server] [--all]
-heyditto tools policy [show | set --approval-mode off|warn|park --add-auto-approve 'discord_*' --add-deny '...' --client-approvals] [--json]
+heyditto tools policy [show | set --approval-mode park --add-deny '...' --remove-auto-approve '...' --no-client-approvals] [--json]
 heyditto apps list|create|show|update|oidc|icon|origins|secret|consent|endpoints|provisioning|admin-keys ...
 heyditto teleport [path] [--cloud | --cloud-local --host <id> --harness pi|claude-code|codex]
 heyditto teleport push|pull|list|status|verify|generations|targets|plan|archive|rm ...
@@ -560,8 +557,9 @@ apps, personal custom MCP servers, and personal chat connectors (ignoring any sa
 default endpoint). Pass `--endpoint <slug>` (or `--profile <name>` / `DITTO_PROFILE=<name>`)
 to attach to a specific Router endpoint instead; pass `--personal` to force personal account
 mode even inside a `.ditto` repository or when `DITTO_PROFILE` is set. Use `heyditto tools policy`
-to view or update your personal account `/v1/mcp` approval settings (for example
-`heyditto tools policy set --add-auto-approve 'discord_*'`).
+to inspect or tighten your personal account `/v1/mcp` approval settings (for example
+`heyditto tools policy set --add-deny 'discord_delete_*'`); changes that loosen approvals are saved
+in the Developer Console at `https://developer.heyditto.ai/tools-policy`.
 
 ## Environment Variables
 

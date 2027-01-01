@@ -29,7 +29,7 @@ import {
   fetchMcpCatalog,
   mcpUnavailableLines,
 } from "./agents/claude-mcp.js";
-import { clientHeaders, packageName, packageVersion, resolveApiKey } from "./config.js";
+import { clientHeaders, packageName, packageVersion, personalToolsPolicyURL, resolveApiKey } from "./config.js";
 import { describePlanLimit } from "./plan-limit.js";
 import { ProfileError, findProfileEndpoint, repoDefaultProfile } from "./dittoconfig/profiles.js";
 import { SESSION_ID_PATTERN, resolveActiveSession } from "./mcp-session.js";
@@ -1893,6 +1893,92 @@ function parseRuleListFlags(values: string[] | undefined): string[] {
   return out;
 }
 
+const PERSONAL_POLICY_MODE_STRICTNESS: Record<ToolApprovalMode, number> = {
+  off: 0,
+  warn: 1,
+  park: 2,
+};
+
+function canonicalRule(raw: string): string {
+  const norm = raw.trim().toLowerCase();
+  return norm.startsWith("mcp__ditto__") ? norm.slice("mcp__ditto__".length) : norm;
+}
+
+function normalizedRuleSet(rules: readonly string[] | undefined): Set<string> {
+  const out = new Set<string>();
+  for (const raw of rules ?? []) {
+    const norm = canonicalRule(raw);
+    if (norm) out.add(norm);
+  }
+  return out;
+}
+
+function applyRuleListPatch(
+  current: readonly string[],
+  replace: readonly string[] | undefined,
+  add: readonly string[] | undefined,
+  remove: readonly string[] | undefined,
+): Set<string> {
+  if (replace !== undefined) return normalizedRuleSet(replace);
+  const next = normalizedRuleSet(current);
+  // Match backend applyCaseInsensitiveRuleDelta semantics: add first, then remove
+  // (remove overrides add when the same rule appears in both flags).
+  for (const raw of add ?? []) {
+    const norm = canonicalRule(raw);
+    if (norm) next.add(norm);
+  }
+  for (const raw of remove ?? []) {
+    const norm = canonicalRule(raw);
+    if (norm) next.delete(norm);
+  }
+  return next;
+}
+
+/**
+ * Reports whether `patch` loosens any approval control compared to `current`.
+ * Tightening and no-op updates return false and stay on the CLI; loosening
+ * directs the caller to the Developer Console.
+ */
+export function wouldLoosenPersonalPolicy(
+  current: PersonalMcpPolicy,
+  patch: UpdatePersonalMcpPolicyInput,
+): boolean {
+  const currentMode = current.toolApprovalMode ?? "park";
+  const nextMode = patch.toolApprovalMode ?? currentMode;
+  if (PERSONAL_POLICY_MODE_STRICTNESS[nextMode] < PERSONAL_POLICY_MODE_STRICTNESS[currentMode]) {
+    return true;
+  }
+
+  const nextClientApprovals = patch.clientApprovals ?? current.clientApprovals;
+  if (!current.clientApprovals && nextClientApprovals) {
+    return true;
+  }
+
+  const currentAuto = normalizedRuleSet(current.autoApproveTools);
+  const nextAuto = applyRuleListPatch(
+    current.autoApproveTools,
+    patch.autoApproveTools,
+    patch.addAutoApproveTools,
+    patch.removeAutoApproveTools,
+  );
+  for (const rule of nextAuto) {
+    if (!currentAuto.has(rule)) return true;
+  }
+
+  const currentDeny = normalizedRuleSet(current.toolDeny);
+  const nextDeny = applyRuleListPatch(
+    current.toolDeny,
+    patch.toolDeny,
+    patch.addToolDeny,
+    patch.removeToolDeny,
+  );
+  for (const rule of currentDeny) {
+    if (!nextDeny.has(rule)) return true;
+  }
+
+  return false;
+}
+
 function formatPersonalPolicyText(policy: PersonalMcpPolicy): string {
   const lines = [
     `Scope:            personal account (/v1/mcp)`,
@@ -1990,11 +2076,38 @@ async function cmdToolsPolicySet(options: {
 
   if (Object.keys(patch).length === 0) {
     throw new Error(
-      "specify at least one setting to update (e.g. --add-auto-approve 'discord_*', --approval-mode off|warn|park, or --client-approvals)",
+      "specify at least one setting to update (e.g. --approval-mode park, --add-deny 'discord_delete_*', --remove-auto-approve 'discord_*', or --no-client-approvals)",
     );
   }
 
   const { key } = await resolveApiKey().catch(() => ({ key: undefined }));
+  let current: PersonalMcpPolicy;
+  try {
+    current = await getPersonalMcpPolicy();
+  } catch (error) {
+    throw sanitizeError(error, key ?? "");
+  }
+
+  if (wouldLoosenPersonalPolicy(current, patch)) {
+    const url = personalToolsPolicyURL();
+    const message =
+      "Changes that loosen your personal tools policy are saved in a signed-in browser session.";
+    if (wantsJSON(options)) {
+      writeJSON({
+        error: "browser_confirmation_required",
+        message,
+        url,
+      });
+      process.exitCode = 1;
+      return;
+    }
+    process.stderr.write(
+      `${message}\n\nOpen in your browser to update your personal tools policy:\n  ${url}\n`,
+    );
+    process.exitCode = 1;
+    return;
+  }
+
   let updated: PersonalMcpPolicy;
   try {
     updated = await updatePersonalMcpPolicy(patch);
@@ -2035,11 +2148,11 @@ Inside a repository whose \`.ditto/config.toml\` sets \`default_endpoint\`,
 \`heyditto tools\` defaults to your signed-in personal Ditto account (connected
 apps, personal custom MCP servers, and personal chat connectors).
 
-Configure your personal account's approval rules (such as auto-approving
-Discord tools) with \`heyditto tools policy\`. Endpoint mode mints a one-hour
-ephemeral key, never prints it, and revokes it on exit. Pass \`--personal\` to
-use your personal account even when inside a \`.ditto\` repository or when
-\`DITTO_PROFILE\` is set.
+Inspect or tighten your personal account's approval rules with \`heyditto tools
+policy\` (use the Developer Console to loosen rules or auto-approve tools).
+Endpoint mode mints a one-hour ephemeral key, never prints it, and revokes it on
+exit. Pass \`--personal\` to use your personal account even when inside a \`.ditto\`
+repository or when \`DITTO_PROFILE\` is set.
 
 Precedence: \`--personal\` (errors with \`--endpoint\` or \`--profile\`) >
 \`--endpoint\` > \`--profile\` / \`DITTO_PROFILE\` > repo \`.ditto/config.toml\`
@@ -2229,27 +2342,26 @@ and are configured directly via \`heyditto config\`.`,
 
   const policySetCmd = policyCmd
     .command("set")
-    .description("update your personal account MCP approval mode, auto-approve rules, or deny rules")
+    .description("tighten your personal account MCP approval policy (loosening is done in the Developer Console)")
     .option("--approval-mode <mode>", `approval mode for gated tools (${TOOL_APPROVAL_MODES.join(" | ")})`)
-    .option("--auto-approve <rules>", "replace auto-approve tool list (repeatable or comma-separated; e.g. discord_*)", collectOption)
-    .option("--add-auto-approve <rules>", "add tool names or prefix wildcards to auto-approve (e.g. discord_*)", collectOption)
+    .option("--auto-approve <rules>", "replace auto-approve tool list (repeatable or comma-separated; subset only from CLI)", collectOption)
+    .option("--add-auto-approve <rules>", "add auto-approve rules (opens Developer Console link)", collectOption)
     .option("--remove-auto-approve <rules>", "remove entries from auto-approve", collectOption)
     .option("--clear-auto-approve", "clear all auto-approve rules")
     .option("--deny <rules>", "replace deny rule list (repeatable or comma-separated)", collectOption)
     .option("--add-deny <rules>", "add deny rules (e.g. discord_delete_*)", collectOption)
-    .option("--remove-deny <rules>", "remove deny rules", collectOption)
-    .option("--clear-deny", "clear all deny rules")
-    .option("--client-approvals", "let the client handle approval prompts on personal /v1/mcp")
+    .option("--remove-deny <rules>", "remove deny rules (opens Developer Console link)", collectOption)
+    .option("--clear-deny", "clear all deny rules (opens Developer Console link)")
+    .option("--client-approvals", "let the client handle approval prompts (opens Developer Console link)")
     .option("--no-client-approvals", "keep Ditto's server-side approval gate on personal /v1/mcp")
     .option("--json", "print machine-readable JSON output")
     .addOption(outputOption())
     .action(cmdToolsPolicySet);
   addExamples(
     policySetCmd,
-    `  heyditto tools policy set --add-auto-approve 'discord_*'
-  heyditto tools policy set --add-auto-approve discord_send_message,discord_reply_message
+    `  heyditto tools policy set --approval-mode park
   heyditto tools policy set --add-deny 'discord_delete_*'
-  heyditto tools policy set --approval-mode off
-  heyditto tools policy set --client-approvals`,
+  heyditto tools policy set --remove-auto-approve 'discord_*'
+  heyditto tools policy set --no-client-approvals`,
   );
 }

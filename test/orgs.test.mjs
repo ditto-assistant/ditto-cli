@@ -91,7 +91,8 @@ const APPROVALS = [
 const BEARER_KEY_RULES = [
   { prefix: "/api/v5/inference/", methods: null },
   { prefix: "/api/v5/chat-agents", methods: null },
-  { prefix: "/api/v5/tool-approvals", methods: ["GET", "POST"] },
+  { prefix: "/api/v5/tool-approvals", methods: ["GET"] },
+  { prefix: "/api/v5/tool-approvals/*/reject", methods: ["POST"], exact: true },
   // Read-only: this prefix also covers member management, invitations and a
   // credits transfer that moves money, none of which belong to a stored key.
   { prefix: "/api/v5/companies", methods: ["GET"], exact: true },
@@ -602,32 +603,61 @@ test("approvals distinguishes a declared classification from an inferred one", a
   }
 });
 
-test("approvals allow runs one held call", async () => {
+test("approvals allow directs the caller to the browser link without calling approve", async () => {
   const stub = await startStub();
   try {
     const result = await run(stub.base, ["approvals", "allow", "ap-1", "--org", "omni-aura"]);
-    assert.equal(result.status, 0, result.stderr);
-    const post = stub.calls.find((c) => c.url === "/api/v5/tool-approvals/ap-1/approve");
-    assert.ok(post, "expected an approve call");
-    assert.match(result.stderr, /Delete repository ran/);
+    assert.equal(result.status, 1);
+    assert.ok(!stub.calls.some((c) => c.url.endsWith("/approve")), "must not POST /approve");
+    assert.match(result.stderr, /signed-in browser session/);
+    assert.match(result.stderr, /https:\/\/developer\.heyditto\.ai\/approvals\?id=ap-1/);
+    assert.match(result.stderr, /heyditto approvals deny ap-1/);
   } finally {
     stub.close();
   }
 });
 
-// One run_code script can hold several tools, and to the operator that is one
-// decision. They are applied in the order the script made them.
-test("approvals allow --request decides a whole request, in sequence order", async () => {
+test("approvals allow --request lists browser links in sequence order without calling approve", async () => {
   const stub = await startStub();
   try {
     const result = await run(stub.base, [
       "approvals", "allow", "--request", "req-1", "--org", "omni-aura",
     ]);
-    assert.equal(result.status, 0, result.stderr);
-    const approved = stub.calls
-      .filter((c) => c.url.endsWith("/approve"))
-      .map((c) => c.url.split("/")[4]);
-    assert.deepEqual(approved, ["ap-2", "ap-1"]);
+    assert.equal(result.status, 1);
+    assert.ok(!stub.calls.some((c) => c.url.endsWith("/approve")), "must not POST /approve");
+    const first = result.stderr.indexOf("approvals?id=ap-2");
+    const second = result.stderr.indexOf("approvals?id=ap-1");
+    assert.ok(first !== -1 && second !== -1 && first < second, result.stderr);
+    assert.match(result.stderr, /heyditto approvals deny --request req-1/);
+  } finally {
+    stub.close();
+  }
+});
+
+test("approvals allow --output json returns the browser URL and exits non-zero", async () => {
+  const stub = await startStub();
+  try {
+    const result = await run(stub.base, [
+      "approvals", "allow", "ap-1", "--org", "omni-aura", "--output", "json",
+    ]);
+    assert.equal(result.status, 1);
+    const body = JSON.parse(result.stdout);
+    assert.equal(body.error, "browser_approval_required");
+    assert.equal(body.url, "https://developer.heyditto.ai/approvals?id=ap-1");
+    assert.deepEqual(body.approvals, [
+      { id: "ap-1", url: "https://developer.heyditto.ai/approvals?id=ap-1" },
+    ]);
+  } finally {
+    stub.close();
+  }
+});
+
+test("approvals allow with no id prints the approvals queue URL", async () => {
+  const stub = await startStub();
+  try {
+    const result = await run(stub.base, ["approvals", "allow", "--org", "omni-aura"]);
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /https:\/\/developer\.heyditto\.ai\/approvals\b/);
   } finally {
     stub.close();
   }
@@ -646,10 +676,26 @@ test("approvals deny refuses without running the tool", async () => {
   }
 });
 
-test("approvals with neither an id nor --request explains what it needs", async () => {
+test("approvals deny --request refuses a whole request, in sequence order", async () => {
   const stub = await startStub();
   try {
-    const result = await run(stub.base, ["approvals", "allow", "--org", "omni-aura"]);
+    const result = await run(stub.base, [
+      "approvals", "deny", "--request", "req-1", "--org", "omni-aura",
+    ]);
+    assert.equal(result.status, 0, result.stderr);
+    const rejected = stub.calls
+      .filter((c) => c.url.endsWith("/reject"))
+      .map((c) => c.url.split("/")[4]);
+    assert.deepEqual(rejected, ["ap-2", "ap-1"]);
+  } finally {
+    stub.close();
+  }
+});
+
+test("approvals deny with neither an id nor --request explains what it needs", async () => {
+  const stub = await startStub();
+  try {
+    const result = await run(stub.base, ["approvals", "deny", "--org", "omni-aura"]);
     assert.notEqual(result.status, 0);
     assert.match(result.stderr, /--request/);
   } finally {
@@ -675,7 +721,7 @@ test("--output json is machine-readable on every new command", async () => {
 });
 
 // Reading an organization endpoint's queue is wider than deciding it. Saying so
-// here beats letting `approvals allow` answer 404 to someone who just read the
+// here beats letting `approvals deny` answer 404 to someone who just read the
 // row on screen.
 test("approvals tells a read-only viewer they cannot decide", async () => {
   const stub = await startStub({ canDecide: false });
@@ -685,7 +731,8 @@ test("approvals tells a read-only viewer they cannot decide", async () => {
     assert.match(result.stdout, /Delete repository/);
     assert.match(result.stderr, /see these but not decide them/);
     // The commands it cannot run must not be advertised.
-    assert.doesNotMatch(result.stderr, /heyditto approvals allow </);
+    assert.doesNotMatch(result.stderr, /heyditto approvals deny </);
+    assert.doesNotMatch(result.stderr, /Approve in your browser/);
   } finally {
     stub.close();
   }
@@ -722,7 +769,6 @@ test("every route the org commands call accepts a first-party CLI key", () => {
     ["POST", "/api/v5/mcp-servers/pers-backroom/refresh"],
     ["GET", "/api/v5/tool-approvals"],
     ["GET", `/api/v5/tool-approvals?company=${OMNI.id}`],
-    ["POST", "/api/v5/tool-approvals/approval-1/approve"],
     ["POST", "/api/v5/tool-approvals/approval-1/reject"],
     ["POST", "/api/v2/mcp/servers/conn-linear/oauth/start"],
     ["GET", "/api/v5/inference/endpoints"],
@@ -743,6 +789,7 @@ test("a CLI key does not reach the rest of the organization surface", () => {
     ["POST", `/api/v5/companies/${OMNI.id}/members`],
     ["DELETE", `/api/v5/companies/${OMNI.id}/members/someone`],
     ["POST", `/api/v5/companies/${OMNI.id}/invites`],
+    ["POST", "/api/v5/tool-approvals/approval-1/approve"],
     ["GET", "/api/v5/admin/feature-flags"],
   ]) {
     assert.equal(bearerKeyAccepted(method, url), false, `${method} ${url} must NOT accept a CLI key`);

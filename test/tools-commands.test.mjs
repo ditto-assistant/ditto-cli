@@ -25,6 +25,7 @@ import {
   sanitizeFilename,
   sanitizeSecret,
   sanitizeSecretValue,
+  wouldLoosenPersonalPolicy,
 } from "../dist/tools-commands.js";
 
 const cliPath = fileURLToPath(new URL("../dist/cli.js", import.meta.url));
@@ -2144,7 +2145,7 @@ test("heyditto tools uses repo .ditto/config.toml default_endpoint and lets --pe
   }
 });
 
-test("heyditto tools policy views and updates personal account MCP approval policy", async () => {
+test("heyditto tools policy tightens on CLI and points loosening changes to the Developer Console", async () => {
   const dir = await mkdtemp(path.join(os.tmpdir(), "heyditto-tools-policy-"));
   const mock = await startMockEcosystem();
   try {
@@ -2152,65 +2153,98 @@ test("heyditto tools policy views and updates personal account MCP approval poli
     const { mkdir } = await import("node:fs/promises");
     await mkdir(cfg, { recursive: true });
     await writeFile(path.join(cfg, "config.json"), JSON.stringify({ apiKey: PERSONAL_KEY }), "utf8");
+    const baseEnv = {
+      DITTO_CONFIG_DIR: cfg,
+      DITTO_DEVELOPER_BASE: "https://developer.example.test",
+    };
 
     // 1. Default show reports park + empty lists.
-    const showText = await runCli(mock.base, ["tools", "policy"], {
-      env: { DITTO_CONFIG_DIR: cfg },
-    });
+    const showText = await runCli(mock.base, ["tools", "policy"], { env: baseEnv });
     assert.equal(showText.code, 0, showText.stderr);
     assert.match(showText.stdout, /Approval mode:\s+park/);
     assert.match(showText.stdout, /Client approvals:\s+off/);
     assert.match(showText.stdout, /Auto-approve:\s+\(none\)/);
 
-    // 2. Add discord_* auto-approve rule and deny rule, then verify JSON output.
-    const setRes = await runCli(
+    // 2. Loosening changes print the Developer Console link and do not PATCH.
+    const loosenText = await runCli(
+      mock.base,
+      ["tools", "policy", "set", "--add-auto-approve", "discord_*"],
+      { env: baseEnv },
+    );
+    assert.equal(loosenText.code, 1);
+    assert.equal(loosenText.stdout, "");
+    assert.match(loosenText.stderr, /https:\/\/developer\.example\.test\/tools-policy/);
+    assert.equal(mock.state.policyPatches.length, 0, "loosening must not send PATCH");
+
+    const loosenJson = await runCli(
+      mock.base,
+      ["tools", "policy", "set", "--approval-mode", "off", "--client-approvals", "--json"],
+      { env: baseEnv },
+    );
+    assert.equal(loosenJson.code, 1);
+    assert.deepEqual(JSON.parse(loosenJson.stdout), {
+      error: "browser_confirmation_required",
+      message: "Changes that loosen your personal tools policy are saved in a signed-in browser session.",
+      url: "https://developer.example.test/tools-policy",
+    });
+    assert.equal(mock.state.policyPatches.length, 0, "loosening must not send PATCH");
+
+    // 3. Tightening changes (adding deny rules, tightening mode, removing auto-approve, turning off client approvals) stay on the CLI.
+    mock.state.personalPolicy = {
+      toolApprovalMode: "off",
+      autoApproveTools: ["discord_*", "jira__add_comment"],
+      toolDeny: [],
+      clientApprovals: true,
+    };
+
+    const tightenRes = await runCli(
       mock.base,
       [
         "tools",
         "policy",
         "set",
-        "--add-auto-approve",
+        "--approval-mode",
+        "park",
+        "--remove-auto-approve",
         "discord_*",
         "--add-deny",
         "discord_delete_*",
-        "--client-approvals",
+        "--no-client-approvals",
         "--json",
       ],
-      { env: { DITTO_CONFIG_DIR: cfg } },
+      { env: baseEnv },
     );
-    assert.equal(setRes.code, 0, setRes.stderr);
-    const updated = JSON.parse(setRes.stdout);
+    assert.equal(tightenRes.code, 0, tightenRes.stderr);
+    const updated = JSON.parse(tightenRes.stdout);
     assert.equal(updated.toolApprovalMode, "park");
-    assert.equal(updated.clientApprovals, true);
-    assert.deepEqual(updated.autoApproveTools, ["discord_*"]);
+    assert.equal(updated.clientApprovals, false);
+    assert.deepEqual(updated.autoApproveTools, ["jira__add_comment"]);
     assert.deepEqual(updated.toolDeny, ["discord_delete_*"]);
     assert.deepEqual(mock.state.policyPatches[0], {
-      addAutoApproveTools: ["discord_*"],
+      toolApprovalMode: "park",
+      removeAutoApproveTools: ["discord_*"],
       addToolDeny: ["discord_delete_*"],
-      clientApprovals: true,
+      clientApprovals: false,
     });
 
-    // 3. Remove and toggle back off.
-    const offRes = await runCli(
+    // 4. Removing an existing deny rule is a loosening and points to Developer Console.
+    const removeDeny = await runCli(
       mock.base,
-      ["tools", "policy", "set", "--no-client-approvals", "--approval-mode", "off", "--json"],
-      { env: { DITTO_CONFIG_DIR: cfg } },
+      ["tools", "policy", "set", "--remove-deny", "discord_delete_*"],
+      { env: baseEnv },
     );
-    assert.equal(offRes.code, 0, offRes.stderr);
-    const offPolicy = JSON.parse(offRes.stdout);
-    assert.equal(offPolicy.clientApprovals, false);
-    assert.equal(offPolicy.toolApprovalMode, "off");
+    assert.equal(removeDeny.code, 1);
+    assert.match(removeDeny.stderr, /https:\/\/developer\.example\.test\/tools-policy/);
+    assert.equal(mock.state.policyPatches.length, 1, "removing deny rule must not send PATCH");
 
-    // 4. Local validation errors fail before any network call.
+    // 5. Local validation errors fail before any network call.
     const reqCount = mock.state.requests.length;
-    const emptySet = await runCli(mock.base, ["tools", "policy", "set"], {
-      env: { DITTO_CONFIG_DIR: cfg },
-    });
+    const emptySet = await runCli(mock.base, ["tools", "policy", "set"], { env: baseEnv });
     assert.notEqual(emptySet.code, 0);
     assert.match(emptySet.stderr, /specify at least one setting/);
 
     const badMode = await runCli(mock.base, ["tools", "policy", "set", "--approval-mode", "yolo"], {
-      env: { DITTO_CONFIG_DIR: cfg },
+      env: baseEnv,
     });
     assert.notEqual(badMode.code, 0);
     assert.match(badMode.stderr, /--approval-mode must be one of/);
@@ -2218,7 +2252,7 @@ test("heyditto tools policy views and updates personal account MCP approval poli
     const conflict = await runCli(
       mock.base,
       ["tools", "policy", "set", "--auto-approve", "discord_*", "--add-auto-approve", "jira__*"],
-      { env: { DITTO_CONFIG_DIR: cfg } },
+      { env: baseEnv },
     );
     assert.notEqual(conflict.code, 0);
     assert.match(conflict.stderr, /cannot combine --auto-approve/);
@@ -2281,6 +2315,18 @@ test("heyditto tools policy set surfaces the backend --keys hint cleanly on 403"
   const server = http.createServer((req, res) => {
     const urlPath = (req.url ?? "/").split("?")[0];
     res.setHeader("content-type", "application/json");
+    if (urlPath === "/api/v5/inference/personal-mcp/policy" && req.method === "GET") {
+      res.statusCode = 200;
+      res.end(
+        JSON.stringify({
+          toolApprovalMode: "park",
+          autoApproveTools: [],
+          toolDeny: [],
+          clientApprovals: false,
+        }),
+      );
+      return;
+    }
     if (urlPath === "/api/v5/inference/personal-mcp/policy" && req.method === "PATCH") {
       res.statusCode = 403;
       res.end(
@@ -2302,7 +2348,7 @@ test("heyditto tools policy set surfaces the backend --keys hint cleanly on 403"
     await mkdir(cfg, { recursive: true });
     await writeFile(path.join(cfg, "config.json"), JSON.stringify({ apiKey: PERSONAL_KEY }), "utf8");
 
-    const res = await runCli(base, ["tools", "policy", "set", "--approval-mode", "warn"], {
+    const res = await runCli(base, ["tools", "policy", "set", "--add-deny", "discord_delete_*"], {
       env: { DITTO_CONFIG_DIR: cfg },
     });
     assert.notEqual(res.code, 0);
@@ -2314,4 +2360,63 @@ test("heyditto tools policy set surfaces the backend --keys hint cleanly on 403"
     });
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("wouldLoosenPersonalPolicy matches backend remove-wins and canonicalization semantics", () => {
+  const base = {
+    toolApprovalMode: "park",
+    autoApproveTools: ["discord_*"],
+    toolDeny: ["discord_delete_*"],
+    clientApprovals: false,
+  };
+
+  // Mode transitions: park > warn > off.
+  assert.equal(wouldLoosenPersonalPolicy(base, { toolApprovalMode: "warn" }), true);
+  assert.equal(wouldLoosenPersonalPolicy(base, { toolApprovalMode: "off" }), true);
+  assert.equal(wouldLoosenPersonalPolicy(base, { toolApprovalMode: "park" }), false);
+  assert.equal(wouldLoosenPersonalPolicy({ ...base, toolApprovalMode: "warn" }, { toolApprovalMode: "off" }), true);
+  assert.equal(wouldLoosenPersonalPolicy({ ...base, toolApprovalMode: "warn" }, { toolApprovalMode: "park" }), false);
+  assert.equal(wouldLoosenPersonalPolicy({ ...base, toolApprovalMode: "off" }, { toolApprovalMode: "warn" }), false);
+
+  // Client approvals.
+  assert.equal(wouldLoosenPersonalPolicy(base, { clientApprovals: true }), true);
+  assert.equal(wouldLoosenPersonalPolicy({ ...base, clientApprovals: true }, { clientApprovals: false }), false);
+  assert.equal(wouldLoosenPersonalPolicy({ ...base, clientApprovals: true }, { clientApprovals: true }), false);
+
+  // Case-insensitive, whitespace, and mcp__ditto__ prefix equivalence (no-ops).
+  assert.equal(
+    wouldLoosenPersonalPolicy(base, { addAutoApproveTools: ["  mcp__ditto__DISCORD_*  "] }),
+    false,
+  );
+  assert.equal(
+    wouldLoosenPersonalPolicy(base, { toolDeny: ["  MCP__DITTO__discord_delete_* ", "gmail__send_*"] }),
+    false,
+  );
+
+  // Simultaneous add + remove of the same rule: backend is remove-wins.
+  assert.equal(
+    wouldLoosenPersonalPolicy(base, {
+      addToolDeny: ["discord_delete_*"],
+      removeToolDeny: ["discord_delete_*"],
+    }),
+    true,
+    "add+remove on an existing deny rule removes it on backend (loosening)",
+  );
+  assert.equal(
+    wouldLoosenPersonalPolicy(base, {
+      addAutoApproveTools: ["gmail__send_*"],
+      removeAutoApproveTools: ["gmail__send_*"],
+    }),
+    false,
+    "add+remove on a new auto-approve rule removes it on backend (no-op)",
+  );
+
+  // Replace subset/superset and clearing deny rules.
+  assert.equal(wouldLoosenPersonalPolicy(base, { autoApproveTools: [] }), false);
+  assert.equal(wouldLoosenPersonalPolicy(base, { autoApproveTools: ["discord_*", "jira__*"] }), true);
+  assert.equal(wouldLoosenPersonalPolicy(base, { toolDeny: [] }), true);
+  assert.equal(
+    wouldLoosenPersonalPolicy(base, { toolDeny: ["discord_delete_*", "jira__delete_*"] }),
+    false,
+  );
 });

@@ -925,6 +925,13 @@ export async function listApps(companyId?: string): Promise<DeveloperApp[]> {
 }
 
 /** Resolves an app by app id, slug or (unique) name. */
+export class AppNotFoundError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "AppNotFoundError";
+  }
+}
+
 export async function findApp(ref: string, companyId?: string): Promise<DeveloperApp> {
   const apps = await listApps(companyId);
   const wanted = ref.trim().toLowerCase();
@@ -934,7 +941,7 @@ export async function findApp(ref: string, companyId?: string): Promise<Develope
   if (matches.length === 1) return matches[0];
   if (matches.length === 0) {
     const known = apps.map((a) => a.appID).join(", ") || "(none)";
-    throw new Error(`no app "${ref}". Known apps: ${known}`);
+    throw new AppNotFoundError(`no app "${ref}". Known apps: ${known}`);
   }
   throw new Error(`"${ref}" matches several apps (${matches.map((a) => a.appID).join(", ")}); pass the app id`);
 }
@@ -978,30 +985,6 @@ export async function listAppAdminKeys(appID: string): Promise<AdminKeyMetadata[
   // Keep a strict allowlist even when a server adds fields to the response.
   return response.keys.map(({ id, name, scopes, createdAt, revoked, lastUsedAt, revokedAt }) =>
     ({ id, name, scopes, createdAt, revoked, lastUsedAt, revokedAt }));
-}
-
-export async function createAppAdminKey(appID: string, name: string, scopes: string[]): Promise<{ id: number; key: string }> {
-  // Minting is not idempotent. Reconcile by the operator's stable label
-  // before every attempt. Never revoke a key without a confirmed mint ID.
-  const matchingIDs = async () => (await listAppAdminKeys(appID))
-    .filter(k => !k.revoked && k.name === name).map(k => k.id);
-  const existing = await matchingIDs();
-  if (existing.length) {
-    throw new Error(`An active admin key already uses this name (ID ${existing.join(", ")}). Check its secret store or choose a distinct name for rotation.`);
-  }
-  let detail = "";
-  try {
-    const issued = await apiFetch<{ id: number; key: string }>(adminKeyPath(appID), { method: "POST", body: { name, scopes } });
-    if (Number.isSafeInteger(issued?.id) && issued.id > 0) return issued;
-  } catch (err) {
-    // Error bodies and JSON parser diagnostics can contain one-time secrets.
-    if (err instanceof ApiError) detail = ` (HTTP ${err.status})`;
-  }
-  const candidates = await matchingIDs().catch(() => []);
-  const recovery = candidates.length
-    ? `Matching active key IDs: ${candidates.join(", ")}. Review and revoke any undelivered key.`
-    : "Check the owner permissions, scopes and list of app admin keys before retrying.";
-  throw new Error(`Could not confirm admin key creation${detail}. ${recovery}`);
 }
 
 export async function revokeAppAdminKey(appID: string, id: number): Promise<void> {
@@ -1467,7 +1450,7 @@ export interface ToolApprovalList {
    * Only ever false for `--endpoint` on an organization endpoint: any active
    * member may READ that queue, while deciding is an owner/admin action. Worth
    * reporting rather than letting someone read a row and then take a 404 from
-   * `approvals allow`.
+   * `approvals deny`.
    */
   canDecide: boolean;
 }
@@ -1486,19 +1469,6 @@ export async function listToolApprovals(opts: {
   // A backend that predates the field only ever served queues the caller could
   // act on, so absent means yes.
   return { approvals: out.approvals ?? [], canDecide: out.canDecide ?? true };
-}
-
-/**
- * Run one held tool now.
- *
- * It does NOT resume the run that parked it: that request is over, and on a
- * Code Mode endpoint the sandboxed script and its workspace are gone. The
- * result is recorded on the approval.
- */
-export async function approveToolApproval(id: string): Promise<ToolApproval> {
-  return apiFetch<ToolApproval>(`/api/v5/tool-approvals/${encodeURIComponent(id)}/approve`, {
-    method: "POST",
-  });
 }
 
 export async function rejectToolApproval(id: string): Promise<ToolApproval> {

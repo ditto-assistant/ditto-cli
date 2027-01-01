@@ -65,6 +65,23 @@ export function endpointURL(id?: string): string {
   return id ? `${base}/${encodeURIComponent(id)}` : base;
 }
 
+/** The approvals page in the developer console, or one approval when an id is given. */
+export function approvalsURL(id?: string): string {
+  const base = `${developerBaseURL()}/approvals`;
+  return id ? `${base}?id=${encodeURIComponent(id)}` : base;
+}
+
+/** An app's Admin keys tab in the developer console, or the apps list when no id is given. */
+export function appAdminKeysURL(appID?: string): string {
+  const base = `${developerBaseURL()}/apps`;
+  return appID ? `${base}/${encodeURIComponent(appID)}?tab=keys` : base;
+}
+
+/** The personal tools policy page in the developer console. */
+export function personalToolsPolicyURL(): string {
+  return `${developerBaseURL()}/tools-policy`;
+}
+
 export function agentSignupURL(): string {
   return `${apiBaseURL()}/api/v5/agents/signup`;
 }
