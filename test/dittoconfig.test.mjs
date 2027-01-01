@@ -120,6 +120,13 @@ test("[review] updates is validated but stays out of the effective config and it
   await assert.rejects(loadDittoConfig(await repo({ ".ditto/config.toml": "version = 1\nreview = 'final_only'\n" })), (e) => e instanceof DittoConfigError && e.field === "review");
 });
 
+test("[merge_queue] is left to the backend and does not alter the teleport digest", async () => {
+  const mise = { ".ditto/mise.toml": "[tools]\nnode = '22'\n" };
+  const plain = await loadDittoConfig(await repo({ ".ditto/config.toml": VALID, ...mise }));
+  const eff = await loadDittoConfig(await repo({ ".ditto/config.toml": VALID + `[merge_queue]\nenabled = true\n[[merge_queue.sequence]]\ndir = "db/migrations"\n`, ...mise }));
+  assert.equal(digest(eff), digest(plain));
+});
+
 test("[pentest] is validated as a server table without altering the teleport digest", async () => {
   const mise = { ".ditto/mise.toml": "[tools]\nnode = '22'\n" };
   const plain = await loadDittoConfig(await repo({ ".ditto/config.toml": VALID, ...mise }));

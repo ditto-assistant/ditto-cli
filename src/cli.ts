@@ -44,6 +44,7 @@ import { runConsent } from "./consent.js";
 import { registerTodos } from "./todo-commands.js";
 import { registerOrgCommands } from "./org-commands.js";
 import { registerGarden } from "./garden.js";
+import { registerMergeCommands } from "./merge-commands.js";
 import { registerReviewCommands } from "./review-commands.js";
 import { registerCodeCommands } from "./code-commands.js";
 import { registerComputerCommands } from "./computer-commands.js";
@@ -2220,6 +2221,7 @@ your own space or an app space.`,
     (name, args, output, render) => callToolRendered(name, args, parseOutputFormat(output), render), withMcp);
   registerTodos(program, withMcp);
   registerReviewCommands(program, addExamples, outputOption, orgOption);
+  registerMergeCommands(program, addExamples, outputOption, orgOption);
   registerComputerCommands(program, addExamples, outputOption);
   registerVMCommands(program, addExamples, outputOption, orgOption);
   registerSelfUpdateCommands(program, outputOption);

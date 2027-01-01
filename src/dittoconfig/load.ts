@@ -58,7 +58,7 @@ const TOP_LEVEL = new Set(["repository", "teleport", "environment", "tasks", "po
  * config (or its digest): `[review]` is read by Ditto Review from the default
  * branch on GitHub.
  */
-const SERVER_TABLES = new Set(["review", "pentest", "workflow", "vault", "memory"]);
+const SERVER_TABLES = new Set(["review", "pentest", "workflow", "vault", "memory", "merge_queue"]);
 
 /** `[review] updates`: "live" (default) or "final_only" (FB-133). */
 export const REVIEW_UPDATES = new Set(["live", "final_only"]);
@@ -240,7 +240,7 @@ export function summarize(eff: EffectiveConfig): DittoConfigSummary {
 function checkKnownKeys(file: string, doc: Table): void {
   for (const k of Object.keys(doc)) {
     if (k !== "version" && !TOP_LEVEL.has(k) && !SERVER_TABLES.has(k)) {
-      throw new DittoConfigError("unknown top-level table (known: repository, teleport, environment, tasks, policy, review, pentest, workflow, vault, memory)", file, k);
+      throw new DittoConfigError("unknown top-level table (known: repository, teleport, environment, tasks, policy, review, pentest, merge_queue, workflow, vault, memory)", file, k);
     }
   }
   const check = (prefix: string, schemaKey: string, table: unknown): void => {
